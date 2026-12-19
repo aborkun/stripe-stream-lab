@@ -1181,7 +1181,9 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 
 	var coeffsBuf []byte
 	if m >= 4 {
-		coeffsBuf = make([]byte, 4*max(k-m, m))
+		coeffsRef := getSlab(4 * max(k-m, m))
+		defer putSlab(coeffsRef)
+		coeffsBuf = coeffsRef.buf
 	}
 	coeffBuf := func(n int) []byte {
 		return coeffsBuf[:4*n]
@@ -1198,7 +1200,9 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		var knownW []int
 		maxKnownW := 0
 		if len(knownIdx) > 0 {
-			knownSlab = make([]byte, len(knownIdx)*stride)
+			knownRef := getSlab(len(knownIdx) * stride)
+			defer putSlab(knownRef)
+			knownSlab = knownRef.buf
 			knownW = make([]int, len(knownIdx))
 			for ki, i := range knownIdx {
 				p := have[i]
@@ -1209,9 +1213,10 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 				if w > maxKnownW {
 					maxKnownW = w
 				}
-				dst := knownSlab[ki*stride : ki*stride+need]
-				binary.BigEndian.PutUint16(dst[:symLenHdr], uint16(len(p)))
-				copy(dst[symLenHdr:], p[:n])
+				row := knownSlab[ki*stride : (ki+1)*stride]
+				binary.BigEndian.PutUint16(row[:symLenHdr], uint16(len(p)))
+				copy(row[symLenHdr:], p[:n])
+				clear(row[need:])
 			}
 		}
 
