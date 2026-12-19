@@ -1357,45 +1357,48 @@ func (c *Conn) startRebuildWorker() {
 	if c.rebuildReq != nil {
 		return
 	}
-	c.rebuildReq = make(chan rebuildJob, 1)
-	c.rebuildRes = make(chan rebuildResult, 1)
-	go func() {
-		for {
-			select {
-			case job := <-c.rebuildReq:
-				got := fec.Rebuild(job.halves, job.reps, job.e)
-				var rebuilt [][]byte
-				if got != nil {
-					rebuilt = make([][]byte, 0, len(job.missingIdx))
-					for _, idx := range job.missingIdx {
-						h0, h1 := got[2*idx], got[2*idx+1]
-						pkt := make([]byte, len(h0)+len(h1))
-						copy(pkt, h0)
-						copy(pkt[len(h0):], h1)
-						rebuilt = append(rebuilt, pkt)
+	workers := max(c.cfg.RebuildWorkers, 1)
+	c.rebuildReq = make(chan rebuildJob, workers)
+	c.rebuildRes = make(chan rebuildResult, workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			for {
+				select {
+				case job := <-c.rebuildReq:
+					got := fec.Rebuild(job.halves, job.reps, job.e)
+					var rebuilt [][]byte
+					if got != nil {
+						rebuilt = make([][]byte, 0, len(job.missingIdx))
+						for _, idx := range job.missingIdx {
+							h0, h1 := got[2*idx], got[2*idx+1]
+							pkt := make([]byte, len(h0)+len(h1))
+							copy(pkt, h0)
+							copy(pkt[len(h0):], h1)
+							rebuilt = append(rebuilt, pkt)
+						}
 					}
-				}
-				res := rebuildResult{
-					first:   job.first,
-					missing: job.missing,
-					usedRep: job.usedRep,
-					rebuilt: rebuilt,
-				}
-				select {
+					res := rebuildResult{
+						first:   job.first,
+						missing: job.missing,
+						usedRep: job.usedRep,
+						rebuilt: rebuilt,
+					}
+					select {
+					case <-c.done:
+						return
+					default:
+					}
+					select {
+					case c.rebuildRes <- res:
+					case <-c.done:
+						return
+					}
 				case <-c.done:
 					return
-				default:
 				}
-				select {
-				case c.rebuildRes <- res:
-				case <-c.done:
-					return
-				}
-			case <-c.done:
-				return
 			}
-		}
-	}()
+		}()
+	}
 }
 
 func (c *Conn) enqueueRebuild(job rebuildJob) {
@@ -1405,10 +1408,8 @@ func (c *Conn) enqueueRebuild(job rebuildJob) {
 }
 
 func (c *Conn) dispatchRebuild() {
-	if c.rebuildBusy {
-		return
-	}
-	for len(c.rebuildQueue) > 0 {
+	workers := max(c.cfg.RebuildWorkers, 1)
+	for c.rebuildInflight < workers && len(c.rebuildQueue) > 0 {
 		job := c.rebuildQueue[0]
 		c.rebuildQueue[0] = rebuildJob{}
 		c.rebuildQueue = c.rebuildQueue[1:]
@@ -1422,14 +1423,15 @@ func (c *Conn) dispatchRebuild() {
 		if !ok || c.sets[i].whole || !c.sets[i].rebuilding {
 			continue
 		}
-		c.rebuildBusy = true
+		c.rebuildInflight++
 		c.rebuildReq <- job
-		return
 	}
 }
 
 func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
-	c.rebuildBusy = false
+	if c.rebuildInflight > 0 {
+		c.rebuildInflight--
+	}
 	defer c.dispatchRebuild()
 	if res.first < c.store.base {
 		return

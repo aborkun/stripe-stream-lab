@@ -87,10 +87,13 @@ type Config struct {
 	// Keepalive sends a PING after this long without sending, while streams are
 	// open, so that an idle stream keeps the far end from timing out (0: never).
 	Keepalive time.Duration
-	// AsyncRebuild offloads FEC stripe decoding to a dedicated background
-	// goroutine so Conn.run stays responsive for ACKs and pacing on multi-core
-	// hosts.
+	// AsyncRebuild offloads FEC stripe decoding to background goroutine(s) so
+	// Conn.run stays responsive for ACKs and pacing on multi-core hosts.
 	AsyncRebuild bool
+	// RebuildWorkers is the number of concurrent background FEC decode workers
+	// (0 = 1 worker when AsyncRebuild is true, or sync when false; > 0 implies
+	// AsyncRebuild).
+	RebuildWorkers int
 	// MaxStripe caps the number of packets in one FEC stripe (1..256; 0 = 256).
 	MaxStripe int
 	Logf      func(string, ...any)
@@ -117,6 +120,11 @@ func (c *Config) defaults() {
 	}
 	if c.MaxStripe <= 0 || c.MaxStripe > stripeMax {
 		c.MaxStripe = stripeMax
+	}
+	if c.RebuildWorkers > 0 {
+		c.AsyncRebuild = true
+	} else if c.AsyncRebuild {
+		c.RebuildWorkers = 1
 	}
 	if c.MaxPacket == nil {
 		c.MaxPacket = func() int { return 1200 }
@@ -282,12 +290,12 @@ type Conn struct {
 	// And receiving: the packets at and above the peer's watermark, the
 	// repairs of stripes not yet whole, the stripes that are, and the
 	// account the reports say.
-	store        recvStore
-	sets         []*recvSet
-	rebuildReq   chan rebuildJob
-	rebuildRes   chan rebuildResult
-	rebuildQueue []rebuildJob
-	rebuildBusy  bool
+	store           recvStore
+	sets            []*recvSet
+	rebuildReq      chan rebuildJob
+	rebuildRes      chan rebuildResult
+	rebuildQueue    []rebuildJob
+	rebuildInflight int
 	arr       arrivals // the account of what has arrived, as the reports say it (tally.go)
 	far       farState // and the far end's, as its last report said it
 	tellWhole int      // reports still to go by themselves after a stripe became whole (reportsSent)
@@ -649,7 +657,7 @@ func (c *Conn) run() {
 			c.turns[0]++
 			now := time.Now()
 			c.onPacket(p, now)
-			for i := 0; i < 64; i++ { // take what else is waiting before replying
+			for i := 0; i < 256; i++ { // take what else is waiting before replying
 				select {
 				case p := <-c.in:
 					// It was here by now: the clock read again would only add
@@ -662,7 +670,17 @@ func (c *Conn) run() {
 			}
 		case res := <-c.rebuildRes:
 			c.turns[0]++
-			c.onAsyncRebuilt(res, time.Now())
+			now := time.Now()
+			c.onAsyncRebuilt(res, now)
+			for {
+				select {
+				case res := <-c.rebuildRes:
+					c.onAsyncRebuilt(res, now)
+					continue
+				default:
+				}
+				break
+			}
 		case <-c.wake:
 			c.turns[2]++
 		case <-c.pingReq:
