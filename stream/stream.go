@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"sort"
 	"sync"
 	"time"
 )
@@ -55,7 +54,8 @@ type Stream struct {
 	pace       uint64
 	took       uint64
 	tookAt     time.Time
-	segs       []segment // by offset
+	segs       []segment      // min-heap by offset
+	segOffs    map[uint64]int // offset -> longest kept length, allocated lazily for large queues
 	finRecv    bool
 	recvFinOff uint64
 
@@ -275,6 +275,7 @@ func (s *Stream) consumedTotal() uint64 { return s.consumed }
 func (s *Stream) writeOffLocked() {
 	s.consumed = max(s.consumed, s.recvHigh)
 	s.segs = nil
+	s.segOffs = nil
 }
 
 // recvLimit is how far the peer may send: the stream's window beyond what
@@ -346,19 +347,80 @@ type segment struct {
 	b   []byte
 }
 
-// keepSegment keeps a copy of data at off, in order of offset: the longest
-// copy of what starts at an offset.
+func segLess(a, b segment) bool {
+	return a.off < b.off || (a.off == b.off && len(a.b) > len(b.b))
+}
+
+// keepSegment keeps a copy of data at off in a min-heap ordered by offset:
+// duplicate offsets keep only strictly longer copies.
 func (s *Stream) keepSegment(off uint64, data []byte) {
-	i := sort.Search(len(s.segs), func(i int) bool { return s.segs[i].off >= off })
-	if i < len(s.segs) && s.segs[i].off == off {
-		if len(s.segs[i].b) < len(data) {
-			s.segs[i].b = append([]byte(nil), data...)
+	const mapThreshold = 16
+	if s.segOffs == nil {
+		for i := range s.segs {
+			if s.segs[i].off == off {
+				if len(s.segs[i].b) < len(data) {
+					s.segs[i].b = append([]byte(nil), data...)
+				}
+				return
+			}
 		}
-		return
+		if len(s.segs) >= mapThreshold {
+			s.segOffs = make(map[uint64]int, mapThreshold*2)
+			for i := range s.segs {
+				s.segOffs[s.segs[i].off] = len(s.segs[i].b)
+			}
+		}
 	}
-	s.segs = append(s.segs, segment{})
-	copy(s.segs[i+1:], s.segs[i:])
-	s.segs[i] = segment{off, append([]byte(nil), data...)}
+	if s.segOffs != nil {
+		if prev, ok := s.segOffs[off]; ok && len(data) <= prev {
+			return
+		}
+		s.segOffs[off] = len(data)
+	}
+	sg := segment{off, append([]byte(nil), data...)}
+	i := len(s.segs)
+	s.segs = append(s.segs, sg)
+	for i > 0 {
+		p := (i - 1) >> 1
+		if !segLess(sg, s.segs[p]) {
+			break
+		}
+		s.segs[i] = s.segs[p]
+		i = p
+	}
+	s.segs[i] = sg
+}
+
+// popSegment removes and returns the lowest-offset segment from the min-heap.
+func (s *Stream) popSegment() segment {
+	top := s.segs[0]
+	last := len(s.segs) - 1
+	if last == 0 {
+		s.segs[0] = segment{}
+		s.segs = s.segs[:0]
+		return top
+	}
+	x := s.segs[last]
+	s.segs[last] = segment{}
+	s.segs = s.segs[:last]
+	i := 0
+	for {
+		l := (i << 1) + 1
+		if l >= last {
+			break
+		}
+		c := l
+		if r := l + 1; r < last && segLess(s.segs[r], s.segs[l]) {
+			c = r
+		}
+		if !segLess(s.segs[c], x) {
+			break
+		}
+		s.segs[i] = s.segs[c]
+		i = c
+	}
+	s.segs[i] = x
+	return top
 }
 
 // deliverLocked appends bytes that continue the stream in order.

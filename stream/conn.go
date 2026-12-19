@@ -936,15 +936,17 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 			// offset; retransmissions may cut the bytes differently than the
 			// first sending, so they can overlap what is delivered and each other.
 			for len(s.segs) > 0 && s.segs[0].off <= s.recvNext {
-				sg := s.segs[0]
-				s.segs[0] = segment{}
-				s.segs = s.segs[1:]
+				sg := s.popSegment()
+				if s.segOffs != nil {
+					delete(s.segOffs, sg.off)
+				}
 				if e := sg.off + uint64(len(sg.b)); e > s.recvNext {
 					s.deliverLocked(sg.b[s.recvNext-sg.off:])
 				}
 			}
 			if len(s.segs) == 0 {
 				s.segs = nil
+				s.segOffs = nil
 			}
 		}
 	}
