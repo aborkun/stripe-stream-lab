@@ -106,6 +106,11 @@ const (
 	// repairHeader is the most a repair takes besides its symbol: frame
 	// type, first packet, span, count, seed, length.
 	repairHeader = 1 + 10 + 2 + 2 + 4 + 3
+	// repairOwnReserve is the worst-case overhead a standalone full-packet
+	// repair adds over the longest member ownPart: maxPacketHead (20) +
+	// repairHeader (22) + fec.SymOverhead (2) = 44 bytes. Capping source ownPart
+	// to maxPacket - repairOwnReserve guarantees every repair fits in maxPacket.
+	repairOwnReserve = maxPacketHead + repairHeader + fec.SymOverhead
 	reportRepeat = 3 // reports that go, by themselves if need be, when a stripe becomes whole
 	// markDelay: a sender with every stripe whole and nothing sent since to
 	// say so sends a ping after this long, for the watermark in it: the far
@@ -303,6 +308,7 @@ type stripe struct {
 	k       int           // how many packets it has
 	members []*sentPacket // its packets, in order: a packet's place here is its index
 	size    int           // their bytes
+	maxOwn  int           // longest member ownPart length, for peeking repair E before encoding
 	reps    []*sentPacket // its repairs, in order
 	heard   int           // how many of its packets, from the first, are known to be at the far end
 	closed  bool          // no more packets join it
@@ -448,6 +454,9 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must bool) {
 	s.k = len(s.members)
 	s.span = p.pn - s.first
 	s.size += len(b)
+	if len(b) > s.maxOwn {
+		s.maxOwn = len(b)
+	}
 	s.fly++
 	if must {
 		s.must++
@@ -721,6 +730,15 @@ func (c *Conn) stripeProbe(now time.Time) *stripe {
 		return s
 	}
 	return nil
+}
+
+// repairSymLen returns the exact wire length E of one coded repair symbol for
+// s without building the FEC block or advancing s.nextR.
+func (s *stripe) repairSymLen() int {
+	if s.block != nil {
+		return s.block.E()
+	}
+	return (s.maxOwn+1)/2 + fec.SymOverhead
 }
 
 // stripeRepair makes the next repair of a stripe.

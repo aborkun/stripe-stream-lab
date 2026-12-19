@@ -55,6 +55,15 @@ var errShort = errors.New("stream: frame truncated")
 
 func putUv(b []byte, v uint64) []byte { return binary.AppendUvarint(b, v) }
 
+// uvLen is how many bytes putUv writes for v.
+func uvLen(v uint64) int {
+	n := 1
+	for ; v >= 0x80; v >>= 7 {
+		n++
+	}
+	return n
+}
+
 type reader struct {
 	b   []byte
 	err error
@@ -107,8 +116,34 @@ type frame struct {
 	tally *tally // TALLY
 }
 
-// streamFrameOverhead is the most a STREAM frame's header can take besides its data.
-const streamFrameOverhead = 1 + 1 + 10 + 10 + 10
+// maxPacketHead is the most a packet's pn and watermark delta varints take.
+const maxPacketHead = 10 + 10
+
+// streamMaxData returns the largest payload length n >= 0 such that a STREAM
+// frame header for (id, off, n) plus n data bytes fits within avail bytes, or
+// -1 if even a 0-byte (FIN-only) STREAM frame does not fit.
+func streamMaxData(avail int, id, off uint64) int {
+	rem := avail - (2 + uvLen(id) + uvLen(off))
+	if rem < 1 {
+		return -1
+	}
+	// Start from the tightest possible data-length varint width (1 byte) and
+	// tighten across varint width boundaries (127, 16383, ...).
+	n := rem - 1
+	if w := uvLen(uint64(n)); n+w > rem {
+		n = rem - w
+		if maxPrev := int((uint64(1) << (7 * uint(w-1))) - 1); maxPrev > n && maxPrev+(w-1) <= rem {
+			n = maxPrev
+		}
+	}
+	return n
+}
+
+// repairFrameHeaderLen returns the exact encoded byte length of a repair frame
+// header (excluding the coded symbol payload itself).
+func repairFrameHeaderLen(first, span uint64, k, symLen int) int {
+	return 1 + uvLen(first) + uvLen(span) + uvLen(uint64(k)) + 4 + uvLen(uint64(symLen))
+}
 
 func appendStream(b []byte, id, off uint64, data []byte, fin bool) []byte {
 	return append(appendStreamHeader(b, id, off, uint64(len(data)), fin), data...)

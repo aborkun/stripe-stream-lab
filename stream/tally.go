@@ -316,6 +316,14 @@ func (c *Conn) recvNext() uint64 {
 
 // appendReport writes the report as it stands at now.
 func (c *Conn) appendReport(b []byte, now time.Time) []byte {
+	return c.appendReportBounded(b, now, 0)
+}
+
+// appendReportBounded writes the report as it stands at now, truncating the
+// stripe list at the oldest prefix that fits within maxBytes (when maxBytes > 0)
+// so report-only packets never exceed maxPacket and t.more accurately reflects
+// byte-level truncation.
+func (c *Conn) appendReportBounded(b []byte, now time.Time, maxBytes int) []byte {
 	a := &c.arr
 	a.settle(now)
 	// The watermark may be ahead of all that has arrived: a packet that
@@ -325,12 +333,51 @@ func (c *Conn) appendReport(b []byte, now time.Time) []byte {
 	t := tally{largest: a.top, delay: uint64(now.Sub(a.topAt) / time.Microsecond), settled: a.settled, next: min(next, a.top+1),
 		missing: a.missing, bytes: a.bytes, ahead: a.ahead}
 	c.setsBelow(next)
-	n := min(len(c.sets), maxStripesNamed)
-	t.more = n < len(c.sets)
+	limit := min(len(c.sets), maxStripesNamed)
 	var named [maxStripesNamed]heldStripe
-	for i, set := range c.sets[:n] {
-		named[i] = heldStripe{set.first, set.whole, set.got, len(set.repairs)}
+	n := 0
+	if maxBytes <= 0 {
+		for i, set := range c.sets[:limit] {
+			named[i] = heldStripe{set.first, set.whole, set.got, len(set.repairs)}
+		}
+		n = limit
+	} else {
+		baseLen := 1 + uvLen(t.largest) + uvLen(t.delay) +
+			uvLen(t.largest+1-t.settled) + uvLen(t.largest+1-t.next) +
+			uvLen(t.missing) + uvLen(t.bytes) + uvLen(t.ahead)
+		used := 0
+		prev := t.largest
+		for i := 0; i < limit; i++ {
+			set := c.sets[i]
+			var gap uint64
+			if i == 0 {
+				if prev < set.first {
+					break
+				}
+				gap = prev - set.first
+			} else {
+				gap = set.first - prev
+			}
+			entryLen := uvLen(gap)
+			if set.whole {
+				entryLen++
+			} else {
+				entryLen += uvLen(uint64(set.got)+1) + uvLen(uint64(len(set.repairs)))
+			}
+			cw := uint64(i+1) << 1
+			if i+1 < len(c.sets) {
+				cw |= 1
+			}
+			if baseLen+uvLen(cw)+used+entryLen > maxBytes {
+				break
+			}
+			named[i] = heldStripe{set.first, set.whole, set.got, len(set.repairs)}
+			prev = set.first
+			used += entryLen
+			n = i + 1
+		}
 	}
+	t.more = n < len(c.sets)
 	t.stripes = named[:n]
 	return appendTally(b, &t)
 }

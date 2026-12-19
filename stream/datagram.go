@@ -28,10 +28,13 @@ import (
 var ErrDatagramTooLarge = errors.New("stream: datagram too large for a packet")
 
 const (
-	maxDatagramsOut  = 64                    // queued to go, all streams together
-	maxDatagramsIn   = 64                    // arrived and unread, each stream
-	datagramMaxAge   = 50 * time.Millisecond // queued longer than this, a datagram is dropped
-	datagramOverhead = 64                    // packet number, frame header and a short report beside it, at most
+	maxDatagramsOut = 64                    // queued to go, all streams together
+	maxDatagramsIn  = 64                    // arrived and unread, each stream
+	datagramMaxAge  = 50 * time.Millisecond // queued longer than this, a datagram is dropped
+	// datagramOverhead reserves enough bytes so any accepted datagram fits inside
+	// a stripe source packet's maxOwn budget (repairOwnReserve + maxPacketHead +
+	// memberRoom + fDatagram + max id/len varints = 44 + 20 + 6 + 1 + 10 + 3 = 84).
+	datagramOverhead = repairOwnReserve + maxPacketHead + memberRoom + 1 + 10 + 3
 )
 
 type outDatagram struct {
@@ -41,7 +44,7 @@ type outDatagram struct {
 }
 
 // MaxDatagram is the most a datagram may hold now.
-func (c *Conn) MaxDatagram() int { return c.cfg.MaxPacket() - datagramOverhead }
+func (c *Conn) MaxDatagram() int { return max(c.cfg.MaxPacket()-datagramOverhead, 0) }
 
 // SendDatagram queues p to go to the peer on the stream once, in one packet.
 // It returns at once; a datagram that cannot go soon enough is dropped.
@@ -142,19 +145,12 @@ func (c *Conn) datagramHead() int {
 	return 1 + uvLen(d.s.id) + uvLen(uint64(len(d.b))) + len(d.b)
 }
 
-// uvLen is how many bytes putUv writes for v.
-func uvLen(v uint64) int {
-	n := 1
-	for ; v >= 0x80; v >>= 7 {
-		n++
-	}
-	return n
-}
-
 // fillDatagrams puts queued datagrams in the packet being built, oldest first,
-// dropping those too old to be of use and any no packet can hold. The caller
-// does not hold c.mu.
-func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
+// dropping those too old to be of use and any no packet can hold. maxPacket is
+// the end offset limit in b; ownLimit is the standalone ownPart frame budget
+// (excluding memberRoom) when b has no riding report or earlier frames.
+// The caller does not hold c.mu.
+func (c *Conn) fillDatagrams(b []byte, maxPacket, ownLimit int, frames []sentFrame) ([]byte, []sentFrame) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.dgOut) == 0 {
@@ -171,7 +167,7 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket int, frames []sentFrame) ([]byt
 		}
 		nb := appendDatagram(b, d.s.id, d.b)
 		if len(nb) > maxPacket {
-			if c.headLen+len(nb)-len(b) > maxPacket {
+			if c.headLen+len(nb)-len(b) > ownLimit {
 				// A packet with nothing else in it cannot hold it either.
 				c.dgOut[0] = outDatagram{}
 				c.dgOut = c.dgOut[1:]

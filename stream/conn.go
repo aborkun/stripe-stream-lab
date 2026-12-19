@@ -525,6 +525,13 @@ func (c *Conn) Open(addr string) (*Stream, error) {
 		c.mu.Unlock()
 		return nil, ErrClosed
 	}
+	if mp := c.cfg.MaxPacket(); mp >= minPacketBytes {
+		openLen := 1 + uvLen(c.nextID) + 1 + len(addr)
+		if openLen > mp-repairOwnReserve-memberRoom-maxPacketHead {
+			c.mu.Unlock()
+			return nil, errors.New("stream: address too long for packet")
+		}
+	}
 	s := newStream(c, c.nextID, addr, true)
 	c.nextID += 2
 	c.streams[s.id] = s
@@ -1363,15 +1370,21 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	c.headLen = uvLen(pn) + uvLen(pn-mark)
 	// Repairs go before new data, the oldest stripe's first: it is what the
 	// far end is waiting behind. A probe with nothing owed sends one too.
+	// Peek the repair frame length BEFORE generating a repair symbol or
+	// advancing rep.nextR so an ackNow preemption never wastes a repair row.
 	var rep *stripe
-	var seed uint32
-	var sym []byte
+	repFrameLen := 0
 	if withData {
 		if rep = c.stripeOwing(); rep == nil && c.probesDue > 0 {
 			rep = c.stripeProbe(now)
 		}
 		if rep != nil {
-			seed, sym = c.stripeRepair(rep)
+			symLen := rep.repairSymLen()
+			repFrameLen = repairFrameHeaderLen(rep.first, rep.span, rep.k, symLen) + symLen
+			if c.headLen+repFrameLen > maxPacket {
+				// Current MTU cannot carry a repair for this stripe; never emit >MTU.
+				rep, repFrameLen = nil, 0
+			}
 		}
 	}
 	// A datagram cannot be cut, and one of the largest size fills a packet.
@@ -1381,25 +1394,43 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	// neither room nor a packet: one that fitted a packet by itself was
 	// dropped as too large for any, and behind a report that was only riding
 	// nothing was sent at all and the loop turned until the report came due.)
+	maxOwn := maxPacket - repairOwnReserve
 	need := 0
+	soloHalf := false
 	if withData && rep == nil {
 		need = c.datagramHead()
+		if need > 0 && c.headLen+need > maxOwn-memberRoom && c.headLen+need <= maxPacket-memberRoom {
+			// Accepted before an MTU shrink: fits in maxPacket but exceeds maxOwn.
+			// Put it in its own half-packet stripe so it is neither dropped nor >MTU.
+			soloHalf = true
+		}
 	}
 	// The reports go ahead of the packet's own content (wire.go). before is
 	// what a packet holds ahead of its frames with n bytes of them.
 	var reports []byte
 	before := func(n int) int { return 1 + uvLen(uint64(n)) + n + c.headLen }
+	// Bound report size so even a report-only packet never exceeds maxPacket.
+	seenReserve := 0
+	if c.cfg.Arrived != nil {
+		seenReserve = seenRoom
+	}
+	maxTallyBytes := maxPacket - (1 + uvLen(uint64(maxPacket))) - seenReserve
 	// A report that is due only by its timer rides along with whatever
 	// else goes; it does not go alone before then.
 	hasAck, ackRides := false, !c.ackNow
 	if (c.ackNow || (!c.ackDue.IsZero() && withData)) && !c.arr.topAt.IsZero() {
-		ack := c.appendSeen(c.appendReport(c.reportBuf[:0], now))
+		ack := c.appendSeen(c.appendReportBounded(c.reportBuf[:0], now, maxTallyBytes))
 		c.reportBuf = ack
-		if n := before(len(ack)); (rep != nil && n+repairHeader+len(sym) > maxPacket) || (need > 0 && n+need > maxPacket-memberRoom) {
+		n := before(len(ack))
+		frameNeed := need
+		if withData && rep == nil && frameNeed == 0 && n+280 > maxPacket-memberRoom {
+			frameNeed = c.minFrameNeed()
+		}
+		if (rep != nil && n+repFrameLen > maxPacket) || (withData && rep == nil && frameNeed > 0 && n+frameNeed > maxPacket-memberRoom) {
 			if c.ackNow {
 				// No room for both: the report goes first, alone, and the
-				// repair or the datagram in the next packet.
-				rep, withData = nil, false
+				// repair or data in the next packet.
+				rep, repFrameLen, withData, soloHalf = nil, 0, false, false
 				reports, hasAck = ack, true
 			}
 		} else {
@@ -1409,7 +1440,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	// The tunnel's count of what arrived here rides with whatever else goes,
 	// once there is more to it than was last said.
 	saw := hasAck
-	if n := before(seenRoom); !hasAck && (c.seenSaid >= seenEvery || !c.seenOnce) && (rep == nil || n+repairHeader+len(sym) <= maxPacket) &&
+	if n := before(seenRoom); !hasAck && (c.seenSaid >= seenEvery || !c.seenOnce) && (rep == nil || n+repFrameLen <= maxPacket) &&
 		(need == 0 || n+need <= maxPacket-memberRoom) {
 		reports = c.appendSeen(c.reportBuf[:0])
 		c.reportBuf = reports
@@ -1419,7 +1450,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	if !withData {
 		pktCap = len(reports) + 8 + c.headLen
 	} else if rep != nil {
-		pktCap = min(maxPacket, len(reports)+8+c.headLen+repairHeader+len(sym))
+		pktCap = min(maxPacket, len(reports)+8+c.headLen+repFrameLen)
 	}
 	b := reportPart(make([]byte, 0, pktCap), reports)
 	own := len(b) // where the packet's own content begins
@@ -1429,11 +1460,23 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	var of *stripe // the stripe this packet is of, if it turns out to carry something
 	isMember, must := false, false
 	if rep != nil {
+		// Single commit point: generate the repair symbol and advance nextR
+		// only after the repair packet is committed to be emitted.
+		seed, sym := c.stripeRepair(rep)
 		b = appendRepair(b, rep.first, rep.span, rep.k, seed, sym)
 		frames = append(frames, sentFrame{typ: fRepair})
 	} else if withData {
-		b, frames = c.fill(b, maxPacket-memberRoom, frames)
-		if len(frames) == 0 && (c.pingDue || c.probesDue > 0) {
+		sourceLimit := min(maxPacket, own+maxOwn) - memberRoom
+		ownLimit := maxOwn - memberRoom
+		if soloHalf {
+			if c.open != nil {
+				c.stripeClose(c.open, now, c.aheadConf())
+			}
+			sourceLimit = maxPacket - memberRoom
+			ownLimit = maxPacket - memberRoom
+		}
+		b, frames = c.fill(b, sourceLimit, ownLimit, frames)
+		if len(frames) == 0 && (c.pingDue || c.probesDue > 0) && len(b)+1 <= maxPacket {
 			b = append(b, fPing)
 			frames = append(frames, sentFrame{typ: fPing})
 		}
@@ -1502,6 +1545,9 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		c.repairsSent++
 	} else if isMember {
 		c.stripeAdd(of, p, b[own:], must)
+		if soloHalf && c.open != nil {
+			c.stripeClose(c.open, now, c.aheadConf())
+		}
 	}
 	if p.phase == crPhase {
 		c.cr.sent += float64(p.size)
@@ -1655,8 +1701,37 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 	}
 }
 
+// minFrameNeed returns the minimum frame room needed so a large report does
+// not crowd out pending control, OPEN, or STREAM frames into a 0-frame packet.
+func (c *Conn) minFrameNeed() int {
+	if c.windowsDue || len(c.ctrl) > 0 {
+		return 24
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	minNeed := 0
+	for _, s := range c.streams {
+		s.mu.Lock()
+		if !s.resetSent && !s.resetRecv {
+			if s.local && !s.openSent {
+				n := 1 + uvLen(s.id) + 1 + len(s.addr)
+				if minNeed == 0 || n < minNeed {
+					minNeed = n
+				}
+			} else if s.hasSendable(c.connPeerMax > c.connSent) {
+				n := 2 + uvLen(s.id) + uvLen(s.sendNext) + 2
+				if minNeed == 0 || n < minNeed {
+					minNeed = n
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
+	return minNeed
+}
+
 // fill adds control frames, then data, to the packet.
-func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
+func (c *Conn) fill(b []byte, maxPacket, ownLimit int, frames []sentFrame) ([]byte, []sentFrame) {
 	// This end's windows, where they are not the usual, go with the first
 	// packet it has occasion to build: by themselves if nothing else does.
 	if c.windowsDue {
@@ -1683,7 +1758,7 @@ func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sent
 		frames = append(frames, sentFrame{typ: f.typ, id: f.id, max: f.max, off: f.off, code: f.code})
 		c.ctrl = c.ctrl[1:]
 	}
-	b, frames = c.fillDatagrams(b, maxPacket, frames)
+	b, frames = c.fillDatagrams(b, maxPacket, ownLimit, frames)
 	c.mu.Lock()
 	ss := make([]*Stream, 0, len(c.streams))
 	for _, s := range c.streams {
@@ -1694,36 +1769,39 @@ func (c *Conn) fill(b []byte, maxPacket int, frames []sentFrame) ([]byte, []sent
 	// stream cannot starve the rest.
 	n := len(ss)
 	for k := 0; k < n; k++ {
-		s := ss[(int(c.pn)+k)%n]
-		room := maxPacket - len(b) - streamFrameOverhead
-		if room <= 0 {
+		if len(b)+3 > maxPacket {
 			return b, frames
 		}
-		b, frames = c.fillStream(s, b, maxPacket, frames)
+		s := ss[(int(c.pn)+k)%n]
+		b, frames = c.fillStream(s, b, maxPacket, ownLimit, frames)
 	}
 	return b, frames
 }
 
-func (c *Conn) fillStream(s *Stream, b []byte, maxPacket int, frames []sentFrame) ([]byte, []sentFrame) {
+func (c *Conn) fillStream(s *Stream, b []byte, maxPacket, ownLimit int, frames []sentFrame) ([]byte, []sentFrame) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.resetSent || s.resetRecv {
 		return b, frames
 	}
 	if s.local && !s.openSent {
-		if nb := appendOpen(b, s.id, s.addr); len(nb)+streamFrameOverhead < maxPacket {
+		nb := appendOpen(b, s.id, s.addr)
+		if len(nb) <= maxPacket {
 			b = nb
 			frames = append(frames, sentFrame{typ: fOpen, id: s.id})
 			s.openSent = true
 		} else {
+			if c.headLen+len(nb)-len(b) > ownLimit {
+				// Cannot fit in any standalone packet at the current MTU:
+				// fail the stream instead of spinning wantSend forever.
+				s.err = errors.New("stream: address too long for packet")
+				s.resetSent = true
+				s.cond.Broadcast()
+			}
 			return b, frames
 		}
 	}
 	for {
-		room := maxPacket - len(b) - streamFrameOverhead
-		if room <= 0 {
-			return b, frames
-		}
 		var off, n uint64
 		fin := false
 		end := s.finOff()
@@ -1736,6 +1814,10 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket int, frames []sentFrame
 		if end > limit {
 			end = limit
 		}
+		room := streamMaxData(maxPacket-len(b), s.id, s.sendNext)
+		if room < 0 {
+			return b, frames
+		}
 		if s.sendNext >= end {
 			if s.finQueued() && !s.finSent && s.sendNext == s.finOff() {
 				off, n, fin = s.sendNext, 0, true // only the FIN is left: it goes alone
@@ -1743,6 +1825,9 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket int, frames []sentFrame
 				return b, frames
 			}
 		} else {
+			if room == 0 {
+				return b, frames
+			}
 			off, n = s.sendNext, end-s.sendNext
 			if n > uint64(room) {
 				n = uint64(room)
