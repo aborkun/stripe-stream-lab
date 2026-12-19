@@ -935,10 +935,15 @@ func (rg *retiredGen) take(idx int) bool {
 }
 
 // rebuild returns the sources missing from have (nil where missing), by
-// index, or nil while the repairs do not determine them. It picks as many
-// independent repairs as sources are missing, takes the sources that arrived
-// out of those, and solves for the missing ones alone.
+// index, or nil while the repairs do not determine them. It factors the
+// missing-column submatrix once via column-by-column LU with lazy repair
+// selection, then replays known-source subtraction and triangular solves over
+// 64-byte padded rows four destinations at a time.
 func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
+	k := len(have)
+	if k == 0 || e < symLenHdr {
+		return nil
+	}
 	var missing []int
 	for i, p := range have {
 		if p == nil {
@@ -949,86 +954,343 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 	if m == 0 || len(reps) < m {
 		return nil
 	}
-	var picked []repairRow
-	var a [][]byte     // their coefficients at the missing columns
-	var basis [][]byte // the same, reduced to echelon form, to tell the independent ones
-	var lead []int
-	for _, rp := range reps {
-		if len(rp.coded) != e {
-			continue
-		}
-		c := coeffsFor(rp.seed, len(have), rp.mixed)
-		row := make([]byte, m)
-		for t, i := range missing {
-			row[t] = c[i]
-		}
-		red := append([]byte(nil), row...)
-		for j, br := range basis {
-			if f := red[lead[j]]; f != 0 {
-				addMul(red, br, f)
-			}
-		}
-		col := -1
-		for t, v := range red {
-			if v != 0 {
-				col = t
-				break
-			}
-		}
-		if col < 0 {
-			continue // dependent on those picked
-		}
-		scale(red, ginv(red[col]))
-		basis, lead = append(basis, red), append(lead, col)
-		picked, a = append(picked, rp), append(a, row)
-		if len(picked) == m {
-			break
-		}
+
+	stride := rowStride(e)
+	var symStack [1536]byte
+	var symBuf []byte
+	if stride <= len(symStack) {
+		symBuf = symStack[:stride]
+	} else {
+		symBuf = make([]byte, stride)
 	}
-	if len(picked) < m {
-		return nil
-	}
-	b := make([][]byte, m)
-	var hdr [symLenHdr]byte
-	for j, rp := range picked {
-		c := coeffsFor(rp.seed, len(have), rp.mixed)
-		rhs := append([]byte(nil), rp.coded...)
-		for i, p := range have {
-			f := c[i]
-			if p == nil || f == 0 {
+
+	// Fast path for a single missing source: no matrix factorization needed.
+	if m == 1 {
+		missIdx := missing[0]
+		var cStack [MaxGenK]byte
+		var c []byte
+		if k <= len(cStack) {
+			c = cStack[:k]
+		} else {
+			c = make([]byte, k)
+		}
+		for _, rp := range reps {
+			if len(rp.coded) != e {
 				continue
 			}
-			binary.BigEndian.PutUint16(hdr[:], uint16(len(p)))
-			addMul(rhs[:symLenHdr], hdr[:], f)
-			if n := min(len(p), e-symLenHdr); n > 0 {
-				addMul(rhs[symLenHdr:symLenHdr+n], p[:n], f)
+			fillCoeffsFor(rp.seed, c, rp.mixed)
+			if c[missIdx] == 0 {
+				continue
 			}
+			rhs := make([]byte, stride)
+			copy(rhs[:e], rp.coded)
+			for i, p := range have {
+				if p == nil || len(p) == 0 {
+					continue
+				}
+				f := c[i]
+				if f == 0 {
+					continue
+				}
+				n := min(len(p), e-symLenHdr)
+				need := symLenHdr + n
+				w := rowStride(need)
+				binary.BigEndian.PutUint16(symBuf[:symLenHdr], uint16(len(p)))
+				copy(symBuf[symLenHdr:need], p[:n])
+				clear(symBuf[need:w])
+				addMul(rhs[:w], symBuf[:w], f)
+			}
+			scale(rhs, ginv(c[missIdx]))
+			n := int(binary.BigEndian.Uint16(rhs[:symLenHdr]))
+			if symLenHdr+n > e {
+				return nil
+			}
+			return map[int][]byte{missIdx: rhs[symLenHdr : symLenHdr+n : symLenHdr+n]}
 		}
-		b[j] = rhs
+		return nil
 	}
+
+	var validStack [64]int
+	var valid []int
+	if len(reps) <= len(validStack) {
+		valid = validStack[:0]
+	} else {
+		valid = make([]int, 0, len(reps))
+	}
+	for i, rp := range reps {
+		if len(rp.coded) == e {
+			valid = append(valid, i)
+		}
+	}
+	if len(valid) < m {
+		return nil
+	}
+
+	// Phase 1: single-pass column-by-column LU factorization over the m missing
+	// columns. Load the first m valid repairs eagerly; pull extra repairs
+	// lazily only if a zero pivot is hit.
+	lu := make([]byte, m*m)
+	fullCoeffs := make([]byte, m*k)
+	picked := make([]repairRow, m)
+	order := make([]int, m)
+	for r := 0; r < m; r++ {
+		rp := reps[valid[r]]
+		picked[r] = rp
+		order[r] = r
+		fc := fullCoeffs[r*k : (r+1)*k]
+		fillCoeffsFor(rp.seed, fc, rp.mixed)
+		row := lu[r*m : (r+1)*m]
+		for t, idx := range missing {
+			row[t] = fc[idx]
+		}
+	}
+	nextCand := m
+
+	var candFull []byte
+	var candRow []byte
+
 	for col := 0; col < m; col++ {
-		sel := col
-		for a[sel][col] == 0 {
-			sel++
+		p := col
+		for p < len(order) && lu[order[p]*m+col] == 0 {
+			p++
 		}
-		a[col], a[sel], b[col], b[sel] = a[sel], a[col], b[sel], b[col]
-		inv := ginv(a[col][col])
-		scale(a[col], inv)
-		scale(b[col], inv)
-		for i := range a {
-			if f := a[i][col]; i != col && f != 0 {
-				addMul(a[i], a[col], f)
-				addMul(b[i], b[col], f)
+		for p == len(order) {
+			if nextCand >= len(valid) {
+				return nil // not full rank
+			}
+			rp := reps[valid[nextCand]]
+			nextCand++
+			if candFull == nil {
+				candFull = make([]byte, k)
+				candRow = make([]byte, m)
+			}
+			fillCoeffsFor(rp.seed, candFull, rp.mixed)
+			for t, idx := range missing {
+				candRow[t] = candFull[idx]
+			}
+			// Replay columns 0..col-1 on candRow; multipliers stay in candRow[:col].
+			for j := 0; j < col; j++ {
+				if f := candRow[j]; f != 0 {
+					piv := order[j]
+					addMul(candRow[j+1:m], lu[piv*m+j+1:piv*m+m], f)
+				}
+			}
+			if candRow[col] != 0 {
+				idx := len(picked)
+				picked = append(picked, rp)
+				fullCoeffs = append(fullCoeffs, candFull...)
+				lu = append(lu, candRow...)
+				order = append(order, idx)
+				p = len(order) - 1
+				break
+			}
+			nonZero := false
+			for t := col + 1; t < m; t++ {
+				if candRow[t] != 0 {
+					nonZero = true
+					break
+				}
+			}
+			if nonZero {
+				idx := len(picked)
+				picked = append(picked, rp)
+				fullCoeffs = append(fullCoeffs, candFull...)
+				lu = append(lu, candRow...)
+				order = append(order, idx)
+			}
+		}
+
+		order[col], order[p] = order[p], order[col]
+		piv := order[col]
+		inv := ginv(lu[piv*m+col])
+		lu[piv*m+col] = inv
+		if col+1 < m {
+			pivTail := lu[piv*m+col+1 : piv*m+m]
+			scale(pivTail, inv)
+			var rows [4][]byte
+			var cf [4]byte
+			cnt := 0
+			for _, r := range order[col+1:] {
+				if f := lu[r*m+col]; f != 0 {
+					rows[cnt] = lu[r*m+col+1 : r*m+m]
+					cf[cnt] = f
+					cnt++
+					if cnt == 4 {
+						addMul4(rows[0], rows[1], rows[2], rows[3], pivTail, cf[0], cf[1], cf[2], cf[3])
+						cnt = 0
+					}
+				}
+			}
+			for t := 0; t < cnt; t++ {
+				addMul(rows[t], pivTail, cf[t])
 			}
 		}
 	}
+
+	// Phase 2 + Phase 3 (forward L): allocate one padded RHS slab and keep
+	// groups of four target rows resident in L1d across known-source
+	// subtraction and forward elimination.
+	pivots := order[:m]
+	bSlab := make([]byte, m*stride)
+	b := make([][]byte, m)
+	for t := 0; t < m; t++ {
+		b[t] = bSlab[t*stride : (t+1)*stride]
+	}
+
+	if m >= 8 {
+		knownIdx := make([]int, 0, k-m)
+		for i, p := range have {
+			if p != nil && len(p) > 0 {
+				knownIdx = append(knownIdx, i)
+			}
+		}
+		var knownSlab []byte
+		var knownW []int
+		if len(knownIdx) > 0 {
+			knownSlab = make([]byte, len(knownIdx)*stride)
+			knownW = make([]int, len(knownIdx))
+			for ki, i := range knownIdx {
+				p := have[i]
+				n := min(len(p), e-symLenHdr)
+				need := symLenHdr + n
+				w := rowStride(need)
+				knownW[ki] = w
+				dst := knownSlab[ki*stride : ki*stride+need]
+				binary.BigEndian.PutUint16(dst[:symLenHdr], uint16(len(p)))
+				copy(dst[symLenHdr:], p[:n])
+			}
+		}
+
+		for t0 := 0; t0 < m; t0 += 4 {
+			tEnd := min(t0+4, m)
+			for t := t0; t < tEnd; t++ {
+				copy(b[t][:e], picked[pivots[t]].coded)
+			}
+			if tEnd-t0 == 4 {
+				d0, d1, d2, d3 := b[t0], b[t0+1], b[t0+2], b[t0+3]
+				if len(knownIdx) > 0 {
+					fc0 := fullCoeffs[pivots[t0]*k:]
+					fc1 := fullCoeffs[pivots[t0+1]*k:]
+					fc2 := fullCoeffs[pivots[t0+2]*k:]
+					fc3 := fullCoeffs[pivots[t0+3]*k:]
+					for ki, i := range knownIdx {
+						w := knownW[ki]
+						sym := knownSlab[ki*stride : ki*stride+w]
+						addMul4(d0[:w], d1[:w], d2[:w], d3[:w], sym, fc0[i], fc1[i], fc2[i], fc3[i])
+					}
+				}
+				if t0 > 0 {
+					l0 := lu[pivots[t0]*m:]
+					l1 := lu[pivots[t0+1]*m:]
+					l2 := lu[pivots[t0+2]*m:]
+					l3 := lu[pivots[t0+3]*m:]
+					for col := 0; col < t0; col++ {
+						addMul4(d0, d1, d2, d3, b[col], l0[col], l1[col], l2[col], l3[col])
+					}
+				}
+			} else {
+				for t := t0; t < tEnd; t++ {
+					dt := b[t]
+					if len(knownIdx) > 0 {
+						fct := fullCoeffs[pivots[t]*k:]
+						for ki, i := range knownIdx {
+							w := knownW[ki]
+							addMul(dt[:w], knownSlab[ki*stride:ki*stride+w], fct[i])
+						}
+					}
+					if t0 > 0 {
+						lt := lu[pivots[t]*m:]
+						for col := 0; col < t0; col++ {
+							addMul(dt, b[col], lt[col])
+						}
+					}
+				}
+			}
+			for t := t0; t < tEnd; t++ {
+				scale(b[t], lu[pivots[t]*m+t])
+				for r := t + 1; r < tEnd; r++ {
+					addMul(b[r], b[t], lu[pivots[r]*m+t])
+				}
+			}
+		}
+	} else {
+		for t, r := range pivots {
+			copy(b[t][:e], picked[r].coded)
+		}
+		for i, p := range have {
+			if p == nil || len(p) == 0 {
+				continue
+			}
+			n := min(len(p), e-symLenHdr)
+			need := symLenHdr + n
+			w := rowStride(need)
+			binary.BigEndian.PutUint16(symBuf[:symLenHdr], uint16(len(p)))
+			copy(symBuf[symLenHdr:need], p[:n])
+			clear(symBuf[need:w])
+			sym := symBuf[:w]
+
+			t := 0
+			for ; t+4 <= m; t += 4 {
+				addMul4(b[t][:w], b[t+1][:w], b[t+2][:w], b[t+3][:w], sym,
+					fullCoeffs[pivots[t]*k+i], fullCoeffs[pivots[t+1]*k+i],
+					fullCoeffs[pivots[t+2]*k+i], fullCoeffs[pivots[t+3]*k+i])
+			}
+			for ; t < m; t++ {
+				addMul(b[t][:w], sym, fullCoeffs[pivots[t]*k+i])
+			}
+		}
+		for col := 0; col < m; col++ {
+			scale(b[col], lu[pivots[col]*m+col])
+			t := col + 1
+			for ; t+4 <= m; t += 4 {
+				addMul4(b[t], b[t+1], b[t+2], b[t+3], b[col],
+					lu[pivots[t]*m+col], lu[pivots[t+1]*m+col],
+					lu[pivots[t+2]*m+col], lu[pivots[t+3]*m+col])
+			}
+			for ; t < m; t++ {
+				addMul(b[t], b[col], lu[pivots[t]*m+col])
+			}
+		}
+	}
+
+	// Phase 3 (backward U): 4-row cache-blocked back-substitution.
+	for tEnd := m; tEnd > 0; {
+		t0 := tEnd - 4
+		if t0 < 0 {
+			t0 = 0
+		}
+		if tEnd-t0 == 4 {
+			d0, d1, d2, d3 := b[t0], b[t0+1], b[t0+2], b[t0+3]
+			u0 := lu[pivots[t0]*m:]
+			u1 := lu[pivots[t0+1]*m:]
+			u2 := lu[pivots[t0+2]*m:]
+			u3 := lu[pivots[t0+3]*m:]
+			for col := tEnd; col < m; col++ {
+				addMul4(d0, d1, d2, d3, b[col], u0[col], u1[col], u2[col], u3[col])
+			}
+		} else {
+			for t := t0; t < tEnd; t++ {
+				ut := lu[pivots[t]*m:]
+				for col := tEnd; col < m; col++ {
+					addMul(b[t], b[col], ut[col])
+				}
+			}
+		}
+		for col := tEnd - 1; col > t0; col-- {
+			for r := t0; r < col; r++ {
+				addMul(b[r], b[col], lu[pivots[r]*m+col])
+			}
+		}
+		tEnd = t0
+	}
+
 	out := make(map[int][]byte, m)
 	for t, i := range missing {
 		n := int(binary.BigEndian.Uint16(b[t][:symLenHdr]))
-		if symLenHdr+n > len(b[t]) {
+		if symLenHdr+n > e {
 			return nil // corrupt (cannot happen with consistent peers)
 		}
-		out[i] = b[t][symLenHdr : symLenHdr+n]
+		out[i] = b[t][symLenHdr : symLenHdr+n : symLenHdr+n]
 	}
 	return out
 }

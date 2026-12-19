@@ -182,6 +182,75 @@ func TestBlockRepairBatchAndNonSequential(t *testing.T) {
 	})
 }
 
+func TestRebuildLargeAndRankDeficient(t *testing.T) {
+	rng := rand.New(rand.NewSource(23))
+	const k = 512
+	srcs := make([][]byte, k)
+	for i := range srcs {
+		if i == 0 || i == 255 {
+			srcs[i] = []byte{} // empty payloads both known and missing
+			continue
+		}
+		srcs[i] = make([]byte, 618) // E = 620B
+		rng.Read(srcs[i])
+	}
+	blk := NewBlock(srcs)
+	if blk.E() != 620 {
+		t.Fatalf("E = %d, want 620", blk.E())
+	}
+
+	// Test m across fast path (1), small path (5, 7), blocked path (8, 52, 104, 205),
+	// with every kernel, including rank-deficient streams and extra repairs.
+	for _, m := range []int{1, 5, 7, 8, 52, 104, 205} {
+		have := append([][]byte(nil), srcs...)
+		perm := rng.Perm(k)
+		for _, idx := range perm[:m] {
+			have[idx] = nil
+		}
+		var reps []Repair
+		// Inject duplicate repairs, wrong-length repairs, and linearly dependent
+		// combinations ahead of the genuine independent repairs.
+		base := m * 10
+		s0, c0 := blk.Repair(base)
+		s1, c1 := blk.Repair(base + 1)
+		reps = append(reps,
+			Repair{Seed: s0, Coded: c0},
+			Repair{Seed: s0, Coded: bytes.Clone(c0)}, // duplicate at front
+			Repair{Seed: 999999, Coded: []byte("short")},
+		)
+		for r := 1; r < m+3; r++ {
+			s, c := blk.Repair(base + r)
+			reps = append(reps, Repair{Seed: s, Coded: c})
+			if r == m/2 {
+				reps = append(reps, Repair{Seed: s1, Coded: bytes.Clone(c1)}) // duplicate in middle
+			}
+		}
+
+		// Insufficient rank must return nil without mutating inputs.
+		if m > 1 {
+			bad := make([]Repair, m)
+			for i := range bad {
+				bad[i] = Repair{Seed: s0, Coded: bytes.Clone(c0)}
+			}
+			if got := Rebuild(have, bad, blk.E()); got != nil {
+				t.Fatalf("m=%d: rank-1 repairs unexpectedly decoded", m)
+			}
+		}
+
+		with(t, func(name string) {
+			got := Rebuild(have, reps, blk.E())
+			if len(got) != m {
+				t.Fatalf("%s m=%d: got %d rebuilt, want %d", name, m, len(got), m)
+			}
+			for _, idx := range perm[:m] {
+				if !bytes.Equal(got[idx], srcs[idx]) {
+					t.Fatalf("%s m=%d: source %d mismatch", name, m, idx)
+				}
+			}
+		})
+	}
+}
+
 func TestEncoderReuseAndRetentionBitExact(t *testing.T) {
 	for _, mixed := range []bool{false, true} {
 		for _, retain := range []int{0, 4} {
