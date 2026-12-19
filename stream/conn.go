@@ -296,6 +296,15 @@ type Conn struct {
 	snap             Stats                 // published by the loop under mu, for Stats
 	connConsumedBase uint64                // what streams since forgotten had consumed
 	forgotten        map[uint64]goneStream // streams forgotten lately
+
+	// Incremental O(1) inflight tracking for repairs of stripes already whole.
+	doneRepBytes int           // sum of p.size for unacked repairs with p.doneRep
+	doneRepAbove int           // subset of doneRepBytes with p.pn > c.far.largest
+	doneAbove    []*sentPacket // unacked done-stripe repairs with p.pn > c.far.largest
+
+	lastSetIdx     int      // O(1) hint for findSet
+	lastPeerStream *Stream  // O(1) hint for peerStream (under c.mu)
+	gatherHave     [][]byte // reusable scratch buffer for gather()
 }
 
 // goneStream is a stream forgotten lately: a peer's is not opened again by a
@@ -327,12 +336,14 @@ type sentPacket struct {
 	phase       uint8 // the congestion controller's, when it was sent
 	cycle       uint8 // and its gain cycle (bbr.cycleID)
 
-	mark   uint64  // the watermark it carried
-	st     *stripe // the stripe it is of, or is a repair of
-	repair bool    // a repair of st
-	b      []byte  // the packet as it went, until st has it laid out for coding or is whole
-	must   bool    // something in it has to arrive
-	in     bool    // the far end has it: below the number nothing is missing under, or its stripe is whole
+	mark    uint64  // the watermark it carried
+	st      *stripe // the stripe it is of, or is a repair of
+	repair  bool    // a repair of st
+	b       []byte  // the packet as it went, until st has it laid out for coding or is whole
+	must    bool    // something in it has to arrive
+	in      bool    // the far end has it: below the number nothing is missing under, or its stripe is whole
+	settled bool    // removed from c.unacked by settle
+	doneRep bool    // repair of a stripe already marked done while still in c.unacked
 }
 
 type sentFrame struct {
@@ -881,7 +892,11 @@ func (c *Conn) stream(id uint64) *Stream {
 func (c *Conn) peerStream(id uint64) *Stream {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if s := c.lastPeerStream; s != nil && s.id == id && !c.closed {
+		return s
+	}
 	if s := c.streams[id]; s != nil {
+		c.lastPeerStream = s
 		return s
 	}
 	peerOdd := !c.cfg.Client
@@ -902,6 +917,7 @@ func (c *Conn) peerStream(id uint64) *Stream {
 	}
 	s := newStream(c, id, "", false)
 	c.streams[id] = s
+	c.lastPeerStream = s
 	return s
 }
 
@@ -953,16 +969,15 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 			// first sending, so they can overlap what is delivered and each other.
 			for len(s.segs) > 0 && s.segs[0].off <= s.recvNext {
 				sg := s.popSegment()
-				if s.segOffs != nil {
-					delete(s.segOffs, sg.off)
-				}
 				if e := sg.off + uint64(len(sg.b)); e > s.recvNext {
 					s.deliverLocked(sg.b[s.recvNext-sg.off:])
 				}
 			}
 			if len(s.segs) == 0 {
-				s.segs = nil
-				s.segOffs = nil
+				if cap(s.segs) > 4096 {
+					s.segs = nil
+				}
+				s.resetSegSeen()
 			}
 		}
 	}
@@ -1731,6 +1746,9 @@ func (c *Conn) reap() {
 		if done {
 			c.connConsumedBase += consumed
 			delete(c.streams, id)
+			if c.lastPeerStream == s {
+				c.lastPeerStream = nil
+			}
 			c.forgotten[id] = goneStream{time.Now(), high}
 		}
 	}

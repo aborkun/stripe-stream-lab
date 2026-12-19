@@ -54,8 +54,10 @@ type Stream struct {
 	pace       uint64
 	took       uint64
 	tookAt     time.Time
-	segs       []segment      // min-heap by offset
-	segOffs    map[uint64]int // offset -> longest kept length, allocated lazily for large queues
+	segs         []segment     // min-heap by offset
+	segSeen      []segOffEntry // open-addressed table for duplicate-offset dedup (allocated lazily)
+	segGen       uint32        // generation counter for O(1) clearing of segSeen
+	segSeenCount int
 	finRecv    bool
 	recvFinOff uint64
 
@@ -275,7 +277,8 @@ func (s *Stream) consumedTotal() uint64 { return s.consumed }
 func (s *Stream) writeOffLocked() {
 	s.consumed = max(s.consumed, s.recvHigh)
 	s.segs = nil
-	s.segOffs = nil
+	s.segSeen = nil
+	s.segSeenCount = 0
 }
 
 // recvLimit is how far the peer may send: the stream's window beyond what
@@ -351,11 +354,107 @@ func segLess(a, b segment) bool {
 	return a.off < b.off || (a.off == b.off && len(a.b) > len(b.b))
 }
 
+type segOffEntry struct {
+	off uint64
+	len int32
+	gen uint32
+}
+
+func segHash(off uint64, mask uint64) uint64 {
+	return ((off * 0x9e3779b97f4a7c15) >> 32) & mask
+}
+
+func (s *Stream) resetSegSeen() {
+	if len(s.segSeen) == 0 {
+		return
+	}
+	if len(s.segSeen) > 8192 {
+		s.segSeen = nil
+		s.segSeenCount = 0
+		return
+	}
+	s.segGen++
+	if s.segGen == 0 {
+		clear(s.segSeen)
+		s.segGen = 1
+	}
+	s.segSeenCount = 0
+}
+
+func (s *Stream) segSeenGrow(minCap int) {
+	newCap := len(s.segSeen) * 2
+	if newCap < minCap {
+		newCap = minCap
+	}
+	// If pruning already-delivered offsets (<= recvNext) leaves the table sparse,
+	// keep the current capacity instead of doubling needlessly.
+	if len(s.segSeen) >= minCap {
+		live := 0
+		gen := s.segGen
+		for i := range s.segSeen {
+			if s.segSeen[i].gen == gen && s.segSeen[i].off > s.recvNext {
+				live++
+			}
+		}
+		if live*4 < len(s.segSeen) {
+			newCap = len(s.segSeen)
+		}
+	}
+	tbl := make([]segOffEntry, newCap)
+	mask := uint64(newCap - 1)
+	gen := s.segGen
+	if gen == 0 {
+		gen = 1
+		s.segGen = 1
+	}
+	count := 0
+	for i := range s.segSeen {
+		e := s.segSeen[i]
+		if e.gen != gen || e.off <= s.recvNext {
+			continue
+		}
+		idx := segHash(e.off, mask)
+		for tbl[idx].gen == gen {
+			idx = (idx + 1) & mask
+		}
+		tbl[idx] = e
+		count++
+	}
+	s.segSeen = tbl
+	s.segSeenCount = count
+}
+
+func (s *Stream) segSeenCheckOrPut(off uint64, n int) bool {
+	if s.segSeenCount*2 >= len(s.segSeen) {
+		s.segSeenGrow(64)
+	}
+	tbl := s.segSeen
+	mask := uint64(len(tbl) - 1)
+	gen := s.segGen
+	idx := segHash(off, mask)
+	for {
+		e := &tbl[idx]
+		if e.gen != gen {
+			*e = segOffEntry{off: off, len: int32(n), gen: gen}
+			s.segSeenCount++
+			return true
+		}
+		if e.off == off {
+			if int(e.len) >= n {
+				return false
+			}
+			e.len = int32(n)
+			return true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
 // keepSegment keeps a copy of data at off in a min-heap ordered by offset:
 // duplicate offsets keep only strictly longer copies.
 func (s *Stream) keepSegment(off uint64, data []byte) {
-	const mapThreshold = 16
-	if s.segOffs == nil {
+	const tableThreshold = 16
+	if len(s.segSeen) == 0 {
 		for i := range s.segs {
 			if s.segs[i].off == off {
 				if len(s.segs[i].b) < len(data) {
@@ -364,18 +463,20 @@ func (s *Stream) keepSegment(off uint64, data []byte) {
 				return
 			}
 		}
-		if len(s.segs) >= mapThreshold {
-			s.segOffs = make(map[uint64]int, mapThreshold*2)
+		if len(s.segs) >= tableThreshold {
+			if s.segGen == 0 {
+				s.segGen = 1
+			}
+			s.segSeenGrow(64)
 			for i := range s.segs {
-				s.segOffs[s.segs[i].off] = len(s.segs[i].b)
+				s.segSeenCheckOrPut(s.segs[i].off, len(s.segs[i].b))
 			}
 		}
 	}
-	if s.segOffs != nil {
-		if prev, ok := s.segOffs[off]; ok && len(data) <= prev {
+	if len(s.segSeen) > 0 {
+		if !s.segSeenCheckOrPut(off, len(data)) {
 			return
 		}
-		s.segOffs[off] = len(data)
 	}
 	sg := segment{off, append([]byte(nil), data...)}
 	i := len(s.segs)

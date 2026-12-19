@@ -646,9 +646,29 @@ func (s *stripe) sure() float64 {
 // to find out; and a response that began meanwhile was not taken for a burst
 // after a pause.
 func (c *Conn) stripeDone(s *stripe) {
+	if s.done {
+		return
+	}
 	s.done = true
 	c.live--
 	s.aim, s.poke = 0, 0
+	if len(c.unacked) > 0 {
+		minPN := c.unacked[0].pn
+		for i := len(s.reps) - 1; i >= 0; i-- {
+			p := s.reps[i]
+			if p.settled || p.pn < minPN {
+				break
+			}
+			if !p.doneRep {
+				p.doneRep = true
+				c.doneRepBytes += p.size
+				if p.pn > c.far.largest {
+					c.doneRepAbove += p.size
+					c.doneAbove = append(c.doneAbove, p)
+				}
+			}
+		}
+	}
 	for _, p := range s.members {
 		p.b = nil
 	}
@@ -1095,8 +1115,27 @@ func (c *Conn) recvCap() int { return int(2*c.cfg.ConnWindow) + 4<<20 }
 
 // findSet is the position of the set beginning at first, or where it goes.
 func (c *Conn) findSet(first uint64) (int, bool) {
-	i := sort.Search(len(c.sets), func(i int) bool { return c.sets[i].first >= first })
-	return i, i < len(c.sets) && c.sets[i].first == first
+	n := len(c.sets)
+	if n == 0 {
+		return 0, false
+	}
+	if i := c.lastSetIdx; i < n && c.sets[i].first == first {
+		return i, true
+	}
+	last := n - 1
+	if c.sets[last].first == first {
+		c.lastSetIdx = last
+		return last, true
+	}
+	if c.sets[last].first < first {
+		return n, false
+	}
+	i := sort.Search(n, func(i int) bool { return c.sets[i].first >= first })
+	if i < n && c.sets[i].first == first {
+		c.lastSetIdx = i
+		return i, true
+	}
+	return i, false
 }
 
 // onRepair takes a repair symbol and rebuilds what it can.
@@ -1129,8 +1168,13 @@ func (c *Conn) onRepair(f *frame, now time.Time) {
 
 // gather is the packets of a set that are here, by index, and how many are
 // not: each kept packet says which stripe it is of and where in it.
+// The returned slice is backed by c.gatherHave and valid until the next gather.
 func (c *Conn) gather(set *recvSet) (have [][]byte, missing int) {
-	have = make([][]byte, set.k)
+	if cap(c.gatherHave) < set.k {
+		c.gatherHave = make([][]byte, set.k)
+	}
+	have = c.gatherHave[:set.k]
+	clear(have)
 	missing = set.k
 	for pn := set.first; pn <= set.first+set.span; pn++ {
 		if sl := c.store.slot(pn); sl != nil && sl.got && sl.first == set.first && sl.index < set.k && have[sl.index] == nil {
@@ -1161,6 +1205,16 @@ func (c *Conn) setsOnData(first uint64, now time.Time) {
 func (c *Conn) setTry(set *recvSet, now time.Time) {
 	if set.k == 0 || set.whole {
 		return // no repair of it has come, or none is needed
+	}
+	// set.got >= set.k - trueMissing, so estMissing <= trueMissing. Skip the
+	// O(span) gather scan until enough repairs have arrived or all originals
+	// are here.
+	estMissing := set.k - set.got
+	if set.rebuilding && estMissing > 0 {
+		return
+	}
+	if estMissing > 0 && len(set.repairs) < 2*estMissing {
+		return // wait for more
 	}
 	have, missing := c.gather(set)
 	if missing < 0 {

@@ -35,8 +35,8 @@ func TestKeepSegmentHeap(t *testing.T) {
 		t.Fatalf("duplicate spam grew heap to %d, want %d", len(s.segs), nSegs-1)
 	}
 	c.onStreamData(s, 0, payload[:segSize], false)
-	if len(s.segs) != 0 || s.segOffs != nil {
-		t.Fatalf("after drain: len(segs)=%d segOffs=%v, want 0/nil", len(s.segs), s.segOffs)
+	if len(s.segs) != 0 || s.segSeenCount != 0 {
+		t.Fatalf("after drain: len(segs)=%d segSeenCount=%d, want 0/0", len(s.segs), s.segSeenCount)
 	}
 	got := s.readQ.appendAt(nil, 0, s.readQ.len())
 	if !bytes.Equal(got, payload) {
@@ -59,7 +59,7 @@ func TestKeepSegmentHeap(t *testing.T) {
 		t.Fatalf("duplicate-length test failed: got %d of %d bytes, segs=%d", len(got2), len(data), len(s2.segs))
 	}
 
-	// 3. writeOffLocked clears both segs and segOffs.
+	// 3. writeOffLocked clears both segs and segSeen.
 	s3 := newStream(c2, 4, "x:1", false)
 	for i := 1; i <= 25; i++ {
 		s3.keepSegment(uint64(i*100), make([]byte, 100))
@@ -67,8 +67,8 @@ func TestKeepSegmentHeap(t *testing.T) {
 	s3.mu.Lock()
 	s3.writeOffLocked()
 	s3.mu.Unlock()
-	if s3.segs != nil || s3.segOffs != nil {
-		t.Fatalf("writeOffLocked did not clear segs/segOffs")
+	if s3.segs != nil || s3.segSeen != nil || s3.segSeenCount != 0 {
+		t.Fatalf("writeOffLocked did not clear segs/segSeen")
 	}
 }
 
@@ -122,13 +122,10 @@ func BenchmarkKeepSegment(b *testing.B) {
 					s.keepSegment(off, pkt)
 				}
 				for len(s.segs) > 0 {
-					sg := s.popSegment()
-					if s.segOffs != nil {
-						delete(s.segOffs, sg.off)
-					}
+					_ = s.popSegment()
 				}
 				s.segs = nil
-				s.segOffs = nil
+				s.resetSegSeen()
 			}
 		})
 	}

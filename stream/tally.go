@@ -390,22 +390,30 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 	}
 }
 
-// updateInflight recomputes bytes in flight, excluding repairs of stripes that
-// are already whole.
+// updateInflight recomputes bytes in flight in O(1), excluding repairs of
+// stripes that are already whole.
 func (c *Conn) updateInflight() {
-	doneAbove, need := 0, 0
-	for _, p := range c.unacked {
-		if p.repair && p.st != nil && p.st.done {
-			if p.pn > c.far.largest {
-				doneAbove += p.size
+	if len(c.doneAbove) > 0 {
+		n := 0
+		for _, p := range c.doneAbove {
+			if p.settled || p.pn <= c.far.largest {
+				c.doneRepAbove -= p.size
+				continue
 			}
-			continue
+			c.doneAbove[n] = p
+			n++
 		}
-		if p.pn != c.far.largest {
-			need += p.size
+		clear(c.doneAbove[n:])
+		c.doneAbove = c.doneAbove[:n]
+	}
+	largestSize := 0
+	if c.far.largest > 0 {
+		if p := c.sent(c.far.largest); p != nil && !p.doneRep {
+			largestSize = p.size
 		}
 	}
-	c.inflight = min(max(c.listed-int(c.far.ahead)-doneAbove, 0), need)
+	need := max(c.listed-c.doneRepBytes-largestSize, 0)
+	c.inflight = min(max(c.listed-int(c.far.ahead)-c.doneRepAbove, 0), need)
 }
 
 // settle takes out of the account of what is on its way the packets the far
@@ -431,6 +439,10 @@ func (c *Conn) settle(t *tally, was *farState) {
 	arrived := float64(t.bytes-t.ahead) - float64(was.bytes-was.ahead)
 	share := min(max(arrived/float64(sent), 0), 1)
 	for _, p := range c.unacked[:n] {
+		p.settled = true
+		if p.doneRep {
+			c.doneRepBytes -= p.size
+		}
 		got := float64(p.size) * share
 		c.cc.fateOf(p.phase, got, float64(p.size)-got)
 		c.cc.cycleFateOf(p.cycle, p.phase, got, float64(p.size)-got)
