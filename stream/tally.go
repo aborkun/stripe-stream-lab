@@ -30,7 +30,9 @@ const (
 	// is remembered for: the latest of the last one to two such spans.
 	lateSpan = 512
 	// maxStripesNamed is how many stripes one report speaks of, the oldest.
-	maxStripesNamed = 32
+	// Raised to 128 so high-BDP lossy paths (e.g. 1 Gbps @ 110 ms RTT, ~80+
+	// stripes across two RTTs) are not throttled by report truncation.
+	maxStripesNamed = 128
 )
 
 // tally is what a report says.
