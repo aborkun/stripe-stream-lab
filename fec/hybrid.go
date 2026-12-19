@@ -267,25 +267,25 @@ func (h *Hybrid12) Release() {
 // goroutine at a time. All scratch slices hold non-pointer primitives so GC
 // never scans them.
 type Workspace struct {
-	missing       []int
-	known         []int
-	colOf         []int
-	knownIdxOf    []int
-	pivRowOfCol   []int
-	freeCols      []int
-	basisEqIdx    []int
-	basisPivotCol []int
-	basisMat      []uint64
-	basisSrcMask  []uint64
-	curRow        []uint64
-	srcMaskTmp    []uint64
-	opStart       []int
-	opEnd         []int
-	elimOps       []int32
-	bitsBuf       []int
-	idxBuf        []int32
+	missing      []int
+	known        []int
+	colOf        []int
+	knownIdxOf   []int
+	missMask     []uint64
+	knownMask    []uint64
+	pivRowOfCol  []int
+	freeCols     []int
+	basisEqIdx   []int
+	basisMat     []uint64
+	basisSrcMask []uint64
+	curRow       []uint64
+	srcMaskTmp   []uint64
+	opStart      []int
+	opEnd        []int
+	elimOps      []int32
+	idxBuf       []int32
 
-	lowerMat  []byte
+	lowerCol  [][2]uint64
 	pKnown    [3][]byte
 	cUpper    [3][]byte
 	knownSlab []byte
@@ -293,6 +293,13 @@ type Workspace struct {
 	rhsLower  []byte
 	dummyRow  []byte
 	augCoeffs [4 * hybridH]byte
+}
+
+func growLowerCols(s [][2]uint64, n int) [][2]uint64 {
+	if cap(s) < n {
+		return make([][2]uint64, n)
+	}
+	return s[:n]
 }
 
 func growInts(s []int, n int) []int {
@@ -343,18 +350,27 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		}
 	}
 
+	srcWords := (n + 63) / 64
 	w.missing = w.missing[:0]
 	w.known = w.known[:0]
 	w.colOf = growInts(w.colOf, n)
 	w.knownIdxOf = growInts(w.knownIdxOf, n)
+	w.missMask = growUint64s(w.missMask, srcWords)
+	w.knownMask = growUint64s(w.knownMask, srcWords)
+	clear(w.missMask)
+	clear(w.knownMask)
 	for i, s := range have {
+		bit := uint64(1) << (uint(i) & 63)
+		sw := i >> 6
 		if s == nil {
 			w.colOf[i] = len(w.missing)
 			w.knownIdxOf[i] = -1
+			w.missMask[sw] |= bit
 			w.missing = append(w.missing, i)
 		} else {
 			w.colOf[i] = -1
 			w.knownIdxOf[i] = len(w.known)
+			w.knownMask[sw] |= bit
 			w.known = append(w.known, i)
 		}
 	}
@@ -370,7 +386,6 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 	nKnown := len(w.known)
 	totalCols := m + hybridH
 	nWords := (totalCols + 63) / 64
-	srcWords := (n + 63) / 64
 
 	// ---- Phase 1a: Bitset GF(2) elimination on [B_missing | J] ----
 	w.pivRowOfCol = growInts(w.pivRowOfCol, totalCols)
@@ -378,88 +393,229 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		w.pivRowOfCol[i] = -1
 	}
 	w.basisEqIdx = growInts(w.basisEqIdx, totalCols)
-	w.basisPivotCol = growInts(w.basisPivotCol, totalCols)
 	w.basisMat = growUint64s(w.basisMat, totalCols*nWords)
 	w.basisSrcMask = growUint64s(w.basisSrcMask, totalCols*srcWords)
-	w.curRow = growUint64s(w.curRow, nWords)
 	w.srcMaskTmp = growUint64s(w.srcMaskTmp, srcWords)
 	w.opStart = growInts(w.opStart, totalCols)
 	w.opEnd = growInts(w.opEnd, totalCols)
 	w.elimOps = w.elimOps[:0]
 
 	colOf := w.colOf
+	missMask := w.missMask
+	knownMask := w.knownMask
 	pivRowOfCol := w.pivRowOfCol
-	cur := w.curRow
+	basisMat := w.basisMat
 	srcMaskTmp := w.srcMaskTmp
 	jWord := m >> 6
 	jShift := uint(m & 63)
+	tailMask := ^uint64(0)
+	if rem := n & 63; rem != 0 {
+		tailMask = (uint64(1) << uint(rem)) - 1
+	}
 
 	t := 0
-	for eqIdx := range eq {
-		if t == totalCols {
-			break
-		}
-		clear(cur)
-
-		st := sm64(salt ^ (uint64(eq[eqIdx].Row) << 16) ^ hybridRConst)
-		for sw := 0; sw < srcWords; sw++ {
-			s0 := st.next()
-			s1 := st.next()
-			s2 := st.next()
-			mask := s0 & s1 & s2
-			if sw == srcWords-1 {
-				if rem := n & 63; rem != 0 {
-					mask &= (uint64(1) << uint(rem)) - 1
+	switch nWords {
+	case 1:
+		for eqIdx := range eq {
+			if t == totalCols {
+				break
+			}
+			var c0 uint64
+			st := sm64(salt ^ (uint64(eq[eqIdx].Row) << 16) ^ hybridRConst)
+			for sw := 0; sw < srcWords; sw++ {
+				s0 := st.next()
+				s1 := st.next()
+				s2 := st.next()
+				raw := s0 & s1 & s2
+				if sw == srcWords-1 {
+					raw &= tailMask
+				}
+				srcMaskTmp[sw] = raw & knownMask[sw]
+				mm := raw & missMask[sw]
+				base := sw * 64
+				for mm != 0 {
+					bit := bits.TrailingZeros64(mm)
+					mm &= mm - 1
+					c0 |= uint64(1) << uint(colOf[base+bit])
 				}
 			}
-			srcMaskTmp[sw] = mask
-			base := sw * 64
-			for mask != 0 {
-				bit := bits.TrailingZeros64(mask)
-				mask &= mask - 1
-				if mc := colOf[base+bit]; mc >= 0 {
+			c0 |= (st.next() & 0xfff) << jShift
+
+			opsStart := len(w.elimOps)
+			accepted := false
+			for c0 != 0 {
+				col := bits.TrailingZeros64(c0)
+				p := pivRowOfCol[col]
+				if p < 0 {
+					pivRowOfCol[col] = t
+					w.basisEqIdx[t] = eqIdx
+					basisMat[t] = c0
+					copy(w.basisSrcMask[t*srcWords:(t+1)*srcWords], srcMaskTmp)
+					w.opStart[t] = opsStart
+					w.opEnd[t] = len(w.elimOps)
+					t++
+					accepted = true
+					break
+				}
+				c0 ^= basisMat[p]
+				w.elimOps = append(w.elimOps, int32(p))
+			}
+			if !accepted {
+				w.elimOps = w.elimOps[:opsStart]
+			}
+		}
+
+	case 2:
+		for eqIdx := range eq {
+			if t == totalCols {
+				break
+			}
+			var c0, c1 uint64
+			st := sm64(salt ^ (uint64(eq[eqIdx].Row) << 16) ^ hybridRConst)
+			for sw := 0; sw < srcWords; sw++ {
+				s0 := st.next()
+				s1 := st.next()
+				s2 := st.next()
+				raw := s0 & s1 & s2
+				if sw == srcWords-1 {
+					raw &= tailMask
+				}
+				srcMaskTmp[sw] = raw & knownMask[sw]
+				mm := raw & missMask[sw]
+				base := sw * 64
+				for mm != 0 {
+					bit := bits.TrailingZeros64(mm)
+					mm &= mm - 1
+					mc := colOf[base+bit]
+					if mc < 64 {
+						c0 |= uint64(1) << uint(mc)
+					} else {
+						c1 |= uint64(1) << uint(mc-64)
+					}
+				}
+			}
+			jm := st.next() & 0xfff
+			if jWord == 0 {
+				c0 |= jm << jShift
+				if jShift > 52 {
+					c1 |= jm >> (64 - jShift)
+				}
+			} else {
+				c1 |= jm << jShift
+			}
+
+			opsStart := len(w.elimOps)
+			accepted := false
+			for c0 != 0 {
+				col := bits.TrailingZeros64(c0)
+				p := pivRowOfCol[col]
+				if p < 0 {
+					pivRowOfCol[col] = t
+					w.basisEqIdx[t] = eqIdx
+					basisMat[2*t] = c0
+					basisMat[2*t+1] = c1
+					copy(w.basisSrcMask[t*srcWords:(t+1)*srcWords], srcMaskTmp)
+					w.opStart[t] = opsStart
+					w.opEnd[t] = len(w.elimOps)
+					t++
+					accepted = true
+					break
+				}
+				c0 ^= basisMat[2*p]
+				c1 ^= basisMat[2*p+1]
+				w.elimOps = append(w.elimOps, int32(p))
+			}
+			if !accepted {
+				for c1 != 0 {
+					col := 64 + bits.TrailingZeros64(c1)
+					p := pivRowOfCol[col]
+					if p < 0 {
+						pivRowOfCol[col] = t
+						w.basisEqIdx[t] = eqIdx
+						basisMat[2*t] = 0
+						basisMat[2*t+1] = c1
+						copy(w.basisSrcMask[t*srcWords:(t+1)*srcWords], srcMaskTmp)
+						w.opStart[t] = opsStart
+						w.opEnd[t] = len(w.elimOps)
+						t++
+						accepted = true
+						break
+					}
+					c1 ^= basisMat[2*p+1]
+					w.elimOps = append(w.elimOps, int32(p))
+				}
+			}
+			if !accepted {
+				w.elimOps = w.elimOps[:opsStart]
+			}
+		}
+
+	default:
+		w.curRow = growUint64s(w.curRow, nWords)
+		cur := w.curRow
+		for eqIdx := range eq {
+			if t == totalCols {
+				break
+			}
+			clear(cur)
+
+			st := sm64(salt ^ (uint64(eq[eqIdx].Row) << 16) ^ hybridRConst)
+			for sw := 0; sw < srcWords; sw++ {
+				s0 := st.next()
+				s1 := st.next()
+				s2 := st.next()
+				raw := s0 & s1 & s2
+				if sw == srcWords-1 {
+					raw &= tailMask
+				}
+				srcMaskTmp[sw] = raw & knownMask[sw]
+				mm := raw & missMask[sw]
+				base := sw * 64
+				for mm != 0 {
+					bit := bits.TrailingZeros64(mm)
+					mm &= mm - 1
+					mc := colOf[base+bit]
 					cur[mc>>6] |= uint64(1) << (uint(mc) & 63)
 				}
 			}
-		}
 
-		jm := st.next() & 0xfff
-		cur[jWord] |= jm << jShift
-		if jShift > 52 {
-			cur[jWord+1] |= jm >> (64 - jShift)
-		}
+			jm := st.next() & 0xfff
+			cur[jWord] |= jm << jShift
+			if jShift > 52 {
+				cur[jWord+1] |= jm >> (64 - jShift)
+			}
 
-		opsStart := len(w.elimOps)
-		accepted := false
-		startW := 0
-		for startW < nWords {
-			word := cur[startW]
-			if word == 0 {
-				startW++
-				continue
+			opsStart := len(w.elimOps)
+			accepted := false
+			startW := 0
+			for startW < nWords {
+				word := cur[startW]
+				if word == 0 {
+					startW++
+					continue
+				}
+				col := startW*64 + bits.TrailingZeros64(word)
+				p := pivRowOfCol[col]
+				if p < 0 {
+					pivRowOfCol[col] = t
+					w.basisEqIdx[t] = eqIdx
+					copy(basisMat[t*nWords:(t+1)*nWords], cur)
+					copy(w.basisSrcMask[t*srcWords:(t+1)*srcWords], srcMaskTmp)
+					w.opStart[t] = opsStart
+					w.opEnd[t] = len(w.elimOps)
+					t++
+					accepted = true
+					break
+				}
+				piv := basisMat[p*nWords : (p+1)*nWords]
+				for k := startW; k < nWords; k++ {
+					cur[k] ^= piv[k]
+				}
+				w.elimOps = append(w.elimOps, int32(p))
 			}
-			col := startW*64 + bits.TrailingZeros64(word)
-			p := pivRowOfCol[col]
-			if p < 0 {
-				pivRowOfCol[col] = t
-				w.basisEqIdx[t] = eqIdx
-				w.basisPivotCol[t] = col
-				copy(w.basisMat[t*nWords:(t+1)*nWords], cur)
-				copy(w.basisSrcMask[t*srcWords:(t+1)*srcWords], srcMaskTmp)
-				w.opStart[t] = opsStart
-				w.opEnd[t] = len(w.elimOps)
-				t++
-				accepted = true
-				break
+			if !accepted {
+				w.elimOps = w.elimOps[:opsStart]
 			}
-			piv := w.basisMat[p*nWords : (p+1)*nWords]
-			for k := startW; k < nWords; k++ {
-				cur[k] ^= piv[k]
-			}
-			w.elimOps = append(w.elimOps, int32(p))
-		}
-		if !accepted {
-			w.elimOps = w.elimOps[:opsStart]
 		}
 	}
 
@@ -470,13 +626,18 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 	u := totalCols - t // 0 <= u <= 12
 
 	// ---- Phase 1b: Substitute binary pivots into 12 GF(256) rows & check 12 x u core ----
+	// Store the 12 lower rows column-major in lowerCol[col] = [lo(h=0..7), hi(h=8..11)]
+	// so eliminating all 12 GF(256) rows at a set bit k takes two 64-bit XORs.
 	var aug [hybridH][hybridH]byte
 	w.freeCols = w.freeCols[:0]
 	if u > 0 {
-		w.lowerMat = growBytes(w.lowerMat, hybridH*totalCols)
-		clear(w.lowerMat)
-		for h := 0; h < hybridH; h++ {
-			w.lowerMat[h*totalCols+m+h] = 1
+		w.lowerCol = growLowerCols(w.lowerCol, totalCols)
+		lowerCol := w.lowerCol
+		for h := 0; h < 8; h++ {
+			lowerCol[m+h] = [2]uint64{uint64(1) << uint(8*h), 0}
+		}
+		for h := 0; h < 4; h++ {
+			lowerCol[m+8+h] = [2]uint64{0, uint64(1) << uint(8*h)}
 		}
 
 		for g := 0; g < 3; g++ {
@@ -486,24 +647,12 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 
 		st := sm64(salt ^ hybridPConst)
 		pK0, pK1, pK2 := w.pKnown[0], w.pKnown[1], w.pKnown[2]
-		lowerMat := w.lowerMat
 		ki := 0
 		for i := 0; i < n; i++ {
 			w0 := st.next()
 			w1 := st.next()
 			if mc := colOf[i]; mc >= 0 {
-				lowerMat[0*totalCols+mc] = byte(w0)
-				lowerMat[1*totalCols+mc] = byte(w0 >> 8)
-				lowerMat[2*totalCols+mc] = byte(w0 >> 16)
-				lowerMat[3*totalCols+mc] = byte(w0 >> 24)
-				lowerMat[4*totalCols+mc] = byte(w0 >> 32)
-				lowerMat[5*totalCols+mc] = byte(w0 >> 40)
-				lowerMat[6*totalCols+mc] = byte(w0 >> 48)
-				lowerMat[7*totalCols+mc] = byte(w0 >> 56)
-				lowerMat[8*totalCols+mc] = byte(w1)
-				lowerMat[9*totalCols+mc] = byte(w1 >> 8)
-				lowerMat[10*totalCols+mc] = byte(w1 >> 16)
-				lowerMat[11*totalCols+mc] = byte(w1 >> 24)
+				lowerCol[mc] = [2]uint64{w0, uint64(uint32(w1))}
 			} else {
 				off := 4 * ki
 				binary.LittleEndian.PutUint32(pK0[off:], uint32(w0))
@@ -521,37 +670,31 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 				continue
 			}
 
-			// Extract set bits of basisMat[b] once for all 12 lower rows.
-			w.bitsBuf = w.bitsBuf[:0]
-			brow := w.basisMat[b*nWords : (b+1)*nWords]
-			for sw := col >> 6; sw < nWords; sw++ {
+			v := lowerCol[col]
+			lo, hi := v[0], v[1]
+			boff := 4 * b
+			binary.LittleEndian.PutUint32(cU0[boff:], uint32(lo))
+			binary.LittleEndian.PutUint32(cU1[boff:], uint32(lo>>32))
+			binary.LittleEndian.PutUint32(cU2[boff:], uint32(hi))
+			if lo|hi == 0 {
+				continue
+			}
+
+			brow := basisMat[b*nWords : (b+1)*nWords]
+			startW := col >> 6
+			firstMask := ^uint64(0) << (uint(col&63) + 1)
+			for sw := startW; sw < nWords; sw++ {
 				word := brow[sw]
+				if sw == startW {
+					word &= firstMask
+				}
 				base := sw * 64
 				for word != 0 {
 					bit := bits.TrailingZeros64(word)
 					word &= word - 1
-					w.bitsBuf = append(w.bitsBuf, base+bit)
-				}
-			}
-
-			bitsBuf := w.bitsBuf
-			boff := 4 * b
-			for h := 0; h < hybridH; h++ {
-				row := lowerMat[h*totalCols : (h+1)*totalCols]
-				c := row[col]
-				switch h >> 2 {
-				case 0:
-					cU0[boff+(h&3)] = c
-				case 1:
-					cU1[boff+(h&3)] = c
-				default:
-					cU2[boff+(h&3)] = c
-				}
-				if c == 0 {
-					continue
-				}
-				for _, k := range bitsBuf {
-					row[k] ^= c
+					k := base + bit
+					lowerCol[k][0] ^= lo
+					lowerCol[k][1] ^= hi
 				}
 			}
 		}
@@ -559,11 +702,23 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		// Extract 12 x u core and Gauss-Jordan reduce [core | I_12].
 		var core [hybridH][hybridH]byte
 		for h := 0; h < hybridH; h++ {
-			row := lowerMat[h*totalCols : (h+1)*totalCols]
-			for j, fc := range w.freeCols {
-				core[h][j] = row[fc]
-			}
 			aug[h][h] = 1
+		}
+		for j, fc := range w.freeCols {
+			v := lowerCol[fc]
+			lo, hi := v[0], v[1]
+			core[0][j] = byte(lo)
+			core[1][j] = byte(lo >> 8)
+			core[2][j] = byte(lo >> 16)
+			core[3][j] = byte(lo >> 24)
+			core[4][j] = byte(lo >> 32)
+			core[5][j] = byte(lo >> 40)
+			core[6][j] = byte(lo >> 48)
+			core[7][j] = byte(lo >> 56)
+			core[8][j] = byte(hi)
+			core[9][j] = byte(hi >> 8)
+			core[10][j] = byte(hi >> 16)
+			core[11][j] = byte(hi >> 24)
 		}
 
 		rank := 0
@@ -650,9 +805,7 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 				for mask != 0 {
 					bit := bits.TrailingZeros64(mask)
 					mask &= mask - 1
-					if ki := knownIdxOf[base+bit]; ki >= 0 {
-						w.idxBuf = append(w.idxBuf, int32(ki))
-					}
+					w.idxBuf = append(w.idxBuf, int32(knownIdxOf[base+bit]))
 				}
 			}
 			if len(w.idxBuf) > 0 {
