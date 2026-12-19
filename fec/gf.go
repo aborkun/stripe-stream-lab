@@ -303,3 +303,106 @@ func fillCoeffsFor(seed uint32, out []byte, mixed bool) {
 	}
 	fillCoeffs(seed, out)
 }
+
+// fillXorshiftCoeffs4 fills out[:4*k] with interleaved genCoeffs values for
+// four seeds: out[4*i+j] is the i-th coefficient of seed j.
+func fillXorshiftCoeffs4(s0, s1, s2, s3 uint32, k int, out []byte) {
+	a0 := uint64(s0)<<1 | 1
+	a1 := uint64(s1)<<1 | 1
+	a2 := uint64(s2)<<1 | 1
+	a3 := uint64(s3)<<1 | 1
+	out = out[:4*k]
+	for i := 0; i < k; i++ {
+		a0 ^= a0 << 13
+		a0 ^= a0 >> 7
+		a0 ^= a0 << 17
+		a1 ^= a1 << 13
+		a1 ^= a1 >> 7
+		a1 ^= a1 << 17
+		a2 ^= a2 << 13
+		a2 ^= a2 >> 7
+		a2 ^= a2 << 17
+		a3 ^= a3 << 13
+		a3 ^= a3 >> 7
+		a3 ^= a3 << 17
+		c0, c1, c2, c3 := byte(a0), byte(a1), byte(a2), byte(a3)
+		if c0 == 0 {
+			c0 = 1
+		}
+		if c1 == 0 {
+			c1 = 1
+		}
+		if c2 == 0 {
+			c2 = 1
+		}
+		if c3 == 0 {
+			c3 = 1
+		}
+		off := 4 * i
+		out[off] = c0
+		out[off+1] = c1
+		out[off+2] = c2
+		out[off+3] = c3
+	}
+}
+
+// fillMixedCoeffs4 fills out[:4*k] with interleaved genCoeffsMixed values for
+// four seeds: out[4*i+j] is the i-th coefficient of seed j.
+func fillMixedCoeffs4(s0, s1, s2, s3 uint32, k int, out []byte) {
+	x0 := uint64(s0) * 0x9e3779b97f4a7c15
+	x1 := uint64(s1) * 0x9e3779b97f4a7c15
+	x2 := uint64(s2) * 0x9e3779b97f4a7c15
+	x3 := uint64(s3) * 0x9e3779b97f4a7c15
+	out = out[:4*k]
+	for i := 0; i < k; i += 8 {
+		x0 += 0x9e3779b97f4a7c15
+		z0 := x0
+		z0 = (z0 ^ z0>>30) * 0xbf58476d1ce4e5b9
+		z0 = (z0 ^ z0>>27) * 0x94d049bb133111eb
+		z0 ^= z0 >> 31
+
+		x1 += 0x9e3779b97f4a7c15
+		z1 := x1
+		z1 = (z1 ^ z1>>30) * 0xbf58476d1ce4e5b9
+		z1 = (z1 ^ z1>>27) * 0x94d049bb133111eb
+		z1 ^= z1 >> 31
+
+		x2 += 0x9e3779b97f4a7c15
+		z2 := x2
+		z2 = (z2 ^ z2>>30) * 0xbf58476d1ce4e5b9
+		z2 = (z2 ^ z2>>27) * 0x94d049bb133111eb
+		z2 ^= z2 >> 31
+
+		x3 += 0x9e3779b97f4a7c15
+		z3 := x3
+		z3 = (z3 ^ z3>>30) * 0xbf58476d1ce4e5b9
+		z3 = (z3 ^ z3>>27) * 0x94d049bb133111eb
+		z3 ^= z3 >> 31
+
+		end := min(i+8, k)
+		for t := i; t < end; t++ {
+			c0, c1, c2, c3 := byte(z0), byte(z1), byte(z2), byte(z3)
+			if c0 == 0 {
+				c0 = 1
+			}
+			if c1 == 0 {
+				c1 = 1
+			}
+			if c2 == 0 {
+				c2 = 1
+			}
+			if c3 == 0 {
+				c3 = 1
+			}
+			off := 4 * t
+			out[off] = c0
+			out[off+1] = c1
+			out[off+2] = c2
+			out[off+3] = c3
+			z0 >>= 8
+			z1 >>= 8
+			z2 >>= 8
+			z3 >>= 8
+		}
+	}
+}

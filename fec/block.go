@@ -17,10 +17,11 @@ type Block struct {
 	k, e, stride int
 	syms         []byte // k symbols of stride bytes: each source, its length before it, zero-padded to stride
 
-	hasBatch   bool
-	batchBase  int
-	batchSeed  [4]uint32
-	batchCoded [4][]byte
+	hasBatch    bool
+	batchBase   int
+	batchSeed   [4]uint32
+	batchCoded  [4][]byte
+	batchCoeffs []byte // reusable 4*k coefficient buffer for fillBatch
 }
 
 // Repair is a repair of a Block as it arrived: the seed of its coefficients
@@ -94,14 +95,15 @@ func (b *Block) fillBatch(base int) {
 	s1 := repairSeed(0, base+1)
 	s2 := repairSeed(0, base+2)
 	s3 := repairSeed(0, base+3)
-	g0 := newMixedCoeffStream(s0)
-	g1 := newMixedCoeffStream(s1)
-	g2 := newMixedCoeffStream(s2)
-	g3 := newMixedCoeffStream(s3)
 
-	syms := b.syms
-	for i, off := 0, 0; i < b.k; i, off = i+1, off+stride {
-		addMul4(d0, d1, d2, d3, syms[off:off+stride], g0.next(), g1.next(), g2.next(), g3.next())
+	if b.k > 0 && stride > 0 {
+		need := 4 * b.k
+		if len(b.batchCoeffs) < need {
+			b.batchCoeffs = make([]byte, need)
+		}
+		coeffs := b.batchCoeffs[:need]
+		fillMixedCoeffs4(s0, s1, s2, s3, b.k, coeffs)
+		addMul4Batch(d0, d1, d2, d3, b.syms, stride, b.k, stride, coeffs)
 	}
 
 	e := b.e

@@ -331,6 +331,26 @@ func TestCoeffStreamsMatchSliceGenerators(t *testing.T) {
 				t.Fatalf("mixed seed %#x idx %d: got %#02x, want %#02x", seed, i, got, wantM[i])
 			}
 		}
+		s0, s1, s2, s3 := seed, rng.Uint32(), rng.Uint32(), rng.Uint32()
+		buf := make([]byte, 4*n)
+		fillXorshiftCoeffs4(s0, s1, s2, s3, n, buf)
+		wx := [4][]byte{genCoeffs(s0, n), genCoeffs(s1, n), genCoeffs(s2, n), genCoeffs(s3, n)}
+		for i := 0; i < n; i++ {
+			for j := 0; j < 4; j++ {
+				if buf[4*i+j] != wx[j][i] {
+					t.Fatalf("fillXorshiftCoeffs4 n=%d i=%d j=%d: got %#02x, want %#02x", n, i, j, buf[4*i+j], wx[j][i])
+				}
+			}
+		}
+		fillMixedCoeffs4(s0, s1, s2, s3, n, buf)
+		wm := [4][]byte{genCoeffsMixed(s0, n), genCoeffsMixed(s1, n), genCoeffsMixed(s2, n), genCoeffsMixed(s3, n)}
+		for i := 0; i < n; i++ {
+			for j := 0; j < 4; j++ {
+				if buf[4*i+j] != wm[j][i] {
+					t.Fatalf("fillMixedCoeffs4 n=%d i=%d j=%d: got %#02x, want %#02x", n, i, j, buf[4*i+j], wm[j][i])
+				}
+			}
+		}
 	}
 }
 

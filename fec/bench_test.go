@@ -8,6 +8,55 @@ import (
 	"testing"
 )
 
+func BenchmarkGEMM4(b *testing.B) {
+	b.Run("K512/640B", func(b *testing.B) {
+		const k, stride = 512, 640
+		rng := rand.New(rand.NewSource(42))
+		syms := make([]byte, k*stride)
+		rng.Read(syms)
+		coeffs := make([]byte, 4*k)
+		for i := range coeffs {
+			coeffs[i] = byte(rng.Intn(255) + 1)
+		}
+		d0, d1, d2, d3 := make([]byte, stride), make([]byte, stride), make([]byte, stride), make([]byte, stride)
+		b.SetBytes(int64(4 * k * stride))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for it := 0; it < b.N; it++ {
+			addMul4Batch(d0, d1, d2, d3, syms, stride, k, stride, coeffs)
+		}
+	})
+}
+
+func BenchmarkGEMM4ByKernel(b *testing.B) {
+	old := best
+	defer func() { best = old }()
+	const k, stride = 512, 640
+	rng := rand.New(rand.NewSource(42))
+	syms := make([]byte, k*stride)
+	rng.Read(syms)
+	coeffs := make([]byte, 4*k)
+	for i := range coeffs {
+		coeffs[i] = byte(rng.Intn(255) + 1)
+	}
+	d0, d1, d2, d3 := make([]byte, stride), make([]byte, stride), make([]byte, stride), make([]byte, stride)
+	for i := range kernels {
+		if !kernels[i].usable {
+			continue
+		}
+		kr := &kernels[i]
+		b.Run(kr.name+"/K512/640B", func(b *testing.B) {
+			best = kr
+			b.SetBytes(int64(4 * k * stride))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for it := 0; it < b.N; it++ {
+				addMul4Batch(d0, d1, d2, d3, syms, stride, k, stride, coeffs)
+			}
+		})
+	}
+}
+
 func BenchmarkMatrixAddMul620B(b *testing.B) {
 	src, dst := make([]byte, 620), make([]byte, 620)
 	rand.New(rand.NewSource(1)).Read(src)

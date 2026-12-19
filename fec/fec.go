@@ -57,8 +57,13 @@ type Recovered struct {
 // the sources of recently sealed generations, so a receiver still short of
 // symbols can be answered with fresh repairs (MoreRepairs).
 type Encoder struct {
-	gen uint32
-	cur [][]byte // source payloads in the open generation
+	gen             uint32
+	curSlab         []byte // contiguous length-prefixed sources padded to curStride
+	curStride       int    // 64B-aligned stride per source in curSlab
+	curCount        int    // number of sources currently in curSlab
+	curMaxLen       int    // max (symLenHdr + len(payload)) in the open generation
+	curPayloadBytes int    // sum of len(payload) in the open generation
+	coeffs          []byte // reusable 4*k coefficient buffer for encodeRepairs
 
 	keepGens, keepBytes int           // retention bounds; keepGens 0 turns retention off
 	keepAge             time.Duration // and how long a sealed generation stays of use (0: no limit)
@@ -72,12 +77,14 @@ type Encoder struct {
 
 // sealedGen is a closed generation kept to answer requests for more repairs.
 type sealedGen struct {
-	gen   uint32
-	src   [][]byte
-	e     int       // coded symbol size
-	nextR int       // repair index the next fresh repair takes
-	bytes int       // source payload bytes held
-	at    time.Time // when it was sealed
+	gen    uint32
+	slab   []byte
+	k      int       // source count
+	stride int       // 64B-aligned row stride in slab
+	e      int       // coded symbol size
+	nextR  int       // repair index the next fresh repair takes
+	bytes  int       // source payload bytes held
+	at     time.Time // when it was sealed
 }
 
 func NewEncoder() *Encoder { return &Encoder{now: time.Now} }
@@ -112,64 +119,94 @@ func (e *Encoder) clock() time.Time {
 // AddSource records a source datagram in the open generation and returns its
 // (generation, index). The caller transmits the payload verbatim with this tag.
 func (e *Encoder) AddSource(payload []byte) (gen uint32, idx int) {
-	gen, idx = e.gen, len(e.cur)
+	gen, idx = e.gen, e.curCount
 	need := symLenHdr + len(payload)
-	stride := rowStride(need)
-	var buf []byte
-	if idx < cap(e.cur) {
-		e.cur = e.cur[:idx+1]
-		buf = e.cur[idx]
-		if cap(buf) < stride {
-			buf = make([]byte, need, stride)
+	if e.curStride == 0 {
+		e.curStride = rowStride(need)
+	} else if need > e.curStride {
+		newStride := rowStride(need)
+		oldStride := e.curStride
+		needBytes := (idx + 1) * newStride
+		if cap(e.curSlab) >= needBytes {
+			e.curSlab = e.curSlab[:needBytes]
+			for i := idx - 1; i >= 0; i-- {
+				dst := e.curSlab[i*newStride : (i+1)*newStride]
+				src := e.curSlab[i*oldStride : (i+1)*oldStride]
+				copy(dst[:oldStride], src)
+				clear(dst[oldStride:])
+			}
 		} else {
-			buf = buf[:stride]
-			clear(buf[need:stride])
-			buf = buf[:need]
+			newCap := max(needBytes, cap(e.curSlab)*2)
+			next := make([]byte, needBytes, newCap)
+			for i := 0; i < idx; i++ {
+				copy(next[i*newStride:i*newStride+oldStride], e.curSlab[i*oldStride:(i+1)*oldStride])
+			}
+			e.curSlab = next
 		}
-	} else {
-		buf = make([]byte, need, stride)
-		e.cur = append(e.cur, nil)
+		e.curStride = newStride
 	}
-	binary.BigEndian.PutUint16(buf[:symLenHdr], uint16(len(payload)))
-	copy(buf[symLenHdr:], payload)
-	e.cur[idx] = buf
+	stride := e.curStride
+	needBytes := (idx + 1) * stride
+	if cap(e.curSlab) < needBytes {
+		newCap := max(needBytes, cap(e.curSlab)*2)
+		if newCap < 8*stride {
+			newCap = 8 * stride
+		}
+		next := make([]byte, needBytes, newCap)
+		copy(next, e.curSlab[:idx*stride])
+		e.curSlab = next
+	} else {
+		e.curSlab = e.curSlab[:needBytes]
+	}
+	dst := e.curSlab[idx*stride : needBytes]
+	binary.BigEndian.PutUint16(dst[:symLenHdr], uint16(len(payload)))
+	copy(dst[symLenHdr:need], payload)
+	clear(dst[need:])
+	e.curCount++
+	if need > e.curMaxLen {
+		e.curMaxLen = need
+	}
+	e.curPayloadBytes += len(payload)
 	return gen, idx
 }
 
 // Pending reports how many sources are buffered in the open generation.
-func (e *Encoder) Pending() int { return len(e.cur) }
+func (e *Encoder) Pending() int { return e.curCount }
 
 // Seal closes the open generation and returns n repair symbols for it, then
 // advances to the next generation. Returns nil if the generation is empty.
 func (e *Encoder) Seal(n int) (metas []RepairMeta, coded [][]byte) {
-	k := len(e.cur)
+	k := e.curCount
 	if k == 0 {
 		return nil, nil
 	}
 	if n < 0 {
 		n = 0
 	}
-	E := 0
-	for _, s := range e.cur {
-		if len(s) > E {
-			E = len(s)
-		}
-	}
+	E := e.curMaxLen
 	if n > 0 {
-		metas, coded = encodeRepairs(e.gen, 0, n, e.cur, E, e.Mixed)
+		metas, coded = e.encodeRepairs(e.gen, 0, n, e.curSlab, e.curStride, k, E, e.Mixed)
 	}
 	if e.keepGens > 0 {
-		sg := sealedGen{gen: e.gen, src: e.cur, e: E, nextR: n, at: e.clock()}
-		for _, s := range e.cur {
-			sg.bytes += len(s) - symLenHdr
+		sg := sealedGen{
+			gen:    e.gen,
+			slab:   e.curSlab[:k*e.curStride],
+			k:      k,
+			stride: e.curStride,
+			e:      E,
+			nextR:  n,
+			bytes:  e.curPayloadBytes,
+			at:     e.clock(),
 		}
 		e.kept = append(e.kept, sg)
 		e.keptBytes += sg.bytes
-		e.cur = nil // the kept generation owns the old backing array now
+		e.curSlab = nil // the kept generation owns the slab now
+		e.curStride = 0
 		e.trimKept()
-	} else {
-		e.cur = e.cur[:0]
 	}
+	e.curCount = 0
+	e.curMaxLen = 0
+	e.curPayloadBytes = 0
 	e.gen++
 	return metas, coded
 }
@@ -185,13 +222,13 @@ func (e *Encoder) MoreRepairs(gen uint32, n int) (metas []RepairMeta, coded [][]
 	if sg == nil {
 		return nil, nil
 	}
-	if room := len(sg.src) + 8 - sg.nextR; n > room {
+	if room := sg.k + 8 - sg.nextR; n > room {
 		n = room
 	}
 	if n <= 0 {
 		return nil, nil
 	}
-	metas, coded = encodeRepairs(sg.gen, sg.nextR, n, sg.src, sg.e, e.Mixed)
+	metas, coded = e.encodeRepairs(sg.gen, sg.nextR, n, sg.slab, sg.stride, sg.k, sg.e, e.Mixed)
 	sg.nextR += n
 	return metas, coded
 }
@@ -202,7 +239,7 @@ func (e *Encoder) Kept(gen uint32) (k int, ok bool) {
 	if sg == nil {
 		return 0, false
 	}
-	return len(sg.src), true
+	return sg.k, true
 }
 
 // keptGen finds a kept generation by id, if it is still of use. Kept ids are
@@ -268,14 +305,23 @@ func repairSeed(gen uint32, r int) uint32 {
 }
 
 // encodeRepairs builds n repairs starting at repair index firstR for a
-// generation whose sources are already length-prefixed and zero-padded to a
-// 64-byte stride. Groups of four share each source read via addMul4.
-func encodeRepairs(gen uint32, firstR, n int, src [][]byte, E int, mixed bool) ([]RepairMeta, [][]byte) {
-	k := len(src)
-	stride := rowStride(E)
+// generation whose k sources are laid out contiguously in srcSlab at stride
+// srcStride (length-prefixed and zero-padded). Groups of four run in a single
+// register-blocked addMul4Batch call.
+func (e *Encoder) encodeRepairs(gen uint32, firstR, n int, srcSlab []byte, srcStride, k, E int, mixed bool) ([]RepairMeta, [][]byte) {
+	rowBytes := rowStride(E)
 	metas := make([]RepairMeta, n)
 	coded := make([][]byte, n)
-	slab := make([]byte, n*stride)
+	slab := make([]byte, n*rowBytes)
+
+	var coeffs []byte
+	if n >= 4 {
+		need := 4 * k
+		if cap(e.coeffs) < need {
+			e.coeffs = make([]byte, need)
+		}
+		coeffs = e.coeffs[:need]
+	}
 
 	r := 0
 	for ; r+4 <= n; r += 4 {
@@ -288,52 +334,38 @@ func encodeRepairs(gen uint32, firstR, n int, src [][]byte, E int, mixed bool) (
 		metas[r+2] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: s2, Mixed: mixed}
 		metas[r+3] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: s3, Mixed: mixed}
 
-		base := r * stride
-		d0 := slab[base : base+stride]
-		d1 := slab[base+stride : base+2*stride]
-		d2 := slab[base+2*stride : base+3*stride]
-		d3 := slab[base+3*stride : base+4*stride]
-
 		if mixed {
-			g0 := newMixedCoeffStream(s0)
-			g1 := newMixedCoeffStream(s1)
-			g2 := newMixedCoeffStream(s2)
-			g3 := newMixedCoeffStream(s3)
-			for _, s := range src {
-				w := rowStride(len(s))
-				addMul4(d0[:w], d1[:w], d2[:w], d3[:w], s[:w], g0.next(), g1.next(), g2.next(), g3.next())
-			}
+			fillMixedCoeffs4(s0, s1, s2, s3, k, coeffs)
 		} else {
-			g0 := newXorshiftCoeffStream(s0)
-			g1 := newXorshiftCoeffStream(s1)
-			g2 := newXorshiftCoeffStream(s2)
-			g3 := newXorshiftCoeffStream(s3)
-			for _, s := range src {
-				w := rowStride(len(s))
-				addMul4(d0[:w], d1[:w], d2[:w], d3[:w], s[:w], g0.next(), g1.next(), g2.next(), g3.next())
-			}
+			fillXorshiftCoeffs4(s0, s1, s2, s3, k, coeffs)
 		}
+
+		base := r * rowBytes
+		d0 := slab[base : base+rowBytes]
+		d1 := slab[base+rowBytes : base+2*rowBytes]
+		d2 := slab[base+2*rowBytes : base+3*rowBytes]
+		d3 := slab[base+3*rowBytes : base+4*rowBytes]
+		addMul4Batch(d0, d1, d2, d3, srcSlab, srcStride, k, rowBytes, coeffs)
+
 		coded[r] = slab[base : base+E : base+E]
-		coded[r+1] = slab[base+stride : base+stride+E : base+stride+E]
-		coded[r+2] = slab[base+2*stride : base+2*stride+E : base+2*stride+E]
-		coded[r+3] = slab[base+3*stride : base+3*stride+E : base+3*stride+E]
+		coded[r+1] = slab[base+rowBytes : base+rowBytes+E : base+rowBytes+E]
+		coded[r+2] = slab[base+2*rowBytes : base+2*rowBytes+E : base+2*rowBytes+E]
+		coded[r+3] = slab[base+3*rowBytes : base+3*rowBytes+E : base+3*rowBytes+E]
 	}
 	for ; r < n; r++ {
 		seed := repairSeed(gen, firstR+r)
 		metas[r] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
-		base := r * stride
-		d := slab[base : base+stride]
+		base := r * rowBytes
+		d := slab[base : base+rowBytes]
 		if mixed {
 			g := newMixedCoeffStream(seed)
-			for _, s := range src {
-				w := rowStride(len(s))
-				addMul(d[:w], s[:w], g.next())
+			for i, off := 0, 0; i < k; i, off = i+1, off+srcStride {
+				addMul(d, srcSlab[off:off+rowBytes], g.next())
 			}
 		} else {
 			g := newXorshiftCoeffStream(seed)
-			for _, s := range src {
-				w := rowStride(len(s))
-				addMul(d[:w], s[:w], g.next())
+			for i, off := 0, 0; i < k; i, off = i+1, off+srcStride {
+				addMul(d, srcSlab[off:off+rowBytes], g.next())
 			}
 		}
 		coded[r] = slab[base : base+E : base+E]
@@ -1028,8 +1060,10 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 
 	// Phase 1: single-pass column-by-column LU factorization over the m missing
 	// columns. Load the first m valid repairs eagerly; pull extra repairs
-	// lazily only if a zero pivot is hit.
-	lu := make([]byte, m*m)
+	// lazily only if a zero pivot is hit. Each row is zero-padded by 64 bytes
+	// so shrinking-suffix addMul4 calls stay SIMD-aligned without scalar tails.
+	luStride := m + 64
+	lu := make([]byte, m*luStride)
 	fullCoeffs := make([]byte, m*k)
 	picked := make([]repairRow, m)
 	order := make([]int, m)
@@ -1039,7 +1073,7 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		order[r] = r
 		fc := fullCoeffs[r*k : (r+1)*k]
 		fillCoeffsFor(rp.seed, fc, rp.mixed)
-		row := lu[r*m : (r+1)*m]
+		row := lu[r*luStride : r*luStride+m]
 		for t, idx := range missing {
 			row[t] = fc[idx]
 		}
@@ -1048,10 +1082,14 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 
 	var candFull []byte
 	var candRow []byte
+	luAlign := 1
+	if kr := best; kr != nil && kr.block4 > 1 {
+		luAlign = kr.block4
+	}
 
 	for col := 0; col < m; col++ {
 		p := col
-		for p < len(order) && lu[order[p]*m+col] == 0 {
+		for p < len(order) && lu[order[p]*luStride+col] == 0 {
 			p++
 		}
 		for p == len(order) {
@@ -1062,7 +1100,9 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 			nextCand++
 			if candFull == nil {
 				candFull = make([]byte, k)
-				candRow = make([]byte, m)
+				candRow = make([]byte, luStride)
+			} else {
+				clear(candRow[m:])
 			}
 			fillCoeffsFor(rp.seed, candFull, rp.mixed)
 			for t, idx := range missing {
@@ -1072,7 +1112,7 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 			for j := 0; j < col; j++ {
 				if f := candRow[j]; f != 0 {
 					piv := order[j]
-					addMul(candRow[j+1:m], lu[piv*m+j+1:piv*m+m], f)
+					addMul(candRow[j+1:m], lu[piv*luStride+j+1:piv*luStride+m], f)
 				}
 			}
 			if candRow[col] != 0 {
@@ -1102,17 +1142,19 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 
 		order[col], order[p] = order[p], order[col]
 		piv := order[col]
-		inv := ginv(lu[piv*m+col])
-		lu[piv*m+col] = inv
+		inv := ginv(lu[piv*luStride+col])
+		lu[piv*luStride+col] = inv
 		if col+1 < m {
-			pivTail := lu[piv*m+col+1 : piv*m+m]
-			scale(pivTail, inv)
+			rem := m - 1 - col
+			scale(lu[piv*luStride+col+1:piv*luStride+m], inv)
+			remPad := (rem + luAlign - 1) &^ (luAlign - 1)
+			pivTail := lu[piv*luStride+col+1 : piv*luStride+col+1+remPad]
 			var rows [4][]byte
 			var cf [4]byte
 			cnt := 0
 			for _, r := range order[col+1:] {
-				if f := lu[r*m+col]; f != 0 {
-					rows[cnt] = lu[r*m+col+1 : r*m+m]
+				if f := lu[r*luStride+col]; f != 0 {
+					rows[cnt] = lu[r*luStride+col+1 : r*luStride+col+1+remPad]
 					cf[cnt] = f
 					cnt++
 					if cnt == 4 {
@@ -1128,8 +1170,8 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 	}
 
 	// Phase 2 + Phase 3 (forward L): allocate one padded RHS slab and keep
-	// groups of four target rows resident in L1d across known-source
-	// subtraction and forward elimination.
+	// groups of four target rows live in SIMD registers via addMul4Batch across
+	// known-source subtraction and forward elimination.
 	pivots := order[:m]
 	bSlab := make([]byte, m*stride)
 	b := make([][]byte, m)
@@ -1137,7 +1179,15 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		b[t] = bSlab[t*stride : (t+1)*stride]
 	}
 
-	if m >= 8 {
+	var coeffsBuf []byte
+	if m >= 4 {
+		coeffsBuf = make([]byte, 4*max(k-m, m))
+	}
+	coeffBuf := func(n int) []byte {
+		return coeffsBuf[:4*n]
+	}
+
+	if m >= 4 {
 		knownIdx := make([]int, 0, k-m)
 		for i, p := range have {
 			if p != nil && len(p) > 0 {
@@ -1146,6 +1196,7 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		}
 		var knownSlab []byte
 		var knownW []int
+		maxKnownW := 0
 		if len(knownIdx) > 0 {
 			knownSlab = make([]byte, len(knownIdx)*stride)
 			knownW = make([]int, len(knownIdx))
@@ -1155,6 +1206,9 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 				need := symLenHdr + n
 				w := rowStride(need)
 				knownW[ki] = w
+				if w > maxKnownW {
+					maxKnownW = w
+				}
 				dst := knownSlab[ki*stride : ki*stride+need]
 				binary.BigEndian.PutUint16(dst[:symLenHdr], uint16(len(p)))
 				copy(dst[symLenHdr:], p[:n])
@@ -1173,20 +1227,30 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 					fc1 := fullCoeffs[pivots[t0+1]*k:]
 					fc2 := fullCoeffs[pivots[t0+2]*k:]
 					fc3 := fullCoeffs[pivots[t0+3]*k:]
+					coeffs := coeffBuf(len(knownIdx))
 					for ki, i := range knownIdx {
-						w := knownW[ki]
-						sym := knownSlab[ki*stride : ki*stride+w]
-						addMul4(d0[:w], d1[:w], d2[:w], d3[:w], sym, fc0[i], fc1[i], fc2[i], fc3[i])
+						co := 4 * ki
+						coeffs[co] = fc0[i]
+						coeffs[co+1] = fc1[i]
+						coeffs[co+2] = fc2[i]
+						coeffs[co+3] = fc3[i]
 					}
+					addMul4Batch(d0, d1, d2, d3, knownSlab, stride, len(knownIdx), maxKnownW, coeffs)
 				}
 				if t0 > 0 {
-					l0 := lu[pivots[t0]*m:]
-					l1 := lu[pivots[t0+1]*m:]
-					l2 := lu[pivots[t0+2]*m:]
-					l3 := lu[pivots[t0+3]*m:]
+					l0 := lu[pivots[t0]*luStride:]
+					l1 := lu[pivots[t0+1]*luStride:]
+					l2 := lu[pivots[t0+2]*luStride:]
+					l3 := lu[pivots[t0+3]*luStride:]
+					coeffs := coeffBuf(t0)
 					for col := 0; col < t0; col++ {
-						addMul4(d0, d1, d2, d3, b[col], l0[col], l1[col], l2[col], l3[col])
+						co := 4 * col
+						coeffs[co] = l0[col]
+						coeffs[co+1] = l1[col]
+						coeffs[co+2] = l2[col]
+						coeffs[co+3] = l3[col]
 					}
+					addMul4Batch(d0, d1, d2, d3, bSlab, stride, t0, stride, coeffs)
 				}
 			} else {
 				for t := t0; t < tEnd; t++ {
@@ -1199,7 +1263,7 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 						}
 					}
 					if t0 > 0 {
-						lt := lu[pivots[t]*m:]
+						lt := lu[pivots[t]*luStride:]
 						for col := 0; col < t0; col++ {
 							addMul(dt, b[col], lt[col])
 						}
@@ -1207,9 +1271,9 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 				}
 			}
 			for t := t0; t < tEnd; t++ {
-				scale(b[t], lu[pivots[t]*m+t])
+				scale(b[t], lu[pivots[t]*luStride+t])
 				for r := t + 1; r < tEnd; r++ {
-					addMul(b[r], b[t], lu[pivots[r]*m+t])
+					addMul(b[r], b[t], lu[pivots[r]*luStride+t])
 				}
 			}
 		}
@@ -1228,49 +1292,44 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 			copy(symBuf[symLenHdr:need], p[:n])
 			clear(symBuf[need:w])
 			sym := symBuf[:w]
-
-			t := 0
-			for ; t+4 <= m; t += 4 {
-				addMul4(b[t][:w], b[t+1][:w], b[t+2][:w], b[t+3][:w], sym,
-					fullCoeffs[pivots[t]*k+i], fullCoeffs[pivots[t+1]*k+i],
-					fullCoeffs[pivots[t+2]*k+i], fullCoeffs[pivots[t+3]*k+i])
-			}
-			for ; t < m; t++ {
+			for t := 0; t < m; t++ {
 				addMul(b[t][:w], sym, fullCoeffs[pivots[t]*k+i])
 			}
 		}
 		for col := 0; col < m; col++ {
-			scale(b[col], lu[pivots[col]*m+col])
-			t := col + 1
-			for ; t+4 <= m; t += 4 {
-				addMul4(b[t], b[t+1], b[t+2], b[t+3], b[col],
-					lu[pivots[t]*m+col], lu[pivots[t+1]*m+col],
-					lu[pivots[t+2]*m+col], lu[pivots[t+3]*m+col])
-			}
-			for ; t < m; t++ {
-				addMul(b[t], b[col], lu[pivots[t]*m+col])
+			scale(b[col], lu[pivots[col]*luStride+col])
+			for t := col + 1; t < m; t++ {
+				addMul(b[t], b[col], lu[pivots[t]*luStride+col])
 			}
 		}
 	}
 
-	// Phase 3 (backward U): 4-row cache-blocked back-substitution.
+	// Phase 3 (backward U): 4-row register-blocked back-substitution via addMul4Batch.
 	for tEnd := m; tEnd > 0; {
 		t0 := tEnd - 4
 		if t0 < 0 {
 			t0 = 0
 		}
 		if tEnd-t0 == 4 {
-			d0, d1, d2, d3 := b[t0], b[t0+1], b[t0+2], b[t0+3]
-			u0 := lu[pivots[t0]*m:]
-			u1 := lu[pivots[t0+1]*m:]
-			u2 := lu[pivots[t0+2]*m:]
-			u3 := lu[pivots[t0+3]*m:]
-			for col := tEnd; col < m; col++ {
-				addMul4(d0, d1, d2, d3, b[col], u0[col], u1[col], u2[col], u3[col])
+			if remCols := m - tEnd; remCols > 0 {
+				d0, d1, d2, d3 := b[t0], b[t0+1], b[t0+2], b[t0+3]
+				u0 := lu[pivots[t0]*luStride+tEnd:]
+				u1 := lu[pivots[t0+1]*luStride+tEnd:]
+				u2 := lu[pivots[t0+2]*luStride+tEnd:]
+				u3 := lu[pivots[t0+3]*luStride+tEnd:]
+				coeffs := coeffBuf(remCols)
+				for c := 0; c < remCols; c++ {
+					co := 4 * c
+					coeffs[co] = u0[c]
+					coeffs[co+1] = u1[c]
+					coeffs[co+2] = u2[c]
+					coeffs[co+3] = u3[c]
+				}
+				addMul4Batch(d0, d1, d2, d3, bSlab[tEnd*stride:], stride, remCols, stride, coeffs)
 			}
 		} else {
 			for t := t0; t < tEnd; t++ {
-				ut := lu[pivots[t]*m:]
+				ut := lu[pivots[t]*luStride:]
 				for col := tEnd; col < m; col++ {
 					addMul(b[t], b[col], ut[col])
 				}
@@ -1278,7 +1337,7 @@ func rebuild(have [][]byte, reps []repairRow, e int) map[int][]byte {
 		}
 		for col := tEnd - 1; col > t0; col-- {
 			for r := t0; r < col; r++ {
-				addMul(b[r], b[col], lu[pivots[r]*m+col])
+				addMul(b[r], b[col], lu[pivots[r]*luStride+col])
 			}
 		}
 		tEnd = t0
