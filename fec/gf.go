@@ -56,6 +56,12 @@ func gmul(a, b byte) byte {
 // ginv returns 1/a in GF(256); a must be non-zero.
 func ginv(a byte) byte { return gfExp[255-int(gfLog[a])] }
 
+// rowStride rounds a symbol byte length up to a 64-byte multiple so internal
+// working rows never hit a scalar tail across AVX-512, AVX2, SSSE3, or NEON.
+func rowStride(e int) int {
+	return (e + 63) &^ 63
+}
+
 // addMul does dst[i] ^= src[i]*c over GF(256), element-wise. dst and src must be
 // the same length.
 func addMul(dst, src []byte, c byte) {
@@ -129,6 +135,60 @@ func scale(v []byte, c byte) {
 	}
 }
 
+// xorshiftCoeffStream yields the same sequence of non-zero coefficients as
+// genCoeffs without heap allocation.
+type xorshiftCoeffStream struct {
+	s uint64
+}
+
+func newXorshiftCoeffStream(seed uint32) xorshiftCoeffStream {
+	return xorshiftCoeffStream{s: uint64(seed)<<1 | 1}
+}
+
+func (g *xorshiftCoeffStream) next() byte {
+	s := g.s
+	s ^= s << 13
+	s ^= s >> 7
+	s ^= s << 17
+	g.s = s
+	c := byte(s)
+	if c == 0 {
+		c = 1
+	}
+	return c
+}
+
+// mixedCoeffStream yields the same sequence of non-zero coefficients as
+// genCoeffsMixed (splitmix64) without heap allocation.
+type mixedCoeffStream struct {
+	x   uint64
+	z   uint64
+	rem int
+}
+
+func newMixedCoeffStream(seed uint32) mixedCoeffStream {
+	return mixedCoeffStream{x: uint64(seed) * 0x9e3779b97f4a7c15}
+}
+
+func (g *mixedCoeffStream) next() byte {
+	if g.rem == 0 {
+		g.x += 0x9e3779b97f4a7c15
+		z := g.x
+		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
+		z = (z ^ z>>27) * 0x94d049bb133111eb
+		z ^= z >> 31
+		g.z = z
+		g.rem = 8
+	}
+	c := byte(g.z)
+	g.z >>= 8
+	g.rem--
+	if c == 0 {
+		c = 1
+	}
+	return c
+}
+
 // genCoeffs deterministically derives n non-zero GF(256) coefficients from a
 // seed. Encoder and decoder call this with the same (seed, n), so repair
 // coefficients need not be transmitted.
@@ -142,8 +202,13 @@ func scale(v []byte, c byte) {
 // latter likely; genCoeffsMixed, which peers must agree to use, removes the
 // limit.
 func genCoeffs(seed uint32, n int) []byte {
-	s := uint64(seed)<<1 | 1
 	out := make([]byte, n)
+	fillCoeffs(seed, out)
+	return out
+}
+
+func fillCoeffs(seed uint32, out []byte) {
+	s := uint64(seed)<<1 | 1
 	for i := range out {
 		s ^= s << 13
 		s ^= s >> 7
@@ -154,15 +219,20 @@ func genCoeffs(seed uint32, n int) []byte {
 		}
 		out[i] = c
 	}
-	return out
 }
 
 // genCoeffsMixed derives n non-zero coefficients through splitmix64, whose
 // multiplications make them no linear function of the seed: repairs behave as
 // random equations, as many as a generation needs.
 func genCoeffsMixed(seed uint32, n int) []byte {
-	x := uint64(seed) * 0x9e3779b97f4a7c15
 	out := make([]byte, n)
+	fillCoeffsMixed(seed, out)
+	return out
+}
+
+func fillCoeffsMixed(seed uint32, out []byte) {
+	x := uint64(seed) * 0x9e3779b97f4a7c15
+	n := len(out)
 	for i := 0; i < n; i += 8 {
 		x += 0x9e3779b97f4a7c15
 		z := x
@@ -177,7 +247,6 @@ func genCoeffsMixed(seed uint32, n int) []byte {
 			out[i+j] = c
 		}
 	}
-	return out
 }
 
 // coeffsFor is the coefficient row of a repair under either scheme.
@@ -186,4 +255,12 @@ func coeffsFor(seed uint32, n int, mixed bool) []byte {
 		return genCoeffsMixed(seed, n)
 	}
 	return genCoeffs(seed, n)
+}
+
+func fillCoeffsFor(seed uint32, out []byte, mixed bool) {
+	if mixed {
+		fillCoeffsMixed(seed, out)
+		return
+	}
+	fillCoeffs(seed, out)
 }

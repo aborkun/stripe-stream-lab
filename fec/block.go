@@ -14,8 +14,13 @@ import "encoding/binary"
 // generation 0 and the repairs with RepairMeta{K: K(), E: E(), Mixed: true},
 // rebuilds the rest.
 type Block struct {
-	k, e int
-	syms []byte // k symbols of e bytes: each source, its length before it, padded with zeros
+	k, e, stride int
+	syms         []byte // k symbols of stride bytes: each source, its length before it, zero-padded to stride
+
+	hasBatch   bool
+	batchBase  int
+	batchSeed  [4]uint32
+	batchCoded [4][]byte
 }
 
 // Repair is a repair of a Block as it arrived: the seed of its coefficients
@@ -38,10 +43,12 @@ func Rebuild(have [][]byte, repairs []Repair, e int) map[int][]byte {
 
 // NewBlock lays the sources out. It keeps no reference to them.
 func NewBlock(src [][]byte) *Block {
-	b := &Block{k: len(src), e: symbolSize(src)}
-	b.syms = make([]byte, b.k*b.e)
+	e := symbolSize(src)
+	stride := rowStride(e)
+	b := &Block{k: len(src), e: e, stride: stride}
+	b.syms = make([]byte, b.k*stride)
 	for i, s := range src {
-		sym := b.syms[i*b.e : (i+1)*b.e]
+		sym := b.syms[i*stride : i*stride+e]
 		binary.BigEndian.PutUint16(sym, uint16(len(s)))
 		copy(sym[symLenHdr:], s)
 	}
@@ -58,11 +65,65 @@ func (b *Block) E() int { return b.e }
 // goes with it, and the symbol. Repairs of different r are different
 // equations (but for a clash of seeds, one in four thousand million).
 func (b *Block) Repair(r int) (seed uint32, coded []byte) {
-	seed = repairSeed(0, r)
-	coeffs := genCoeffsMixed(seed, b.k)
-	coded = make([]byte, b.e)
-	for i := 0; i < b.k; i++ {
-		addMul(coded, b.syms[i*b.e:(i+1)*b.e], coeffs[i])
+	if b.hasBatch && r >= b.batchBase && r < b.batchBase+4 {
+		slot := r - b.batchBase
+		if c := b.batchCoded[slot]; c != nil {
+			b.batchCoded[slot] = nil
+			return b.batchSeed[slot], c
+		}
+		return b.repairOne(r)
 	}
-	return seed, coded
+	if !b.hasBatch || r >= b.batchBase+4 {
+		b.fillBatch(r)
+		c := b.batchCoded[0]
+		b.batchCoded[0] = nil
+		return b.batchSeed[0], c
+	}
+	return b.repairOne(r)
+}
+
+func (b *Block) fillBatch(base int) {
+	stride := b.stride
+	slab := make([]byte, 4*stride)
+	d0 := slab[0:stride]
+	d1 := slab[stride : 2*stride]
+	d2 := slab[2*stride : 3*stride]
+	d3 := slab[3*stride : 4*stride]
+
+	s0 := repairSeed(0, base)
+	s1 := repairSeed(0, base+1)
+	s2 := repairSeed(0, base+2)
+	s3 := repairSeed(0, base+3)
+	g0 := newMixedCoeffStream(s0)
+	g1 := newMixedCoeffStream(s1)
+	g2 := newMixedCoeffStream(s2)
+	g3 := newMixedCoeffStream(s3)
+
+	syms := b.syms
+	for i, off := 0, 0; i < b.k; i, off = i+1, off+stride {
+		addMul4(d0, d1, d2, d3, syms[off:off+stride], g0.next(), g1.next(), g2.next(), g3.next())
+	}
+
+	e := b.e
+	b.batchBase = base
+	b.hasBatch = true
+	b.batchSeed = [4]uint32{s0, s1, s2, s3}
+	b.batchCoded = [4][]byte{
+		slab[0:e:e],
+		slab[stride : stride+e : stride+e],
+		slab[2*stride : 2*stride+e : 2*stride+e],
+		slab[3*stride : 3*stride+e : 3*stride+e],
+	}
+}
+
+func (b *Block) repairOne(r int) (seed uint32, coded []byte) {
+	seed = repairSeed(0, r)
+	g := newMixedCoeffStream(seed)
+	stride := b.stride
+	buf := make([]byte, stride)
+	syms := b.syms
+	for i, off := 0, 0; i < b.k; i, off = i+1, off+stride {
+		addMul(buf, syms[off:off+stride], g.next())
+	}
+	return seed, buf[:b.e:b.e]
 }

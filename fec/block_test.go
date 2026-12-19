@@ -124,3 +124,108 @@ func TestRebuildTakesWhatItNeeds(t *testing.T) {
 		}
 	}
 }
+
+func TestBlockRepairBatchAndNonSequential(t *testing.T) {
+	rng := rand.New(rand.NewSource(17))
+	srcs := make([][]byte, 37)
+	for i := range srcs {
+		if i == 5 {
+			srcs[i] = []byte{} // empty payload
+			continue
+		}
+		srcs[i] = make([]byte, 1+rng.Intn(620))
+		rng.Read(srcs[i])
+	}
+
+	// Reference via Encoder (Mixed: true) using table kernel.
+	enc := NewEncoder()
+	enc.Mixed = true
+	for _, s := range srcs {
+		enc.AddSource(s)
+	}
+	refMetas, refCoded := enc.Seal(60)
+
+	with(t, func(name string) {
+		blk := NewBlock(srcs)
+		// Sequential from 0
+		for r := 0; r < 20; r++ {
+			seed, coded := blk.Repair(r)
+			if seed != refMetas[r].Seed || !bytes.Equal(coded, refCoded[r]) {
+				t.Fatalf("%s: sequential Repair(%d) mismatch", name, r)
+			}
+			if cap(coded) != blk.E() {
+				t.Fatalf("%s: Repair(%d) cap=%d, want %d", name, r, cap(coded), blk.E())
+			}
+			// Mutate returned slice to verify no aliasing with subsequent repairs.
+			if len(coded) > 0 {
+				coded[0] ^= 0xff
+			}
+		}
+		// Repeated, backward, and forward jumps
+		for _, r := range []int{0, 3, 19, 10, 45, 46, 47, 48, 49, 45, 2} {
+			seed, coded := blk.Repair(r)
+			if seed != refMetas[r].Seed || !bytes.Equal(coded, refCoded[r]) {
+				t.Fatalf("%s: non-sequential Repair(%d) mismatch", name, r)
+			}
+			if cap(coded) != blk.E() {
+				t.Fatalf("%s: non-sequential Repair(%d) cap=%d, want %d", name, r, cap(coded), blk.E())
+			}
+		}
+		// Empty block
+		empty := NewBlock(nil)
+		if empty.K() != 0 || empty.E() != 0 {
+			t.Fatalf("%s: empty block K=%d E=%d", name, empty.K(), empty.E())
+		}
+		if _, c := empty.Repair(0); len(c) != 0 {
+			t.Fatalf("%s: empty block Repair(0) len=%d", name, len(c))
+		}
+	})
+}
+
+func TestEncoderReuseAndRetentionBitExact(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		for _, retain := range []int{0, 4} {
+			var baseline [][][]byte
+			with(t, func(name string) {
+				enc := NewEncoder()
+				enc.Mixed = mixed
+				if retain > 0 {
+					enc.SetRetention(retain, 1<<20, 0)
+				}
+				var all [][][]byte
+				// Exercise varying k and growing/shrinking/empty payloads across generations.
+				genLens := [][]int{
+					{1200, 1200, 1200, 1200, 1200, 1200},
+					{10, 0, 77, 1300, 5},
+					{618, 618, 618, 618, 618, 618, 618, 618},
+					{1, 2, 3},
+				}
+				rLocal := rand.New(rand.NewSource(777))
+				for g, lens := range genLens {
+					for _, l := range lens {
+						p := make([]byte, l)
+						rLocal.Read(p)
+						enc.AddSource(p)
+					}
+					_, coded := enc.Seal(5 + g)
+					if retain > 0 {
+						_, more := enc.MoreRepairs(uint32(g), 3)
+						coded = append(coded, more...)
+					}
+					all = append(all, coded)
+				}
+				if baseline == nil {
+					baseline = all
+					return
+				}
+				for g := range all {
+					for r := range all[g] {
+						if !bytes.Equal(all[g][r], baseline[g][r]) {
+							t.Fatalf("kernel=%s mixed=%v retain=%d gen=%d r=%d mismatch vs table", name, mixed, retain, g, r)
+						}
+					}
+				}
+			})
+		}
+	}
+}

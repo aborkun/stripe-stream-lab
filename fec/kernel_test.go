@@ -252,6 +252,28 @@ func TestAddMulAndScaleAtEveryLength(t *testing.T) {
 	})
 }
 
+func TestCoeffStreamsMatchSliceGenerators(t *testing.T) {
+	rng := rand.New(rand.NewSource(99))
+	for trial := 0; trial < 100; trial++ {
+		seed := rng.Uint32()
+		n := rng.Intn(600)
+		wantX := genCoeffs(seed, n)
+		gx := newXorshiftCoeffStream(seed)
+		for i := 0; i < n; i++ {
+			if got := gx.next(); got != wantX[i] {
+				t.Fatalf("xorshift seed %#x idx %d: got %#02x, want %#02x", seed, i, got, wantX[i])
+			}
+		}
+		wantM := genCoeffsMixed(seed, n)
+		gm := newMixedCoeffStream(seed)
+		for i := 0; i < n; i++ {
+			if got := gm.next(); got != wantM[i] {
+				t.Fatalf("mixed seed %#x idx %d: got %#02x, want %#02x", seed, i, got, wantM[i])
+			}
+		}
+	}
+}
+
 // A generation coded with one kernel is the generation coded with any other,
 // byte for byte, and decodes with any other.
 func TestCodingIsTheSameWithEveryKernel(t *testing.T) {
