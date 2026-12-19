@@ -410,7 +410,7 @@ func (c *Conn) markTimer(now time.Time) {
 // anything, will be of, and its index there: the open stripe, or a new one.
 func (c *Conn) stripeFor(pn uint64, now time.Time) (*stripe, int) {
 	s := c.open
-	if s != nil && (pn-s.first >= maxStripeSpan || len(s.members) >= stripeMax) {
+	if s != nil && (pn-s.first >= maxStripeSpan || len(s.members) >= c.cfg.MaxStripe) {
 		c.stripeClose(s, now, c.aheadConf())
 		s = nil
 	}
@@ -459,9 +459,11 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must bool) {
 }
 
 // stripeSize is how many packets a stripe is closed at: those of a round
-// trip at the rate the path carries, within stripeMin and stripeMax.
+// trip at the rate the path carries, within stripeMin and Config.MaxStripe.
 func (c *Conn) stripeSize() int {
-	return min(max(c.cc.bdp()/c.cc.mss, stripeMin), stripeMax)
+	hi := c.cfg.MaxStripe
+	lo := min(stripeMin, hi)
+	return min(max(c.cc.bdp()/c.cc.mss, lo), hi)
 }
 
 // stripeFull closes the open stripe when it has its count of packets, or
@@ -1012,7 +1014,25 @@ type recvSet struct {
 	k, e        int
 	got         int  // packets of it that arrived
 	whole       bool // every packet of it is here: arrived or rebuilt
+	rebuilding  bool // async fec.Rebuild in flight for this stripe
 	repairs     []recvRepair
+}
+
+type rebuildJob struct {
+	first      uint64
+	missing    int
+	usedRep    int
+	e          int
+	missingIdx []int
+	halves     [][]byte
+	reps       []fec.Repair
+}
+
+type rebuildResult struct {
+	first   uint64
+	missing int
+	usedRep int
+	rebuilt [][]byte
 }
 
 type recvRepair struct {
@@ -1147,8 +1167,12 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 		return
 	}
 	if missing == 0 {
+		set.rebuilding = false
 		c.repairsOver += uint64(len(set.repairs))
 		c.setWhole(set)
+		return
+	}
+	if set.rebuilding {
 		return
 	}
 	if len(set.repairs) < 2*missing {
@@ -1165,6 +1189,25 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	for i, r := range set.repairs {
 		reps[i] = fec.Repair{Seed: r.seed, Coded: r.coded}
 	}
+	if c.cfg.AsyncRebuild {
+		missingIdx := make([]int, 0, missing)
+		for i, b := range have {
+			if b == nil {
+				missingIdx = append(missingIdx, i)
+			}
+		}
+		set.rebuilding = true
+		c.enqueueRebuild(rebuildJob{
+			first:      set.first,
+			missing:    missing,
+			usedRep:    len(reps),
+			e:          set.e,
+			missingIdx: missingIdx,
+			halves:     halves,
+			reps:       reps,
+		})
+		return
+	}
 	got := fec.Rebuild(halves, reps, set.e)
 	if got == nil {
 		return // the repairs so far were not all independent: the next may complete them
@@ -1178,6 +1221,110 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	c.repairsOver += uint64(len(set.repairs) - 2*missing)
 	c.setWhole(set)
 	for _, b := range rebuilt {
+		c.onRebuilt(b, now)
+	}
+}
+
+func (c *Conn) startRebuildWorker() {
+	if c.rebuildReq != nil {
+		return
+	}
+	c.rebuildReq = make(chan rebuildJob, 1)
+	c.rebuildRes = make(chan rebuildResult, 1)
+	go func() {
+		for {
+			select {
+			case job := <-c.rebuildReq:
+				got := fec.Rebuild(job.halves, job.reps, job.e)
+				var rebuilt [][]byte
+				if got != nil {
+					rebuilt = make([][]byte, 0, len(job.missingIdx))
+					for _, idx := range job.missingIdx {
+						rebuilt = append(rebuilt, append(append([]byte(nil), got[2*idx]...), got[2*idx+1]...))
+					}
+				}
+				res := rebuildResult{
+					first:   job.first,
+					missing: job.missing,
+					usedRep: job.usedRep,
+					rebuilt: rebuilt,
+				}
+				select {
+				case <-c.done:
+					return
+				default:
+				}
+				select {
+				case c.rebuildRes <- res:
+				case <-c.done:
+					return
+				}
+			case <-c.done:
+				return
+			}
+		}
+	}()
+}
+
+func (c *Conn) enqueueRebuild(job rebuildJob) {
+	c.startRebuildWorker()
+	c.rebuildQueue = append(c.rebuildQueue, job)
+	c.dispatchRebuild()
+}
+
+func (c *Conn) dispatchRebuild() {
+	if c.rebuildBusy {
+		return
+	}
+	for len(c.rebuildQueue) > 0 {
+		job := c.rebuildQueue[0]
+		c.rebuildQueue[0] = rebuildJob{}
+		c.rebuildQueue = c.rebuildQueue[1:]
+		if len(c.rebuildQueue) == 0 {
+			c.rebuildQueue = nil
+		}
+		if job.first < c.store.base {
+			continue
+		}
+		i, ok := c.findSet(job.first)
+		if !ok || c.sets[i].whole || !c.sets[i].rebuilding {
+			continue
+		}
+		c.rebuildBusy = true
+		c.rebuildReq <- job
+		return
+	}
+}
+
+func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
+	c.rebuildBusy = false
+	defer c.dispatchRebuild()
+	if res.first < c.store.base {
+		return
+	}
+	i, ok := c.findSet(res.first)
+	if !ok {
+		return
+	}
+	set := c.sets[i]
+	if set.whole {
+		set.rebuilding = false
+		return
+	}
+	set.rebuilding = false
+	if res.rebuilt == nil {
+		// Repairs submitted were not linearly independent; retry if more
+		// repairs or originals arrived while decoding.
+		if len(set.repairs) > res.usedRep || set.got > set.k-res.missing {
+			c.setTry(set, now)
+		}
+		return
+	}
+	if extra := len(set.repairs) - 2*res.missing; extra > 0 {
+		c.repairsOver += uint64(extra)
+	}
+	c.setWhole(set)
+	for _, b := range res.rebuilt {
 		c.onRebuilt(b, now)
 	}
 }

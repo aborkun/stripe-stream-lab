@@ -85,6 +85,12 @@ type Config struct {
 	// Keepalive sends a PING after this long without sending, while streams are
 	// open, so that an idle stream keeps the far end from timing out (0: never).
 	Keepalive time.Duration
+	// AsyncRebuild offloads FEC stripe decoding to a dedicated background
+	// goroutine so Conn.run stays responsive for ACKs and pacing on multi-core
+	// hosts.
+	AsyncRebuild bool
+	// MaxStripe caps the number of packets in one FEC stripe (1..256; 0 = 256).
+	MaxStripe int
 	Logf      func(string, ...any)
 }
 
@@ -106,6 +112,9 @@ func (c *Config) defaults() {
 	}
 	if c.InitialRTT == 0 {
 		c.InitialRTT = 300 * time.Millisecond
+	}
+	if c.MaxStripe <= 0 || c.MaxStripe > stripeMax {
+		c.MaxStripe = stripeMax
 	}
 	if c.MaxPacket == nil {
 		c.MaxPacket = func() int { return 1200 }
@@ -271,8 +280,12 @@ type Conn struct {
 	// And receiving: the packets at and above the peer's watermark, the
 	// repairs of stripes not yet whole, the stripes that are, and the
 	// account the reports say.
-	store     recvStore
-	sets      []*recvSet
+	store        recvStore
+	sets         []*recvSet
+	rebuildReq   chan rebuildJob
+	rebuildRes   chan rebuildResult
+	rebuildQueue []rebuildJob
+	rebuildBusy  bool
 	arr       arrivals // the account of what has arrived, as the reports say it (tally.go)
 	far       farState // and the far end's, as its last report said it
 	tellWhole int      // reports still to go by themselves after a stripe became whole (reportsSent)
@@ -629,6 +642,9 @@ func (c *Conn) run() {
 				}
 				break
 			}
+		case res := <-c.rebuildRes:
+			c.turns[0]++
+			c.onAsyncRebuilt(res, time.Now())
 		case <-c.wake:
 			c.turns[2]++
 		case <-c.pingReq:

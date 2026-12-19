@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package stream
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"io"
+	mrand "math/rand"
+	"runtime"
+	"testing"
+	"time"
+)
+
+func TestAsyncRebuildHeavyLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		loss      float64
+		size      int
+		maxStripe int
+	}{
+		{"20pct_default", 0.20, 2 << 20, 0},
+		{"40pct_default", 0.40, 2 << 20, 0},
+		{"20pct_stripe64", 0.20, 1 << 20, 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl, sv, _, _ := pair(t, pathSpec{
+				rate:       100e6 / 8,
+				delay:      20 * time.Millisecond,
+				loss:       tc.loss,
+				queueLimit: 80 * time.Millisecond,
+			}, func(c *Config) {
+				c.TailRepair = true
+				c.AsyncRebuild = true
+				c.MaxStripe = tc.maxStripe
+			})
+			defer cl.Close()
+			defer sv.Close()
+
+			payload := make([]byte, tc.size)
+			rng := mrand.New(mrand.NewSource(99))
+			rng.Read(payload)
+			wantSum := sha256.Sum256(payload)
+
+			s, err := cl.Open("async:1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := s.Write(payload)
+				if err == nil {
+					err = s.CloseWrite()
+				}
+				errCh <- err
+			}()
+
+			ss := accept(t, sv, 5*time.Second)
+			h := sha256.New()
+			n, err := io.Copy(h, ss)
+			if err != nil {
+				t.Fatalf("read failed after %d/%d bytes: %v", n, len(payload), err)
+			}
+			if n != int64(len(payload)) {
+				t.Fatalf("short read: %d/%d", n, len(payload))
+			}
+			if err := <-errCh; err != nil {
+				t.Fatalf("write failed: %v", err)
+			}
+			if !bytes.Equal(h.Sum(nil), wantSum[:]) {
+				t.Fatal("sha256 mismatch on async rebuilt stream")
+			}
+			if st := sv.Stats(); st.Rebuilt == 0 {
+				t.Fatalf("expected async rebuilds > 0 under %.0f%% loss, got 0", tc.loss*100)
+			}
+		})
+	}
+
+	// Abrupt Close() mid-transfer under 40% loss: zero race, zero deadlock, zero goroutine leak.
+	t.Run("AbruptCloseNoLeak", func(t *testing.T) {
+		runtime.GC()
+		time.Sleep(20 * time.Millisecond)
+		baseG := runtime.NumGoroutine()
+
+		for round := 0; round < 5; round++ {
+			rngUp := mrand.New(mrand.NewSource(int64(100 + round*2)))
+			rngDown := mrand.New(mrand.NewSource(int64(101 + round*2)))
+			var cl, sv *Conn
+			cl = New(Config{
+				Client:       true,
+				TailRepair:   true,
+				AsyncRebuild: true,
+				MaxPacket:    func() int { return 1300 },
+				Send: func(p []byte) error {
+					if rngUp.Float64() < 0.40 {
+						return nil
+					}
+					cp := append([]byte(nil), p...)
+					sv.Receive(cp)
+					return nil
+				},
+			})
+			sv = New(Config{
+				TailRepair:   true,
+				AsyncRebuild: true,
+				MaxPacket:    func() int { return 1300 },
+				Send: func(p []byte) error {
+					if rngDown.Float64() < 0.10 {
+						return nil
+					}
+					cp := append([]byte(nil), p...)
+					cl.Receive(cp)
+					return nil
+				},
+			})
+			s, err := cl.Open("abrupt:1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			doneW := make(chan struct{})
+			go func() {
+				defer close(doneW)
+				buf := make([]byte, 256<<10)
+				for i := 0; i < 8; i++ {
+					if _, err := s.Write(buf); err != nil {
+						return
+					}
+				}
+			}()
+			ss := accept(t, sv, 3*time.Second)
+			buf := make([]byte, 32<<10)
+			_, _ = ss.Read(buf)
+			sv.Close()
+			cl.Close()
+			<-doneW
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			runtime.GC()
+			if runtime.NumGoroutine() <= baseG {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("goroutine leak after abrupt Close: baseline=%d now=%d", baseG, runtime.NumGoroutine())
+	})
+
+	// Edge cases: stale result after late original completed stripe, and retry
+	// when submitted repairs were not independent (rebuilt == nil).
+	t.Run("StaleAndRetry", func(t *testing.T) {
+		c := newConn(Config{TailRepair: true, AsyncRebuild: true, Send: func([]byte) error { return nil }})
+		now := time.Now()
+		set1 := c.setOf(10)
+		set1.k, set1.span, set1.e = 4, 3, 16
+		set1.whole = true
+		set1.rebuilding = true
+		c.rebuildBusy = true
+		c.onAsyncRebuilt(rebuildResult{first: 10, missing: 1, usedRep: 2, rebuilt: [][]byte{{1, 2, 3}}}, now)
+		if c.rebuildBusy || set1.rebuilding || c.rebuilt != 0 {
+			t.Fatalf("stale result mishandled: busy=%v rebuilding=%v rebuilt=%d", c.rebuildBusy, set1.rebuilding, c.rebuilt)
+		}
+
+		set2 := c.setOf(20)
+		set2.k, set2.span, set2.e = 4, 3, 16
+		set2.rebuilding = true
+		c.rebuildBusy = true
+		c.onAsyncRebuilt(rebuildResult{first: 20, missing: 1, usedRep: 2, rebuilt: nil}, now)
+		if c.rebuildBusy || set2.rebuilding {
+			t.Fatalf("nil result did not clear rebuilding: busy=%v rebuilding=%v", c.rebuildBusy, set2.rebuilding)
+		}
+	})
+}
