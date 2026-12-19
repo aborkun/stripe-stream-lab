@@ -25,6 +25,15 @@ func mulSSSE3(tab *[32]byte, dst, src *byte, n int)
 func mulAdd4SSSE3(d0, d1, d2, d3, src *byte, n int, c0, c1, c2, c3 byte)
 
 //go:noescape
+func mulAddAVX128(tab *[32]byte, dst, src *byte, n int)
+
+//go:noescape
+func mulAVX128(tab *[32]byte, dst, src *byte, n int)
+
+//go:noescape
+func mulAdd4AVX128(d0, d1, d2, d3, src *byte, n int, c0, c1, c2, c3 byte)
+
+//go:noescape
 func mulAddAVX2(tab *[32]byte, dst, src *byte, n int)
 
 //go:noescape
@@ -113,6 +122,16 @@ var kernels = func() []kernel {
 			},
 			mulAdd4: func(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
 				mulAdd4AVX2(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(src), len(src), c0, c1, c2, c3)
+			}},
+		{name: "avx128", block: 16, block4: 16, usable: cpu.X86.HasAVX && cpu.X86.HasSSSE3, why: "no AVX",
+			mulAdd: func(dst, src []byte, c byte) {
+				mulAddAVX128(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+			},
+			mul: func(dst, src []byte, c byte) {
+				mulAVX128(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+			},
+			mulAdd4: func(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
+				mulAdd4AVX128(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(src), len(src), c0, c1, c2, c3)
 			}},
 		{name: "ssse3", block: 16, block4: 16, usable: cpu.X86.HasSSSE3, why: "no SSSE3",
 			mulAdd: func(dst, src []byte, c byte) {

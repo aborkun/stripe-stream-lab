@@ -162,6 +162,139 @@ s4loop:
 	JB    s4loop
 	RET
 
+// ---- AVX128 kernels (pure VEX.128, non-destructive 3-op, zero YMM) ---------
+
+#define VEX_ADD_BLOCK(off, lo, hi, mask, a, b) \
+	VMOVDQU off(SI), a;       \
+	VPSRLW  $4, a, b;         \
+	VPAND   mask, a, a;       \
+	VPAND   mask, b, b;       \
+	VPSHUFB a, lo, a;         \
+	VPSHUFB b, hi, b;         \
+	VPXOR   off(DI), a, a;    \
+	VPXOR   a, b, b;          \
+	VMOVDQU b, off(DI)
+
+#define VEX_MUL_BLOCK(off, lo, hi, mask, a, b) \
+	VMOVDQU off(SI), a;       \
+	VPSRLW  $4, a, b;         \
+	VPAND   mask, a, a;       \
+	VPAND   mask, b, b;       \
+	VPSHUFB a, lo, a;         \
+	VPSHUFB b, hi, b;         \
+	VPXOR   a, b, b;          \
+	VMOVDQU b, off(DI)
+
+// func mulAddAVX128(tab *[32]byte, dst, src *byte, n int)
+// n is a positive multiple of 16.
+TEXT ·mulAddAVX128(SB), NOSPLIT, $0-32
+	MOVQ    tab+0(FP), AX
+	MOVQ    dst+8(FP), DI
+	MOVQ    src+16(FP), SI
+	MOVQ    n+24(FP), CX
+	VMOVDQU (AX), X0
+	VMOVDQU 16(AX), X1
+	VMOVDQU nibbleMask<>(SB), X2
+	CMPQ    CX, $32
+	JB      xaddtail
+
+xaddloop:
+	VEX_ADD_BLOCK(0, X0, X1, X2, X3, X4)
+	VEX_ADD_BLOCK(16, X0, X1, X2, X5, X6)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $32, CX
+	CMPQ CX, $32
+	JAE  xaddloop
+
+xaddtail:
+	TESTQ CX, CX
+	JZ    xadddone
+	VEX_ADD_BLOCK(0, X0, X1, X2, X3, X4)
+
+xadddone:
+	RET
+
+// func mulAVX128(tab *[32]byte, dst, src *byte, n int)
+// n is a positive multiple of 16.
+TEXT ·mulAVX128(SB), NOSPLIT, $0-32
+	MOVQ    tab+0(FP), AX
+	MOVQ    dst+8(FP), DI
+	MOVQ    src+16(FP), SI
+	MOVQ    n+24(FP), CX
+	VMOVDQU (AX), X0
+	VMOVDQU 16(AX), X1
+	VMOVDQU nibbleMask<>(SB), X2
+	CMPQ    CX, $32
+	JB      xmultail
+
+xmulloop:
+	VEX_MUL_BLOCK(0, X0, X1, X2, X3, X4)
+	VEX_MUL_BLOCK(16, X0, X1, X2, X5, X6)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	SUBQ $32, CX
+	CMPQ CX, $32
+	JAE  xmulloop
+
+xmultail:
+	TESTQ CX, CX
+	JZ    xmuldone
+	VEX_MUL_BLOCK(0, X0, X1, X2, X3, X4)
+
+xmuldone:
+	RET
+
+#define VEX_PRODUCT(dst, l, h, lo, hi, t, u) \
+	VPSHUFB lo, l, t;          \
+	VPSHUFB hi, h, u;          \
+	VPXOR   (dst)(AX*1), t, t; \
+	VPXOR   u, t, t;           \
+	VMOVDQU t, (dst)(AX*1)
+
+// func mulAdd4AVX128(d0, d1, d2, d3, src *byte, n int, c0, c1, c2, c3 byte)
+// n is a positive multiple of 16.
+TEXT ·mulAdd4AVX128(SB), NOSPLIT, $0-52
+	MOVQ    d0+0(FP), R8
+	MOVQ    d1+8(FP), R9
+	MOVQ    d2+16(FP), R10
+	MOVQ    d3+24(FP), R11
+	MOVQ    src+32(FP), SI
+	MOVQ    n+40(FP), CX
+	XORL    AX, AX
+	LEAQ    ·nibbles(SB), BX
+	MOVBLZX c0+48(FP), DX
+	SHLQ    $5, DX
+	VMOVDQU (BX)(DX*1), X0
+	VMOVDQU 16(BX)(DX*1), X1
+	MOVBLZX c1+49(FP), DX
+	SHLQ    $5, DX
+	VMOVDQU (BX)(DX*1), X2
+	VMOVDQU 16(BX)(DX*1), X3
+	MOVBLZX c2+50(FP), DX
+	SHLQ    $5, DX
+	VMOVDQU (BX)(DX*1), X4
+	VMOVDQU 16(BX)(DX*1), X5
+	MOVBLZX c3+51(FP), DX
+	SHLQ    $5, DX
+	VMOVDQU (BX)(DX*1), X6
+	VMOVDQU 16(BX)(DX*1), X7
+	VMOVDQU nibbleMask<>(SB), X8
+
+x4loop:
+	VMOVDQU (SI)(AX*1), X9
+	VPSRLW  $4, X9, X10
+	VPAND   X8, X9, X9
+	VPAND   X8, X10, X10
+	VEX_PRODUCT(R8, X0, X1, X9, X10, X11, X12)
+	VEX_PRODUCT(R9, X2, X3, X9, X10, X11, X12)
+	VEX_PRODUCT(R10, X4, X5, X9, X10, X11, X12)
+	VEX_PRODUCT(R11, X6, X7, X9, X10, X11, X12)
+	ADDQ    $16, AX
+	CMPQ    AX, CX
+	JB      x4loop
+	RET
+
 // ---- AVX2 kernels (pure VEX, zero legacy SSE) ------------------------------
 
 #define AVX2_ADD_BLOCK(off, lo, hi, mask, a, b) \
