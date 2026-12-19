@@ -1,2 +1,4 @@
+github.com/aborkun/netem-udp v0.0.0-20261219161619-163296fa3b46 h1:lEmWex16CDL1fu/KHIDbg8gTms33lPby8zk2q7xP4Og=
+github.com/aborkun/netem-udp v0.0.0-20261219161619-163296fa3b46/go.mod h1:KYJXG+goPhBNRyjZCJvz0Ir4f9o6UEJzZRHBA+uvlwY=
 golang.org/x/sys v0.33.0 h1:q3i8TbbEz+JRD9ywIRlyRAQbM0qF7hu24q3teo2hbuw=
 golang.org/x/sys v0.33.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=

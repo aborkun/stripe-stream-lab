@@ -1,0 +1,810 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+// Command bench runs repeatable weak-network benchmarks for the stream engine
+// in either in-process simulated link mode (-mode sim) or real OS UDP sockets
+// routed through github.com/aborkun/netem-udp (-mode udp).
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"math/rand/v2"
+	"net"
+	"os"
+	"runtime/pprof"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	netem "github.com/aborkun/netem-udp"
+	"github.com/aborkun/stripe-stream-lab/stream"
+)
+
+type benchOpts struct {
+	mode         string
+	rateMode     string
+	dropFirst    bool
+	rates        []float64
+	losses       []float64
+	lossCorr     float64
+	rtt          time.Duration
+	jitter       time.Duration
+	queue        time.Duration
+	burstBytes   int
+	streams      int
+	rpc          bool
+	rpcBytes     int
+	rpcInterval  time.Duration
+	asyncRebuild bool
+	stripeMax    int
+	tailRepair   bool
+	windowMB     int
+	mtu          int
+	dur          time.Duration
+	warmup       time.Duration
+	seed         int64
+	cpuProfile   string
+	jsonOut      bool
+}
+
+type benchResult struct {
+	Mode         string  `json:"mode"`
+	RateMode     string  `json:"rate_mode"`
+	DropFirst    bool    `json:"drop_first"`
+	RateMbps     float64 `json:"rate_mbps"`
+	RTTMs        float64 `json:"rtt_ms"`
+	LossPct      float64 `json:"loss_pct"`
+	QueueMs      float64 `json:"queue_ms"`
+	Streams      int     `json:"streams"`
+	AsyncRebuild bool    `json:"async_rebuild"`
+	StripeMax    int     `json:"stripe_max"`
+	TailRepair   bool    `json:"tail_repair"`
+	DurationSec  float64 `json:"duration_sec"`
+
+	GoodputMbps float64 `json:"goodput_mbps"`
+	GoodputMiB  float64 `json:"goodput_mib"`
+	WireRatio   float64 `json:"wire_ratio"`
+	CPUPct      float64 `json:"cpu_pct"`
+	CPUMsPerMiB float64 `json:"cpu_ms_per_mib"`
+
+	Rebuilt     uint64 `json:"rebuilt"`
+	RepairsSent uint64 `json:"repairs_sent"`
+	PTOs        uint64 `json:"ptos"`
+
+	RPCCount int     `json:"rpc_count,omitempty"`
+	RPCP50Ms float64 `json:"rpc_p50_ms,omitempty"`
+	RPCP95Ms float64 `json:"rpc_p95_ms,omitempty"`
+	RPCP99Ms float64 `json:"rpc_p99_ms,omitempty"`
+}
+
+func main() {
+	var (
+		mode         = flag.String("mode", "udp", "benchmark transport mode: sim or udp")
+		rateMode     = flag.String("rate-mode", "fifo", "rate limiter mode: fifo or policer")
+		dropFirst    = flag.Bool("drop-first", false, "apply transit loss before rate cap (default: rate cap before transit loss)")
+		rate         = flag.Float64("rate", 100, "link rate in Mbps (ignored if -rates or -matrix is set)")
+		ratesFlag    = flag.String("rates", "", "comma-separated list of rates in Mbps (e.g. 100,200,500,1000)")
+		loss         = flag.Float64("loss", 0.20, "packet loss probability in [0, 1) (ignored if -losses or -matrix is set)")
+		lossesFlag   = flag.String("losses", "", "comma-separated list of loss probabilities (e.g. 0,0.1,0.2,0.4)")
+		lossCorr     = flag.Float64("loss-corr", 0, "Gilbert-Elliott burst loss correlation in [0, 0.99] (udp mode)")
+		matrix       = flag.Bool("matrix", false, "run full preset grid: 100,200,500,1000 Mbps x 0,0.1,0.2,0.4 loss")
+		rtt          = flag.Duration("rtt", 100*time.Millisecond, "round-trip base propagation delay")
+		jitter       = flag.Duration("jitter", 0, "one-way uniform +/- jitter (udp mode)")
+		queue        = flag.Duration("queue", 80*time.Millisecond, "FIFO queue depth (or policer burst horizon when -burst-bytes=0)")
+		burstBytes   = flag.Int("burst-bytes", 0, "policer token-bucket burst size in bytes (0 = rate * queue)")
+		streams      = flag.Int("streams", 1, "number of concurrent bulk streams (0 = RPC-only)")
+		rpc          = flag.Bool("rpc", false, "run concurrent short-flow RPC probes and report P50/P95/P99 latency")
+		rpcBytes     = flag.Int("rpc-bytes", 16<<10, "RPC response payload size in bytes")
+		rpcInterval  = flag.Duration("rpc-interval", 50*time.Millisecond, "delay between consecutive RPC probes")
+		asyncRebuild = flag.Bool("async-rebuild", false, "enable stream.Config.AsyncRebuild")
+		stripeMax    = flag.Int("stripe-max", 0, "override stream.Config.MaxStripe (0 = 256)")
+		tailRepair   = flag.Bool("tail-repair", true, "enable stream.Config.TailRepair")
+		windowMB     = flag.Int("window-mb", 8, "per-stream receive window in MiB (conn window = 4x)")
+		mtu          = flag.Int("mtu", 1300, "maximum stream packet payload in bytes")
+		dur          = flag.Duration("dur", 5*time.Second, "measurement duration per case")
+		warmup       = flag.Duration("warmup", 2*time.Second, "warmup duration before measurement")
+		seed         = flag.Int64("seed", 42, "deterministic RNG seed")
+		cpuProfile   = flag.String("cpuprofile", "", "write CPU profile to file")
+		jsonOut      = flag.Bool("json", false, "emit JSON instead of Markdown table")
+	)
+	flag.Parse()
+
+	opts := benchOpts{
+		mode:         strings.ToLower(strings.TrimSpace(*mode)),
+		rateMode:     strings.ToLower(strings.TrimSpace(*rateMode)),
+		dropFirst:    *dropFirst,
+		lossCorr:     *lossCorr,
+		rtt:          *rtt,
+		jitter:       *jitter,
+		queue:        *queue,
+		burstBytes:   *burstBytes,
+		streams:      *streams,
+		rpc:          *rpc,
+		rpcBytes:     *rpcBytes,
+		rpcInterval:  *rpcInterval,
+		asyncRebuild: *asyncRebuild,
+		stripeMax:    *stripeMax,
+		tailRepair:   *tailRepair,
+		windowMB:     *windowMB,
+		mtu:          *mtu,
+		dur:          *dur,
+		warmup:       *warmup,
+		seed:         *seed,
+		cpuProfile:   *cpuProfile,
+		jsonOut:      *jsonOut,
+	}
+	if opts.mode != "sim" && opts.mode != "udp" {
+		fatalf("unknown -mode %q (want sim or udp)", opts.mode)
+	}
+	if opts.rateMode != "fifo" && opts.rateMode != "policer" {
+		fatalf("unknown -rate-mode %q (want fifo or policer)", opts.rateMode)
+	}
+	if opts.streams < 0 || (opts.streams == 0 && !opts.rpc) {
+		fatalf("need -streams > 0 or -rpc")
+	}
+	if *matrix {
+		opts.rates = []float64{100, 200, 500, 1000}
+		opts.losses = []float64{0, 0.10, 0.20, 0.40}
+	} else {
+		var err error
+		if *ratesFlag != "" {
+			opts.rates, err = parseFloatList(*ratesFlag)
+			if err != nil {
+				fatalf("invalid -rates: %v", err)
+			}
+		} else {
+			opts.rates = []float64{*rate}
+		}
+		if *lossesFlag != "" {
+			opts.losses, err = parseFloatList(*lossesFlag)
+			if err != nil {
+				fatalf("invalid -losses: %v", err)
+			}
+		} else {
+			opts.losses = []float64{*loss}
+		}
+	}
+
+	if opts.cpuProfile != "" {
+		f, err := os.Create(opts.cpuProfile)
+		if err != nil {
+			fatalf("create cpuprofile: %v", err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			_ = f.Close()
+			fatalf("start cpuprofile: %v", err)
+		}
+		defer func() {
+			pprof.StopCPUProfile()
+			_ = f.Close()
+		}()
+	}
+
+	var results []benchResult
+	caseIdx := int64(0)
+	for _, r := range opts.rates {
+		for _, l := range opts.losses {
+			res, err := runCase(opts, r, l, opts.seed+caseIdx*1009)
+			if err != nil {
+				fatalf("case rate=%.0fM loss=%.2f failed: %v", r, l, err)
+			}
+			results = append(results, res)
+			caseIdx++
+		}
+	}
+
+	if opts.jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(results); err != nil {
+			fatalf("encode json: %v", err)
+		}
+		return
+	}
+	printMarkdownTable(results, opts.rpc)
+}
+
+func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, error) {
+	stripeMax := opts.stripeMax
+	if stripeMax <= 0 || stripeMax > 256 {
+		stripeMax = 256
+	}
+	var (
+		cl, sv  *stream.Conn
+		cleanup func()
+		err     error
+	)
+	switch opts.mode {
+	case "sim":
+		cl, sv, cleanup = setupSimPair(opts, rateMbps, loss, seed)
+	case "udp":
+		cl, sv, cleanup, err = setupUDPPair(opts, rateMbps, loss, seed)
+		if err != nil {
+			return benchResult{}, err
+		}
+	default:
+		return benchResult{}, fmt.Errorf("unknown mode %q", opts.mode)
+	}
+	defer cleanup()
+
+	stop := make(chan struct{})
+	var (
+		wg        sync.WaitGroup
+		recvBytes atomic.Int64
+		firstByte atomic.Bool
+	)
+
+	// Server accept loop: handles bulk streams and short-flow RPC probes.
+	rpcPayload := make([]byte, opts.rpcBytes)
+	for i := range rpcPayload {
+		rpcPayload[i] = byte(i)
+	}
+	acceptCtx, cancelAccept := context.WithCancel(context.Background())
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			s, err := sv.Accept(acceptCtx)
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(st *stream.Stream) {
+				defer wg.Done()
+				defer st.Close()
+				if st.Addr() == "rpc" {
+					var req [1]byte
+					if _, err := io.ReadFull(st, req[:]); err != nil {
+						return
+					}
+					_, _ = st.Write(rpcPayload)
+					_ = st.CloseWrite()
+					return
+				}
+				buf := make([]byte, 128<<10)
+				for {
+					n, err := st.Read(buf)
+					if n > 0 {
+						recvBytes.Add(int64(n))
+						firstByte.Store(true)
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(s)
+		}
+	}()
+
+	// Client bulk writers.
+	for i := 0; i < opts.streams; i++ {
+		s, err := cl.Open(fmt.Sprintf("bulk:%d", i))
+		if err != nil {
+			cancelAccept()
+			close(stop)
+			return benchResult{}, fmt.Errorf("open bulk stream: %w", err)
+		}
+		wg.Add(1)
+		go func(st *stream.Stream) {
+			defer wg.Done()
+			defer st.Close()
+			buf := make([]byte, 256<<10)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := st.Write(buf); err != nil {
+					return
+				}
+			}
+		}(s)
+	}
+
+	// Wait briefly for first bulk byte (if bulk streams enabled), then warmup.
+	if opts.streams > 0 {
+		waitUntil := time.Now().Add(max(3*time.Second, 6*opts.rtt))
+		for !firstByte.Load() && time.Now().Before(waitUntil) {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if opts.warmup > 0 {
+		time.Sleep(opts.warmup)
+	}
+
+	// Snapshot start of measurement window.
+	cpu0, _ := processCPUTime()
+	t0 := time.Now()
+	rx0 := recvBytes.Load()
+	cl0 := cl.Stats()
+	sv0 := sv.Stats()
+
+	// Optional concurrent short-flow RPC prober during measurement window.
+	var (
+		rpcMu   sync.Mutex
+		rpcLats []time.Duration
+		rpcDone = make(chan struct{})
+	)
+	if opts.rpc {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, opts.rpcBytes)
+			for {
+				select {
+				case <-rpcDone:
+					return
+				default:
+				}
+				start := time.Now()
+				s, err := cl.Open("rpc")
+				if err != nil {
+					return
+				}
+				if _, err := s.Write([]byte{1}); err != nil {
+					_ = s.Close()
+					return
+				}
+				_ = s.CloseWrite()
+				_, err = io.ReadFull(s, buf)
+				_ = s.Close()
+				if err != nil {
+					return
+				}
+				lat := time.Since(start)
+				rpcMu.Lock()
+				rpcLats = append(rpcLats, lat)
+				rpcMu.Unlock()
+				if opts.rpcInterval > 0 {
+					timer := time.NewTimer(opts.rpcInterval)
+					select {
+					case <-rpcDone:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+			}
+		}()
+	}
+
+	time.Sleep(opts.dur)
+
+	// Snapshot end of measurement window.
+	t1 := time.Now()
+	cpu1, _ := processCPUTime()
+	rx1 := recvBytes.Load()
+	cl1 := cl.Stats()
+	sv1 := sv.Stats()
+
+	close(rpcDone)
+	close(stop)
+	cancelAccept()
+	cl.Close()
+	sv.Close()
+	wg.Wait()
+
+	wall := t1.Sub(t0)
+	cpuDelta := cpu1 - cpu0
+	rxDelta := max(rx1-rx0, int64(0))
+	sentDelta := cl1.SentBytes - cl0.SentBytes
+
+	goodputMbps := float64(rxDelta*8) / (wall.Seconds() * 1e6)
+	goodputMiB := float64(rxDelta) / (1 << 20)
+	wireRatio := 0.0
+	if rxDelta > 0 {
+		wireRatio = float64(sentDelta) / float64(rxDelta)
+	}
+	cpuPct := (cpuDelta.Seconds() / wall.Seconds()) * 100
+	cpuMsPerMiB := 0.0
+	if goodputMiB > 0 {
+		cpuMsPerMiB = (cpuDelta.Seconds() * 1000) / goodputMiB
+	}
+
+	res := benchResult{
+		Mode:         opts.mode,
+		RateMode:     opts.rateMode,
+		DropFirst:    opts.dropFirst,
+		RateMbps:     rateMbps,
+		RTTMs:        float64(opts.rtt) / float64(time.Millisecond),
+		LossPct:      loss * 100,
+		QueueMs:      float64(opts.queue) / float64(time.Millisecond),
+		Streams:      opts.streams,
+		AsyncRebuild: opts.asyncRebuild,
+		StripeMax:    stripeMax,
+		TailRepair:   opts.tailRepair,
+		DurationSec:  wall.Seconds(),
+		GoodputMbps:  goodputMbps,
+		GoodputMiB:   goodputMiB,
+		WireRatio:    wireRatio,
+		CPUPct:       cpuPct,
+		CPUMsPerMiB:  cpuMsPerMiB,
+		Rebuilt:      sv1.Rebuilt - sv0.Rebuilt,
+		RepairsSent:  cl1.Repairs - cl0.Repairs,
+		PTOs:         cl1.PTOs - cl0.PTOs,
+	}
+	if opts.rpc {
+		rpcMu.Lock()
+		lats := slices.Clone(rpcLats)
+		rpcMu.Unlock()
+		if len(lats) > 0 {
+			slices.Sort(lats)
+			res.RPCCount = len(lats)
+			res.RPCP50Ms = float64(percentile(lats, 0.50)) / float64(time.Millisecond)
+			res.RPCP95Ms = float64(percentile(lats, 0.95)) / float64(time.Millisecond)
+			res.RPCP99Ms = float64(percentile(lats, 0.99)) / float64(time.Millisecond)
+		}
+	}
+	return res, nil
+}
+
+func makeStreamConfig(client bool, opts benchOpts, send func([]byte) error, sendBatch func([][]byte) error) stream.Config {
+	win := uint64(opts.windowMB) << 20
+	return stream.Config{
+		Client:       client,
+		Send:         send,
+		SendBatch:    sendBatch,
+		MaxPacket:    func() int { return opts.mtu },
+		StreamWindow: win,
+		ConnWindow:   4 * win,
+		TailRepair:   opts.tailRepair,
+		AsyncRebuild: opts.asyncRebuild,
+		MaxStripe:    opts.stripeMax,
+	}
+}
+
+// ---- Mode 1: in-process simulated link ----
+
+type simPkt struct {
+	b      []byte
+	arrive time.Time
+}
+
+type simLink struct {
+	rateBytes  float64
+	delay      time.Duration
+	loss       float64
+	queueLimit time.Duration
+	policer    bool
+	burstBytes float64
+	dropFirst  bool
+
+	mu       sync.Mutex
+	rng      *rand.Rand
+	nextFree time.Time
+	tokens   float64
+	tokensAt time.Time
+	deliver  func([]byte)
+
+	ch   chan simPkt
+	done chan struct{}
+	wg   sync.WaitGroup
+}
+
+func newSimLink(opts benchOpts, rateMbps, loss float64, seed uint64) *simLink {
+	rateBytes := rateMbps * 1e6 / 8
+	burst := float64(opts.burstBytes)
+	if burst <= 0 && rateBytes > 0 {
+		q := opts.queue
+		if q <= 0 {
+			q = 80 * time.Millisecond
+		}
+		burst = max(rateBytes*q.Seconds(), 4096)
+	}
+	l := &simLink{
+		rateBytes:  rateBytes,
+		delay:      opts.rtt / 2,
+		loss:       loss,
+		queueLimit: opts.queue,
+		policer:    opts.rateMode == "policer",
+		burstBytes: burst,
+		dropFirst:  opts.dropFirst,
+		rng:        rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+		ch:         make(chan simPkt, 1<<16),
+		done:       make(chan struct{}),
+	}
+	l.wg.Add(1)
+	go l.run()
+	return l
+}
+
+func (l *simLink) run() {
+	defer l.wg.Done()
+	for {
+		select {
+		case <-l.done:
+			return
+		case pkt := <-l.ch:
+			if d := time.Until(pkt.arrive); d > 0 {
+				timer := time.NewTimer(d)
+				select {
+				case <-l.done:
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
+			l.deliver(pkt.b)
+		}
+	}
+}
+
+func (l *simLink) close() {
+	close(l.done)
+	l.wg.Wait()
+}
+
+func (l *simLink) send(p []byte) error {
+	l.mu.Lock()
+	now := time.Now()
+	if l.dropFirst {
+		if l.loss > 0 && l.rng.Float64() < l.loss {
+			l.mu.Unlock()
+			return nil
+		}
+	}
+	wireBytes := len(p) + 28
+	start := now
+	if l.rateBytes > 0 {
+		if l.policer {
+			if l.tokensAt.IsZero() {
+				l.tokens = l.burstBytes
+			} else {
+				l.tokens = min(l.burstBytes, l.tokens+now.Sub(l.tokensAt).Seconds()*l.rateBytes)
+			}
+			l.tokensAt = now
+			if l.tokens < float64(wireBytes) {
+				l.mu.Unlock()
+				return nil
+			}
+			l.tokens -= float64(wireBytes)
+		} else {
+			if l.nextFree.After(start) {
+				start = l.nextFree
+			}
+			if l.queueLimit > 0 && start.Sub(now) > l.queueLimit {
+				l.mu.Unlock()
+				return nil
+			}
+			start = start.Add(time.Duration(float64(wireBytes) / l.rateBytes * float64(time.Second)))
+			l.nextFree = start
+		}
+	}
+	if !l.dropFirst {
+		if l.loss > 0 && l.rng.Float64() < l.loss {
+			l.mu.Unlock()
+			return nil
+		}
+	}
+	arrive := start.Add(l.delay)
+	l.mu.Unlock()
+
+	cp := append([]byte(nil), p...)
+	select {
+	case l.ch <- simPkt{b: cp, arrive: arrive}:
+	default:
+	}
+	return nil
+}
+
+func (l *simLink) sendBatch(pkts [][]byte) error {
+	for _, p := range pkts {
+		if err := l.send(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func setupSimPair(opts benchOpts, rateMbps, loss float64, seed int64) (*stream.Conn, *stream.Conn, func()) {
+	up := newSimLink(opts, rateMbps, loss, uint64(seed))
+	down := newSimLink(opts, rateMbps, loss, uint64(seed+1))
+	cl := stream.New(makeStreamConfig(true, opts, up.send, up.sendBatch))
+	sv := stream.New(makeStreamConfig(false, opts, down.send, down.sendBatch))
+	up.deliver = sv.Receive
+	down.deliver = cl.Receive
+	return cl, sv, func() {
+		cl.Close()
+		sv.Close()
+		up.close()
+		down.close()
+	}
+}
+
+// ---- Mode 2: real UDP sockets through netem-udp ----
+
+func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64) (*stream.Conn, *stream.Conn, func(), error) {
+	srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("listen server udp: %w", err)
+	}
+	_ = srvSock.SetReadBuffer(8 << 20)
+	_ = srvSock.SetWriteBuffer(8 << 20)
+
+	rm := netem.RateModeShaper
+	if opts.rateMode == "policer" {
+		rm = netem.RateModePolicer
+	}
+	emu, err := netem.Start(netem.Config{
+		ListenAddr: "127.0.0.1:0",
+		TargetAddr: srvSock.LocalAddr().String(),
+		UpDelay:    opts.rtt / 2,
+		DownDelay:  opts.rtt / 2,
+		UpJitter:   opts.jitter,
+		DownJitter: opts.jitter,
+		UpLoss:     loss,
+		DownLoss:   loss,
+		LossCorr:   opts.lossCorr,
+		UpMbps:     rateMbps,
+		DownMbps:   rateMbps,
+		QueueDepth: opts.queue,
+		RateMode:   rm,
+		BurstBytes: opts.burstBytes,
+		DropFirst:  opts.dropFirst,
+		Seed:       seed,
+	})
+	if err != nil {
+		_ = srvSock.Close()
+		return nil, nil, nil, fmt.Errorf("start netem-udp: %w", err)
+	}
+
+	cliSock, err := net.DialUDP("udp4", nil, emu.Addr())
+	if err != nil {
+		_ = emu.Close()
+		_ = srvSock.Close()
+		return nil, nil, nil, fmt.Errorf("dial client udp: %w", err)
+	}
+	_ = cliSock.SetReadBuffer(8 << 20)
+	_ = cliSock.SetWriteBuffer(8 << 20)
+
+	var peerAddr atomic.Pointer[net.UDPAddr]
+
+	clSend := func(p []byte) error {
+		_, err := cliSock.Write(p)
+		return err
+	}
+	clBatch := func(pkts [][]byte) error {
+		for _, p := range pkts {
+			if _, err := cliSock.Write(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	svSend := func(p []byte) error {
+		addr := peerAddr.Load()
+		if addr == nil {
+			return nil
+		}
+		_, err := srvSock.WriteToUDP(p, addr)
+		return err
+	}
+	svBatch := func(pkts [][]byte) error {
+		addr := peerAddr.Load()
+		if addr == nil {
+			return nil
+		}
+		for _, p := range pkts {
+			if _, err := srvSock.WriteToUDP(p, addr); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	cl := stream.New(makeStreamConfig(true, opts, clSend, clBatch))
+	sv := stream.New(makeStreamConfig(false, opts, svSend, svBatch))
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 65535)
+		for {
+			n, err := cliSock.Read(buf)
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				return
+			}
+			cl.Receive(append([]byte(nil), buf[:n]...))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 65535)
+		for {
+			n, addr, err := srvSock.ReadFromUDP(buf)
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
+				return
+			}
+			peerAddr.Store(addr)
+			sv.Receive(append([]byte(nil), buf[:n]...))
+		}
+	}()
+
+	cleanup := func() {
+		cl.Close()
+		sv.Close()
+		_ = cliSock.Close()
+		_ = srvSock.Close()
+		_ = emu.Close()
+		wg.Wait()
+	}
+	return cl, sv, cleanup, nil
+}
+
+// ---- helpers ----
+
+func parseFloatList(s string) ([]float64, error) {
+	var out []float64
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		v, err := strconv.ParseFloat(part, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil, fmt.Errorf("invalid float %q", part)
+		}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("empty list")
+	}
+	return out, nil
+}
+
+func percentile(sorted []time.Duration, q float64) time.Duration {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(math.Ceil(q*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}
+
+func printMarkdownTable(results []benchResult, showRPC bool) {
+	if showRPC {
+		fmt.Println("| Mode | RateMode | DropFirst | Rate (Mbps) | RTT (ms) | Loss (%) | Async | Stripe | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Rebuilt | PTOs | RPC n | RPC P50/P95/P99 (ms) |")
+		fmt.Println("|------|----------|-----------|------------:|---------:|---------:|:-----:|-------:|---------------:|-----------:|--------:|-----------:|--------:|-----:|------:|---------------------:|")
+	} else {
+		fmt.Println("| Mode | RateMode | DropFirst | Rate (Mbps) | RTT (ms) | Loss (%) | Async | Stripe | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Rebuilt | PTOs |")
+		fmt.Println("|------|----------|-----------|------------:|---------:|---------:|:-----:|-------:|---------------:|-----------:|--------:|-----------:|--------:|-----:|")
+	}
+	for _, r := range results {
+		if showRPC {
+			fmt.Printf("| %s | %s | %v | %.0f | %.0f | %.1f | %v | %d | %.2f | %.3f | %.1f | %.3f | %d | %d | %d | %.1f / %.1f / %.1f |\n",
+				r.Mode, r.RateMode, r.DropFirst, r.RateMbps, r.RTTMs, r.LossPct, r.AsyncRebuild, r.StripeMax,
+				r.GoodputMbps, r.WireRatio, r.CPUPct, r.CPUMsPerMiB, r.Rebuilt, r.PTOs,
+				r.RPCCount, r.RPCP50Ms, r.RPCP95Ms, r.RPCP99Ms)
+		} else {
+			fmt.Printf("| %s | %s | %v | %.0f | %.0f | %.1f | %v | %d | %.2f | %.3f | %.1f | %.3f | %d | %d |\n",
+				r.Mode, r.RateMode, r.DropFirst, r.RateMbps, r.RTTMs, r.LossPct, r.AsyncRebuild, r.StripeMax,
+				r.GoodputMbps, r.WireRatio, r.CPUPct, r.CPUMsPerMiB, r.Rebuilt, r.PTOs)
+		}
+	}
+}
+
+func fatalf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "bench: "+format+"\n", args...)
+	os.Exit(1)
+}
