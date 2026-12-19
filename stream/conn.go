@@ -266,6 +266,7 @@ type Conn struct {
 	repairsSent                  uint64    // repair packets sent
 	repaired                     uint64    // stripes they were sent for
 	stripesClosed, stripePackets uint64    // stripes closed, and the packets in them
+	covAt, covSrc                []float64 // reusable scratch buffers for covered()
 
 	// And receiving: the packets at and above the peer's watermark, the
 	// repairs of stripes not yet whole, the stripes that are, and the

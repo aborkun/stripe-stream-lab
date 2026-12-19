@@ -335,6 +335,16 @@ type stripe struct {
 	queued bool // in the connection's queue of stripes to supply
 	tail   bool // supplied when the sender stopped: its repairs are not held to the window
 
+	// Cached coveredTarget(wantP, wantNeed, wantSrcs, wantAim, wantLimit) so
+	// stripeWants does not recompute binomial PMFs on every repair sent.
+	wantValid bool
+	wantP     float64
+	wantNeed  int
+	wantSrcs  int
+	wantAim   float64
+	wantLimit int
+	wantReps  int
+
 	burstRate float64 // the rate of the short burst it went in, if it did: its repairs go as fast
 }
 
@@ -537,7 +547,8 @@ func (c *Conn) stripeWants(s *stripe) bool {
 	if s.poke > 0 {
 		return true
 	}
-	if s.aim > 0 && s.repFly < 4*len(s.members)+8 {
+	limit := 4*len(s.members) + 8
+	if s.aim > 0 && s.repFly < limit {
 		srcs := 0
 		if s.ahead {
 			srcs = s.fly
@@ -552,7 +563,12 @@ func (c *Conn) stripeWants(s *stripe) bool {
 			// drops once in each cycle of probing, 1.3 % of the rate.
 			p = min(p, c.cc.lossDown)
 		}
-		if covered(p, s.need(), srcs, s.repFly) < s.aim {
+		need := s.need()
+		if !s.wantValid || s.wantP != p || s.wantNeed != need || s.wantSrcs != srcs || s.wantAim != s.aim || s.wantLimit != limit {
+			s.wantReps = c.coveredTarget(p, need, srcs, s.aim, limit)
+			s.wantValid, s.wantP, s.wantNeed, s.wantSrcs, s.wantAim, s.wantLimit = true, p, need, srcs, s.aim, limit
+		}
+		if s.repFly < s.wantReps {
 			return true
 		}
 	}
@@ -607,7 +623,7 @@ func (c *Conn) stripeReview(s *stripe, now time.Time) {
 		}
 		return
 	}
-	if conf := s.sure(); s.aim < conf && covered(c.sizing().sized(false), need, 0, s.repFly) < 1-conf {
+	if conf := s.sure(); s.aim < conf && c.covered(c.sizing().sized(false), need, 0, s.repFly) < 1-conf {
 		c.stripeAim(s, conf, false)
 	}
 }
@@ -675,7 +691,7 @@ func (c *Conn) stripeProbe(now time.Time) *stripe {
 		}
 		if s.poke == 0 {
 			s.poke = 4
-			for p := c.sizing().sized(true); s.poke < 16 && covered(p, 2, 0, s.poke) < s.sure(); {
+			for p := c.sizing().sized(true); s.poke < 16 && c.covered(p, 2, 0, s.poke) < s.sure(); {
 				s.poke++
 			}
 		}
@@ -758,11 +774,57 @@ func (c *Conn) quietTimer(now time.Time) {
 
 // ---- how many repairs ----
 
+const binomTailCutoff = 1e-18
+
 // covered is the chance that a stripe short of need symbols gets them from
 // what is on its way: reps repairs, a symbol each, and srcs of its own
 // packets, each of which leaves it two symbols shorter if it is lost. Each is
 // lost with chance p.
 func covered(p float64, need, srcs, reps int) float64 {
+	var atStack [128]float64
+	var srcStack [128]float64
+	return coveredWithBuf(p, need, srcs, reps, atStack[:], srcStack[:])
+}
+
+func (c *Conn) covered(p float64, need, srcs, reps int) float64 {
+	if cap(c.covAt) <= reps {
+		c.covAt = make([]float64, reps+1)
+	}
+	if srcs > 0 && cap(c.covSrc) <= srcs {
+		c.covSrc = make([]float64, srcs+1)
+	}
+	return coveredWithBuf(p, need, srcs, reps, c.covAt[:reps+1], c.covSrc[:cap(c.covSrc)])
+}
+
+// coveredTarget returns the smallest r in [0, limit] such that
+// covered(p, need, srcs, r) >= aim, or limit if none below limit suffices.
+func (c *Conn) coveredTarget(p float64, need, srcs int, aim float64, limit int) int {
+	if limit <= 0 {
+		return 0
+	}
+	if need <= 0 && srcs == 0 {
+		return 0
+	}
+	if p <= 0 {
+		return min(max(need, 0), limit)
+	}
+	lo := max(need, 0)
+	if lo >= limit {
+		return limit
+	}
+	hi := limit
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if c.covered(p, need, srcs, mid) >= aim {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
+}
+
+func coveredWithBuf(p float64, need, srcs, reps int, atBuf, srcBuf []float64) float64 {
 	if need <= 0 && srcs == 0 {
 		return 1
 	}
@@ -772,13 +834,19 @@ func covered(p float64, need, srcs, reps int) float64 {
 		}
 		return 0
 	}
+	if p >= 1 {
+		return 0
+	}
 	if reps < need {
 		return 0
 	}
-	// atLeast[m]: the chance that m or more of the repairs arrive.
-	atLeast := binomRow(reps, 1-p)
+	atLeast := atBuf
+	if len(atLeast) <= reps {
+		atLeast = make([]float64, reps+1)
+	}
+	alo, ahi := binomRowRange(atLeast, reps, 1-p)
 	sum := 0.0
-	for m := reps; m >= 0; m-- {
+	for m := ahi; m >= alo; m-- {
 		sum += atLeast[m]
 		atLeast[m] = sum
 	}
@@ -786,31 +854,40 @@ func covered(p float64, need, srcs, reps int) float64 {
 		if m <= 0 {
 			return 1
 		}
-		if m > reps {
+		if m > ahi {
 			return 0
+		}
+		if m < alo {
+			return sum
 		}
 		return atLeast[m]
 	}
 	if srcs == 0 {
 		return at(need)
 	}
+	srcRow := srcBuf
+	if len(srcRow) <= srcs {
+		srcRow = make([]float64, srcs+1)
+	}
+	slo, shi := binomRowRange(srcRow, srcs, p)
 	chance := 0.0
-	for y, py := range binomRow(srcs, p) { // y of the packets on their way lost
-		if py > 0 {
-			chance += py * at(need+2*y)
+	for y := slo; y <= shi; y++ {
+		m := need + 2*y
+		if m > ahi {
+			break
 		}
+		chance += srcRow[y] * at(m)
 	}
 	return chance
 }
 
-// binomRow is the chance of each count 0..n of n things happening, each with
-// chance q (0 < q < 1): from the likeliest count outwards, each from its
-// neighbour, so that neither end of a long row is lost to rounding.
-func binomRow(n int, q float64) []float64 {
-	row := make([]float64, n+1)
+// binomRowRange fills row[lo..hi] with the binomial PMF for n trials with
+// chance q (0 < q < 1), outward from the mode until terms fall below
+// binomTailCutoff. Elements outside [lo, hi] are untouched.
+func binomRowRange(row []float64, n int, q float64) (lo, hi int) {
 	if n == 0 {
 		row[0] = 1
-		return row
+		return 0, 0
 	}
 	mode := int(float64(n+1) * q)
 	if mode > n {
@@ -819,12 +896,33 @@ func binomRow(n int, q float64) []float64 {
 	lg := func(x int) float64 { v, _ := math.Lgamma(float64(x) + 1); return v }
 	row[mode] = math.Exp(lg(n) - lg(mode) - lg(n-mode) + float64(mode)*math.Log(q) + float64(n-mode)*math.Log1p(-q))
 	odds := q / (1 - q)
-	for i := mode; i < n; i++ {
-		row[i+1] = row[i] * float64(n-i) / float64(i+1) * odds
+	hi = mode
+	for hi < n {
+		v := row[hi] * float64(n-hi) / float64(hi+1) * odds
+		if v < binomTailCutoff {
+			break
+		}
+		hi++
+		row[hi] = v
 	}
-	for i := mode; i > 0; i-- {
-		row[i-1] = row[i] * float64(i) / float64(n-i+1) / odds
+	lo = mode
+	for lo > 0 {
+		v := row[lo] * float64(lo) / float64(n-lo+1) / odds
+		if v < binomTailCutoff {
+			break
+		}
+		lo--
+		row[lo] = v
 	}
+	return lo, hi
+}
+
+// binomRow is the chance of each count 0..n of n things happening, each with
+// chance q (0 < q < 1): from the likeliest count outwards, each from its
+// neighbour, so that neither end of a long row is lost to rounding.
+func binomRow(n int, q float64) []float64 {
+	row := make([]float64, n+1)
+	binomRowRange(row, n, q)
 	return row
 }
 
