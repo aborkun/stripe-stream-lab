@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+package fec
+
+import (
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"math/bits"
+)
+
+const (
+	hybridH      = 12
+	hybridPConst = 0x504345434f444500
+	hybridRConst = 0x584f524c41420000
+	sm64Inc      = 0x9e3779b97f4a7c15
+)
+
+var (
+	errHybridInvalidCount  = errors.New("fec: invalid source count")
+	errHybridInvalidSymLen = errors.New("fec: invalid symbol size")
+	errHybridReleased      = errors.New("fec: hybrid encoder released")
+	errHybridShortDst      = errors.New("fec: destination buffer too short")
+	errHybridBadEqLen      = errors.New("fec: equation length mismatch")
+	errHybridBadSrcLen     = errors.New("fec: source packet exceeds symbol size")
+	errHybridCorruptLen    = errors.New("fec: decoded packet length exceeds symbol size")
+)
+
+type sm64 uint64
+
+func (s *sm64) next() uint64 {
+	*s += sm64Inc
+	z := uint64(*s)
+	z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
+	z = (z ^ z>>27) * 0x94d049bb133111eb
+	return z ^ z>>31
+}
+
+// Equation is a single received Hybrid12 repair symbol tagged with its row index.
+type Equation struct {
+	Row  uint32
+	Data []byte
+}
+
+// SolveResult holds the outcome of (*Workspace).Solve12.
+//
+// When Deficit == 0, Exact is true and Packets holds the reconstructed source
+// payloads (length prefix stripped) in 1:1 correspondence with ascending Missing.
+// When Deficit > 0, Packets is nil; Exact is true if Deficit is the exact rank
+// deficit of the residual core, or false if Deficit is a lower bound from the
+// binary stage. Callers must call Release once on every non-nil SolveResult.
+type SolveResult struct {
+	Missing []int
+	Packets [][]byte
+	Deficit int
+	Exact   bool
+
+	slab    []byte
+	slabCap int
+}
+
+// Release frees resources owned by r. It is safe to call on nil or more than once.
+func (r *SolveResult) Release() {
+	if r == nil || r.slab == nil {
+		return
+	}
+	r.slab = nil
+	r.slabCap = 0
+	r.Packets = nil
+}
+
+// Hybrid12 is a pre-coded sparse-XOR + GF(256) repair generator.
+//
+// Twelve dense GF(256) pre-code rows Z = P*X are computed once at construction
+// using the SIMD addMul4Batch kernel. Each repair row r is then a sparse XOR of
+// ~1/8 of the source packets X and ~1/2 of Z, generated on demand without
+// knowing the final repair count in advance.
+type Hybrid12 struct {
+	n      int
+	e      int
+	stride int
+	salt   uint64
+
+	// slab holds (n + hybridH) contiguous stride-byte rows:
+	// rows [0, n) are the length-prefixed zero-padded sources X;
+	// rows [n, n+hybridH) are the GF(256) pre-code rows Z = P*X.
+	slab    []byte
+	slabCap int
+}
+
+// NewHybrid12 snapshots src, pre-computes the 12 GF(256) pre-code rows for salt,
+// and returns an encoder ready for on-demand RepairInto calls. It retains no
+// references to src.
+func NewHybrid12(src [][]byte, salt uint64) (*Hybrid12, error) {
+	n := len(src)
+	if n == 0 || n > MaxGenK {
+		return nil, errHybridInvalidCount
+	}
+	maxLen := 0
+	for _, s := range src {
+		if len(s) > maxLen {
+			maxLen = len(s)
+		}
+	}
+	e := maxLen + symLenHdr
+	if e > MaxSymE {
+		return nil, errHybridInvalidSymLen
+	}
+
+	stride := rowStride(e)
+	totalRows := n + hybridH
+	slab := make([]byte, totalRows*stride)
+
+	for i, s := range src {
+		row := slab[i*stride : i*stride+e]
+		binary.BigEndian.PutUint16(row, uint16(len(s)))
+		copy(row[symLenHdr:], s)
+	}
+
+	// Build P (12 x n over GF(256), zeros permitted) in three 4-row batches
+	// directly matching addMul4Batch's interleaved coefficient layout.
+	coeffs := make([]byte, hybridH*n)
+	c0 := coeffs[0 : 4*n]
+	c1 := coeffs[4*n : 8*n]
+	c2 := coeffs[8*n : 12*n]
+
+	st := sm64(salt ^ hybridPConst)
+	for i := 0; i < n; i++ {
+		w0 := st.next()
+		w1 := st.next()
+		off := 4 * i
+		binary.LittleEndian.PutUint32(c0[off:], uint32(w0))
+		binary.LittleEndian.PutUint32(c1[off:], uint32(w0>>32))
+		binary.LittleEndian.PutUint32(c2[off:], uint32(w1))
+	}
+
+	zBase := n * stride
+	addMul4Batch(
+		slab[zBase:zBase+stride],
+		slab[zBase+stride:zBase+2*stride],
+		slab[zBase+2*stride:zBase+3*stride],
+		slab[zBase+3*stride:zBase+4*stride],
+		slab, stride, n, stride, c0,
+	)
+	addMul4Batch(
+		slab[zBase+4*stride:zBase+5*stride],
+		slab[zBase+5*stride:zBase+6*stride],
+		slab[zBase+6*stride:zBase+7*stride],
+		slab[zBase+7*stride:zBase+8*stride],
+		slab, stride, n, stride, c1,
+	)
+	addMul4Batch(
+		slab[zBase+8*stride:zBase+9*stride],
+		slab[zBase+9*stride:zBase+10*stride],
+		slab[zBase+10*stride:zBase+11*stride],
+		slab[zBase+11*stride:zBase+12*stride],
+		slab, stride, n, stride, c2,
+	)
+
+	return &Hybrid12{
+		n:       n,
+		e:       e,
+		stride:  stride,
+		salt:    salt,
+		slab:    slab,
+		slabCap: cap(slab),
+	}, nil
+}
+
+// E returns the wire size of each coded repair symbol (longest source + 2 bytes).
+func (h *Hybrid12) E() int { return h.e }
+
+// RepairInto writes the E-byte coded repair symbol for row into dst[:E()].
+// dst does not need to be pre-zeroed; bytes beyond E() are never written.
+func (h *Hybrid12) RepairInto(dst []byte, row uint32) error {
+	if h == nil || h.slab == nil {
+		return errHybridReleased
+	}
+	e := h.e
+	if len(dst) < e {
+		return errHybridShortDst
+	}
+	out := dst[:e]
+	clear(out)
+
+	n := h.n
+	stride := h.stride
+	slab := h.slab
+
+	st := sm64(h.salt ^ (uint64(row) << 16) ^ hybridRConst)
+	words := (n + 63) / 64
+	for w := 0; w < words; w++ {
+		s0 := st.next()
+		s1 := st.next()
+		s2 := st.next()
+		mask := s0 & s1 & s2
+		if w == words-1 {
+			if rem := n & 63; rem != 0 {
+				mask &= (uint64(1) << uint(rem)) - 1
+			}
+		}
+		base := w * 64
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			off := (base + bit) * stride
+			subtle.XORBytes(out, out, slab[off:off+e])
+		}
+	}
+
+	jMask := st.next() & 0xfff
+	for jMask != 0 {
+		j := bits.TrailingZeros64(jMask)
+		jMask &= jMask - 1
+		off := (n + j) * stride
+		subtle.XORBytes(out, out, slab[off:off+e])
+	}
+	return nil
+}
+
+// Release releases the encoder's internal buffers. It is safe to call on nil or
+// more than once.
+func (h *Hybrid12) Release() {
+	if h == nil || h.slab == nil {
+		return
+	}
+	h.slab = nil
+	h.slabCap = 0
+}
+
+type hybridElimOp struct {
+	src int32
+}
+
+// Workspace holds reusable scratch buffers for (*Workspace).Solve12.
+// Its zero value is ready to use; a Workspace must be used by at most one
+// goroutine at a time.
+type Workspace struct {
+	missing       []int
+	known         []int
+	colOf         []int
+	knownIdxOf    []int
+	pivRowOfCol   []int
+	freeCols      []int
+	basisEqIdx    []int
+	basisPivotCol []int
+	basisMat      []uint64
+	basisSrcMask  []uint64
+	curRow        []uint64
+	srcMaskTmp    []uint64
+	opStart       []int
+	opEnd         []int
+	elimOps       []hybridElimOp
+	bitsBuf       []int
+
+	lowerMat  []byte
+	pKnown    [3][]byte
+	cUpper    [3][]byte
+	knownSlab []byte
+	rhsUpper  []byte
+	rhsLower  []byte
+	dummyRow  []byte
+	augCoeffs [4 * hybridH]byte
+}
+
+func growInts(s []int, n int) []int {
+	if cap(s) < n {
+		return make([]int, n)
+	}
+	return s[:n]
+}
+
+func growUint64s(s []uint64, n int) []uint64 {
+	if cap(s) < n {
+		return make([]uint64, n)
+	}
+	return s[:n]
+}
+
+func growBytes(s []byte, n int) []byte {
+	if cap(s) < n {
+		return make([]byte, n)
+	}
+	return s[:n]
+}
+
+// Solve12 attempts to reconstruct all nil entries in have from the received
+// Hybrid12 equations eq of wire length e bytes using salt.
+//
+// Phase 1 runs purely on equation coefficients; if the system is rank-deficient,
+// Solve12 returns a SolveResult with Deficit > 0 without touching payload bytes.
+// Input slices have and eq are borrowed only for the duration of the call; the
+// returned SolveResult owns its output memory independently of Workspace.
+func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*SolveResult, error) {
+	n := len(have)
+	if n == 0 || n > MaxGenK {
+		return nil, errHybridInvalidCount
+	}
+	if e < symLenHdr || e > MaxSymE {
+		return nil, errHybridInvalidSymLen
+	}
+	maxPayload := e - symLenHdr
+	for _, s := range have {
+		if s != nil && len(s) > maxPayload {
+			return nil, errHybridBadSrcLen
+		}
+	}
+	for i := range eq {
+		if len(eq[i].Data) != e {
+			return nil, errHybridBadEqLen
+		}
+	}
+
+	w.missing = w.missing[:0]
+	w.known = w.known[:0]
+	w.colOf = growInts(w.colOf, n)
+	w.knownIdxOf = growInts(w.knownIdxOf, n)
+	for i, s := range have {
+		if s == nil {
+			w.colOf[i] = len(w.missing)
+			w.knownIdxOf[i] = -1
+			w.missing = append(w.missing, i)
+		} else {
+			w.colOf[i] = -1
+			w.knownIdxOf[i] = len(w.known)
+			w.known = append(w.known, i)
+		}
+	}
+
+	m := len(w.missing)
+	if m == 0 {
+		return &SolveResult{Deficit: 0, Exact: true}, nil
+	}
+	if len(eq) < m {
+		return &SolveResult{Deficit: m - len(eq), Exact: false}, nil
+	}
+
+	nKnown := len(w.known)
+	totalCols := m + hybridH
+	nWords := (totalCols + 63) / 64
+	srcWords := (n + 63) / 64
+
+	// ---- Phase 1a: Bitset GF(2) elimination on [B_missing | J] ----
+	w.pivRowOfCol = growInts(w.pivRowOfCol, totalCols)
+	for i := range w.pivRowOfCol {
+		w.pivRowOfCol[i] = -1
+	}
+	w.basisEqIdx = growInts(w.basisEqIdx, totalCols)
+	w.basisPivotCol = growInts(w.basisPivotCol, totalCols)
+	w.basisMat = growUint64s(w.basisMat, totalCols*nWords)
+	w.basisSrcMask = growUint64s(w.basisSrcMask, totalCols*srcWords)
+	w.curRow = growUint64s(w.curRow, nWords)
+	w.srcMaskTmp = growUint64s(w.srcMaskTmp, srcWords)
+	w.opStart = growInts(w.opStart, totalCols)
+	w.opEnd = growInts(w.opEnd, totalCols)
+	w.elimOps = w.elimOps[:0]
+
+	colOf := w.colOf
+	pivRowOfCol := w.pivRowOfCol
+	cur := w.curRow
+	srcMaskTmp := w.srcMaskTmp
+	jWord := m >> 6
+	jShift := uint(m & 63)
+
+	t := 0
+	for eqIdx := range eq {
+		if t == totalCols {
+			break
+		}
+		clear(cur)
+
+		st := sm64(salt ^ (uint64(eq[eqIdx].Row) << 16) ^ hybridRConst)
+		for sw := 0; sw < srcWords; sw++ {
+			s0 := st.next()
+			s1 := st.next()
+			s2 := st.next()
+			mask := s0 & s1 & s2
+			if sw == srcWords-1 {
+				if rem := n & 63; rem != 0 {
+					mask &= (uint64(1) << uint(rem)) - 1
+				}
+			}
+			srcMaskTmp[sw] = mask
+			base := sw * 64
+			for mask != 0 {
+				bit := bits.TrailingZeros64(mask)
+				mask &= mask - 1
+				if mc := colOf[base+bit]; mc >= 0 {
+					cur[mc>>6] |= uint64(1) << (uint(mc) & 63)
+				}
+			}
+		}
+
+		jm := st.next() & 0xfff
+		cur[jWord] |= jm << jShift
+		if jShift > 52 {
+			cur[jWord+1] |= jm >> (64 - jShift)
+		}
+
+		opsStart := len(w.elimOps)
+		accepted := false
+		startW := 0
+		for startW < nWords {
+			word := cur[startW]
+			if word == 0 {
+				startW++
+				continue
+			}
+			col := startW*64 + bits.TrailingZeros64(word)
+			p := pivRowOfCol[col]
+			if p < 0 {
+				pivRowOfCol[col] = t
+				w.basisEqIdx[t] = eqIdx
+				w.basisPivotCol[t] = col
+				copy(w.basisMat[t*nWords:(t+1)*nWords], cur)
+				copy(w.basisSrcMask[t*srcWords:(t+1)*srcWords], srcMaskTmp)
+				w.opStart[t] = opsStart
+				w.opEnd[t] = len(w.elimOps)
+				t++
+				accepted = true
+				break
+			}
+			piv := w.basisMat[p*nWords : (p+1)*nWords]
+			for k := startW; k < nWords; k++ {
+				cur[k] ^= piv[k]
+			}
+			w.elimOps = append(w.elimOps, hybridElimOp{src: int32(p)})
+		}
+		if !accepted {
+			w.elimOps = w.elimOps[:opsStart]
+		}
+	}
+
+	if t < m {
+		return &SolveResult{Deficit: m - t, Exact: false}, nil
+	}
+
+	u := totalCols - t // 0 <= u <= 12
+
+	// ---- Phase 1b: Substitute binary pivots into 12 GF(256) rows & check 12 x u core ----
+	var aug [hybridH][hybridH]byte
+	w.freeCols = w.freeCols[:0]
+	if u > 0 {
+		w.lowerMat = growBytes(w.lowerMat, hybridH*totalCols)
+		clear(w.lowerMat)
+		for h := 0; h < hybridH; h++ {
+			w.lowerMat[h*totalCols+m+h] = 1
+		}
+
+		for g := 0; g < 3; g++ {
+			w.pKnown[g] = growBytes(w.pKnown[g], 4*nKnown)
+			w.cUpper[g] = growBytes(w.cUpper[g], 4*t)
+		}
+
+		st := sm64(salt ^ hybridPConst)
+		pK0, pK1, pK2 := w.pKnown[0], w.pKnown[1], w.pKnown[2]
+		lowerMat := w.lowerMat
+		ki := 0
+		for i := 0; i < n; i++ {
+			w0 := st.next()
+			w1 := st.next()
+			if mc := colOf[i]; mc >= 0 {
+				lowerMat[0*totalCols+mc] = byte(w0)
+				lowerMat[1*totalCols+mc] = byte(w0 >> 8)
+				lowerMat[2*totalCols+mc] = byte(w0 >> 16)
+				lowerMat[3*totalCols+mc] = byte(w0 >> 24)
+				lowerMat[4*totalCols+mc] = byte(w0 >> 32)
+				lowerMat[5*totalCols+mc] = byte(w0 >> 40)
+				lowerMat[6*totalCols+mc] = byte(w0 >> 48)
+				lowerMat[7*totalCols+mc] = byte(w0 >> 56)
+				lowerMat[8*totalCols+mc] = byte(w1)
+				lowerMat[9*totalCols+mc] = byte(w1 >> 8)
+				lowerMat[10*totalCols+mc] = byte(w1 >> 16)
+				lowerMat[11*totalCols+mc] = byte(w1 >> 24)
+			} else {
+				off := 4 * ki
+				binary.LittleEndian.PutUint32(pK0[off:], uint32(w0))
+				binary.LittleEndian.PutUint32(pK1[off:], uint32(w0>>32))
+				binary.LittleEndian.PutUint32(pK2[off:], uint32(w1))
+				ki++
+			}
+		}
+
+		cU0, cU1, cU2 := w.cUpper[0], w.cUpper[1], w.cUpper[2]
+		for col := 0; col < totalCols; col++ {
+			b := pivRowOfCol[col]
+			if b < 0 {
+				w.freeCols = append(w.freeCols, col)
+				continue
+			}
+
+			// Extract set bits of basisMat[b] once for all 12 lower rows.
+			w.bitsBuf = w.bitsBuf[:0]
+			brow := w.basisMat[b*nWords : (b+1)*nWords]
+			for sw := col >> 6; sw < nWords; sw++ {
+				word := brow[sw]
+				base := sw * 64
+				for word != 0 {
+					bit := bits.TrailingZeros64(word)
+					word &= word - 1
+					w.bitsBuf = append(w.bitsBuf, base+bit)
+				}
+			}
+
+			bitsBuf := w.bitsBuf
+			boff := 4 * b
+			for h := 0; h < hybridH; h++ {
+				row := lowerMat[h*totalCols : (h+1)*totalCols]
+				c := row[col]
+				switch h >> 2 {
+				case 0:
+					cU0[boff+(h&3)] = c
+				case 1:
+					cU1[boff+(h&3)] = c
+				default:
+					cU2[boff+(h&3)] = c
+				}
+				if c == 0 {
+					continue
+				}
+				for _, k := range bitsBuf {
+					row[k] ^= c
+				}
+			}
+		}
+
+		// Extract 12 x u core and Gauss-Jordan reduce [core | I_12].
+		var core [hybridH][hybridH]byte
+		for h := 0; h < hybridH; h++ {
+			row := lowerMat[h*totalCols : (h+1)*totalCols]
+			for j, fc := range w.freeCols {
+				core[h][j] = row[fc]
+			}
+			aug[h][h] = 1
+		}
+
+		rank := 0
+		for j := 0; j < u; j++ {
+			piv := -1
+			for r := rank; r < hybridH; r++ {
+				if core[r][j] != 0 {
+					piv = r
+					break
+				}
+			}
+			if piv < 0 {
+				continue
+			}
+			if piv != rank {
+				core[rank], core[piv] = core[piv], core[rank]
+				aug[rank], aug[piv] = aug[piv], aug[rank]
+			}
+			if inv := ginv(core[rank][j]); inv != 1 {
+				tMul := &gfMul[inv]
+				for c := j; c < u; c++ {
+					core[rank][c] = tMul[core[rank][c]]
+				}
+				for c := 0; c < hybridH; c++ {
+					aug[rank][c] = tMul[aug[rank][c]]
+				}
+			}
+			for r := 0; r < hybridH; r++ {
+				if r == rank {
+					continue
+				}
+				f := core[r][j]
+				if f == 0 {
+					continue
+				}
+				tMul := &gfMul[f]
+				for c := j; c < u; c++ {
+					core[r][c] ^= tMul[core[rank][c]]
+				}
+				for c := 0; c < hybridH; c++ {
+					aug[r][c] ^= tMul[aug[rank][c]]
+				}
+			}
+			rank++
+		}
+
+		if rank < u {
+			return &SolveResult{Deficit: u - rank, Exact: true}, nil
+		}
+	}
+
+	// ---- Phase 2: Solvable! Execute payload elimination & back-substitution ----
+	stride := rowStride(e)
+
+	// Pack known sources into contiguous stride-padded rows once for both B_known and P_known.
+	if nKnown > 0 {
+		w.knownSlab = growBytes(w.knownSlab, nKnown*stride)
+		knownSlab := w.knownSlab
+		for ki, srcIdx := range w.known {
+			s := have[srcIdx]
+			row := knownSlab[ki*stride : (ki+1)*stride]
+			binary.BigEndian.PutUint16(row, uint16(len(s)))
+			copy(row[symLenHdr:], s)
+			clear(row[symLenHdr+len(s):])
+		}
+	}
+
+	// Build RHS_upper for the t independent basis rows: Y_r ^ B_known * X_known.
+	w.rhsUpper = growBytes(w.rhsUpper, t*stride)
+	rhsUpper := w.rhsUpper
+	knownSlab := w.knownSlab
+	knownIdxOf := w.knownIdxOf
+	for b := 0; b < t; b++ {
+		dst := rhsUpper[b*stride : (b+1)*stride]
+		copy(dst[:e], eq[w.basisEqIdx[b]].Data)
+		clear(dst[e:])
+		if nKnown > 0 {
+			sm := w.basisSrcMask[b*srcWords : (b+1)*srcWords]
+			for sw := 0; sw < srcWords; sw++ {
+				mask := sm[sw]
+				base := sw * 64
+				for mask != 0 {
+					bit := bits.TrailingZeros64(mask)
+					mask &= mask - 1
+					if ki := knownIdxOf[base+bit]; ki >= 0 {
+						off := ki * stride
+						subtle.XORBytes(dst[:e], dst[:e], knownSlab[off:off+e])
+					}
+				}
+			}
+		}
+		// Replay binary forward elimination ops for basis row b.
+		for opIdx := w.opStart[b]; opIdx < w.opEnd[b]; opIdx++ {
+			sOff := int(w.elimOps[opIdx].src) * stride
+			subtle.XORBytes(dst[:e], dst[:e], rhsUpper[sOff:sOff+e])
+		}
+	}
+
+	// Output slab owned independently by SolveResult (holds V[0..totalCols-1]).
+	valSlab := make([]byte, totalCols*stride)
+
+	if u > 0 {
+		// Compute RHS_lower = P_known * X_known ^ C * RHS_upper in 3+3 addMul4Batch calls.
+		w.rhsLower = growBytes(w.rhsLower, hybridH*stride)
+		rhsLower := w.rhsLower
+		clear(rhsLower)
+
+		if nKnown > 0 {
+			addMul4Batch(
+				rhsLower[0*stride:1*stride], rhsLower[1*stride:2*stride],
+				rhsLower[2*stride:3*stride], rhsLower[3*stride:4*stride],
+				knownSlab, stride, nKnown, stride, w.pKnown[0],
+			)
+			addMul4Batch(
+				rhsLower[4*stride:5*stride], rhsLower[5*stride:6*stride],
+				rhsLower[6*stride:7*stride], rhsLower[7*stride:8*stride],
+				knownSlab, stride, nKnown, stride, w.pKnown[1],
+			)
+			addMul4Batch(
+				rhsLower[8*stride:9*stride], rhsLower[9*stride:10*stride],
+				rhsLower[10*stride:11*stride], rhsLower[11*stride:12*stride],
+				knownSlab, stride, nKnown, stride, w.pKnown[2],
+			)
+		}
+
+		addMul4Batch(
+			rhsLower[0*stride:1*stride], rhsLower[1*stride:2*stride],
+			rhsLower[2*stride:3*stride], rhsLower[3*stride:4*stride],
+			rhsUpper, stride, t, stride, w.cUpper[0],
+		)
+		addMul4Batch(
+			rhsLower[4*stride:5*stride], rhsLower[5*stride:6*stride],
+			rhsLower[6*stride:7*stride], rhsLower[7*stride:8*stride],
+			rhsUpper, stride, t, stride, w.cUpper[1],
+		)
+		addMul4Batch(
+			rhsLower[8*stride:9*stride], rhsLower[9*stride:10*stride],
+			rhsLower[10*stride:11*stride], rhsLower[11*stride:12*stride],
+			rhsUpper, stride, t, stride, w.cUpper[2],
+		)
+
+		// Solve free variables: V[freeCols[j]] = sum_{h=0..11} aug[j][h] * rhsLower[h].
+		w.dummyRow = growBytes(w.dummyRow, stride)
+		dummy := w.dummyRow
+		augCoeffs := w.augCoeffs[:]
+		for j := 0; j < u; j += 4 {
+			var dsts [4][]byte
+			for lane := 0; lane < 4; lane++ {
+				if j+lane < u {
+					off := w.freeCols[j+lane] * stride
+					dsts[lane] = valSlab[off : off+stride]
+				} else {
+					dsts[lane] = dummy
+				}
+			}
+			for h := 0; h < hybridH; h++ {
+				off := 4 * h
+				for lane := 0; lane < 4; lane++ {
+					if j+lane < u {
+						augCoeffs[off+lane] = aug[j+lane][h]
+					} else {
+						augCoeffs[off+lane] = 0
+					}
+				}
+			}
+			addMul4Batch(dsts[0], dsts[1], dsts[2], dsts[3], rhsLower, stride, hybridH, stride, augCoeffs[:])
+		}
+	}
+
+	// Back-substitute binary pivot variables in reverse column order.
+	for col := totalCols - 1; col >= 0; col-- {
+		b := pivRowOfCol[col]
+		if b < 0 {
+			continue
+		}
+		dst := valSlab[col*stride : col*stride+e]
+		copy(dst, rhsUpper[b*stride:b*stride+e])
+
+		brow := w.basisMat[b*nWords : (b+1)*nWords]
+		startW := col >> 6
+		firstMask := ^uint64(0) << (uint(col&63) + 1)
+		for sw := startW; sw < nWords; sw++ {
+			word := brow[sw]
+			if sw == startW {
+				word &= firstMask
+			}
+			base := sw * 64
+			for word != 0 {
+				bit := bits.TrailingZeros64(word)
+				word &= word - 1
+				kOff := (base + bit) * stride
+				subtle.XORBytes(dst, dst, valSlab[kOff:kOff+e])
+			}
+		}
+	}
+
+	// Validate lengths and strip 2-byte length prefixes for missing sources [0..m).
+	outMissing := make([]int, m)
+	copy(outMissing, w.missing)
+	packets := make([][]byte, m)
+	for i := 0; i < m; i++ {
+		row := valSlab[i*stride : i*stride+e]
+		pktLen := int(binary.BigEndian.Uint16(row))
+		if pktLen > maxPayload {
+			return nil, errHybridCorruptLen
+		}
+		packets[i] = row[symLenHdr : symLenHdr+pktLen : symLenHdr+pktLen]
+	}
+
+	return &SolveResult{
+		Missing: outMissing,
+		Packets: packets,
+		Deficit: 0,
+		Exact:   true,
+		slab:    valSlab,
+		slabCap: cap(valSlab),
+	}, nil
+}
