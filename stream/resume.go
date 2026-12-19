@@ -102,6 +102,7 @@ func (c *Conn) crCheck(now time.Time) {
 	case crUnvalidated:
 		if !now.Before(cr.until) {
 			cr.state, cr.lastPN = crValidating, c.pn
+			c.crJudge()
 		}
 	}
 }
@@ -132,7 +133,15 @@ func (c *Conn) crFate(p *sentPacket, delivered, lost float64) {
 // for.
 func (c *Conn) crJudge() {
 	cr := &c.cr
-	if cr.state != crValidating || cr.fate.lost+cr.fate.delivered < cr.sent-0.5 || cr.fate.lost+cr.fate.delivered == 0 {
+	if cr.state != crValidating {
+		return
+	}
+	if cr.sent == 0 {
+		c.cc.retreat(0)
+		cr.state, cr.outcome = crDone, "not used: nothing sent"
+		return
+	}
+	if cr.fate.lost+cr.fate.delivered < cr.sent-0.5 || cr.fate.lost+cr.fate.delivered == 0 {
 		return
 	}
 	loss := cr.fate.lost / (cr.fate.lost + cr.fate.delivered)
@@ -184,5 +193,6 @@ func (b *bbr) retreat(rate float64) {
 	}
 	b.enterStartup()
 	b.fullBw, b.fullBwRounds, b.inflatedRound, b.filled, b.hold = 0, 0, 0, false, false
+	b.startupLoss, b.startupLossRound, b.startupLossFull = 0, 0, false
 	b.ceiling = 0
 }

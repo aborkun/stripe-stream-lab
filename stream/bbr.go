@@ -73,11 +73,14 @@ type bbr struct {
 	// every packet in the round under way, what the last two rounds that
 	// ended delivered, and how many rounds running lost more than they
 	// delivered.
-	roundFate  phaseFate
-	roundAt    time.Time // when the round under way began
-	lastRound  float64   // bytes per second the round that ended last delivered
-	prevRound  float64   // and the one before it
-	lossRounds int
+	roundFate        phaseFate
+	roundAt          time.Time // when the round under way began
+	lastRound        float64   // bytes per second the round that ended last delivered
+	prevRound        float64   // and the one before it
+	lossRounds       int
+	startupLoss      float64 // lowest loss seen in a startup round, to keep startup growing under random loss
+	startupLossRound uint64  // round from which startupLoss is in effect
+	startupLossFull  bool
 }
 
 // phaseFate counts the bytes sent under one gain that arrived and were lost.
@@ -165,7 +168,16 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 		if d := now.Sub(b.roundAt); !b.roundAt.IsZero() && d > 0 {
 			b.lastRound = f.delivered / d.Seconds()
 		}
-		if f.delivered+f.lost >= float64(lossRoundPackets*b.mss) && f.lost > f.delivered {
+		if b.mode == bbrStartup && !b.hold && f.delivered+f.lost >= float64(lossRoundPackets*b.mss) {
+			rl := f.lost / (f.delivered + f.lost)
+			if !b.startupLossFull {
+				b.startupLoss, b.startupLossFull, b.startupLossRound = rl, true, b.round+1
+				b.lossRounds, b.fullBwRounds = 0, 0
+			} else if rl < b.startupLoss {
+				b.startupLoss = rl
+			}
+		}
+		if f.delivered+f.lost >= float64(lossRoundPackets*b.mss) && f.lost > f.delivered && b.round > b.startupLossRound {
 			b.lossRounds++
 		} else {
 			b.lossRounds = 0 // a round that says too little says nothing, of the rounds before it either
@@ -205,7 +217,7 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 			b.mode, b.pacingGain, b.cwndGain = bbrDrain, 1/bbrHighGain, bbrHighGain
 		}
 	case bbrDrain:
-		if inflight <= b.bdp() {
+		if inflight <= int(float64(b.bdp())*b.lossFactor()) {
 			b.enterProbeBW(now)
 		}
 	case bbrProbeBW:
@@ -235,9 +247,25 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 			}
 		}
 	}
-	if b.mode != bbrProbeRTT && b.minRTT > 0 && now.Sub(b.minAt) > minRTTWindow {
+	if b.mode != bbrProbeRTT && b.minRTT > 0 && now.Sub(b.minAt) > minRTTWindow && inflight > 0 {
 		b.mode, b.pacingGain, b.cwndGain = bbrProbeRTT, 1, 1
 		b.probeRTTUntil, b.probeRTTMin = time.Time{}, 0
+	}
+}
+
+// onIdle exits ProbeRTT when nothing is in flight and its drain window has
+// already elapsed during silence.
+func (b *bbr) onIdle(now time.Time) {
+	if b.mode != bbrProbeRTT || b.probeRTTUntil.IsZero() || !now.After(b.probeRTTUntil) {
+		return
+	}
+	if b.probeRTTMin > 0 {
+		b.minRTT, b.minAt = b.probeRTTMin, now
+	}
+	if b.filled {
+		b.enterProbeBW(now)
+	} else {
+		b.enterStartup()
 	}
 }
 
@@ -294,6 +322,11 @@ func (b *bbr) phase(appLimited bool) uint8 {
 func (b *bbr) fateOf(phase uint8, delivered, lost float64) {
 	b.roundFate.lost += lost
 	b.roundFate.delivered += delivered
+	if b.mode == bbrStartup && !b.hold && b.startupLossRound == 0 && b.roundFate.delivered+b.roundFate.lost >= float64(16*b.mss) {
+		b.startupLoss = b.roundFate.lost / (b.roundFate.delivered + b.roundFate.lost)
+		b.startupLossRound = b.round + 1
+		b.lossRounds, b.fullBwRounds = 0, 0
+	}
 	if phase > 2 {
 		return
 	}
@@ -314,7 +347,11 @@ func (b *bbr) fateOf(phase uint8, delivered, lost float64) {
 // how the ceiling is found.)
 func (b *bbr) foldFate() {
 	const minBytes = 64 << 10
-	if d := b.fate[0]; d.delivered+d.lost >= minBytes {
+	minDown := float64(minBytes)
+	if b.fateRuns == 0 {
+		minDown = min(minDown, max(float64(16*b.mss), float64(b.bdp())/2))
+	}
+	if d := b.fate[0]; d.delivered+d.lost >= minDown {
 		ld := d.lost / (d.delivered + d.lost)
 		if b.fateRuns == 0 {
 			b.lossDown = ld
@@ -540,6 +577,9 @@ func (b *bbr) overrun() {
 // follows it down round by round.) A path that delivers nothing has nothing
 // to be made up to.
 func (b *bbr) lossFactor() float64 {
+	if b.mode == bbrStartup && b.fateRuns < 1 && b.startupLossRound > 0 && b.startupLoss > 0 {
+		return 1 / (1 - min(b.startupLoss, maxLoss))
+	}
 	if b.fateRuns < 1 || b.congested || b.lossDown >= 1 {
 		return 1
 	}

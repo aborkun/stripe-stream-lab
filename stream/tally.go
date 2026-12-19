@@ -379,7 +379,7 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 		c.appLimitedUntil = 0
 	}
 	c.settle(t, &was)
-	c.inflight = max(c.listed-int(t.ahead), 0)
+	c.updateInflight()
 	c.stripesHeld(t, now)
 	if t.bytes > was.bytes || t.settled > was.settled {
 		before := c.cc.bw.get()
@@ -388,6 +388,24 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 			c.note("bw %.0f -> %.0f: sample %.0f app-limited %v round %d", before, after, rs.rate, rs.appLimited, c.cc.round)
 		}
 	}
+}
+
+// updateInflight recomputes bytes in flight, excluding repairs of stripes that
+// are already whole.
+func (c *Conn) updateInflight() {
+	doneAbove, need := 0, 0
+	for _, p := range c.unacked {
+		if p.repair && p.st != nil && p.st.done {
+			if p.pn > c.far.largest {
+				doneAbove += p.size
+			}
+			continue
+		}
+		if p.pn != c.far.largest {
+			need += p.size
+		}
+	}
+	c.inflight = min(max(c.listed-int(c.far.ahead)-doneAbove, 0), need)
 }
 
 // settle takes out of the account of what is on its way the packets the far

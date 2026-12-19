@@ -121,11 +121,20 @@ func (s *Stream) pushDatagram(p []byte) (overrun bool) {
 	return overrun
 }
 
-// datagramHead is the room the oldest queued datagram takes in a packet, 0
+// datagramHead is the room the oldest live queued datagram takes in a packet, 0
 // with none queued. The caller does not hold c.mu.
 func (c *Conn) datagramHead() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(c.dgOut) == 0 {
+		return 0
+	}
+	now := time.Now()
+	for len(c.dgOut) > 0 && now.Sub(c.dgOut[0].at) > datagramMaxAge {
+		c.dgOut[0] = outDatagram{}
+		c.dgOut = c.dgOut[1:]
+		c.dgDropped++
+	}
 	if len(c.dgOut) == 0 {
 		return 0
 	}

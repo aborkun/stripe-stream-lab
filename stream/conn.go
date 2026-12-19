@@ -686,6 +686,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	isMember := of != 0
 	// Below the watermark nothing is new: what mattered there has arrived.
 	dup := c.store.got(pn)
+	fresh := !c.store.arrived(pn)
 	if !dup {
 		// What cannot be kept is dropped unacknowledged, as the path might
 		// have dropped it: the sender counts on what it hears acknowledged
@@ -697,18 +698,22 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 		if isMember {
 			keep = ownPart(p) // as its stripe has it
 		}
-		if !c.store.put(pn, keep, of, index) {
+		if !c.store.put(pn, keep, of, index, true) {
 			return
 		}
 		if isMember {
 			c.setOf(of).got++
+		}
+	} else if fresh {
+		if sl := c.store.slot(pn); sl != nil {
+			sl.arrived = true
 		}
 	}
 	// The sender waits to hear of a number given up, and of one it was told
 	// was missing that came after all. Of a packet that is only out of
 	// order, within the wait, there is nothing to tell it.
 	top, settled := c.arr.top, c.arr.settled
-	c.arr.add(pn, len(p), now, !dup)
+	c.arr.add(pn, len(p), now, fresh)
 	c.seenSaid++
 	if pn > top {
 		if c.arr.settle(now) {
@@ -749,7 +754,7 @@ func memberOf(pn uint64, frames []frame) (first uint64, index int) {
 // but the path lost it: it is not acknowledged as one that arrived.
 func (c *Conn) onRebuilt(b []byte, now time.Time) {
 	pn, _, frames, err := parsePacket(b)
-	if err != nil || c.store.got(pn) || !c.store.put(pn, nil, 0, 0) { // its stripe is whole: where it was in it no longer matters
+	if err != nil || c.store.got(pn) || !c.store.put(pn, nil, 0, 0, false) { // its stripe is whole: where it was in it no longer matters
 		return
 	}
 	c.rebuilt++
@@ -1205,6 +1210,9 @@ func (c *Conn) sendAll(now time.Time) {
 	}()
 	c.crCheck(now)
 	c.stripesReview(now)
+	if c.inflight == 0 {
+		c.cc.onIdle(now)
+	}
 	if c.backlog == 0 && c.inflight > 0 {
 		// All sent, the window full or not: the burst has ended as far as new
 		// data goes, and waiting for room in the window to notice would hold
@@ -1272,7 +1280,10 @@ func (c *Conn) sendAll(now time.Time) {
 			c.probesDue--
 		}
 		if !eliciting {
-			return // a report went out alone: there was no data
+			if !c.wantSend() {
+				return // a report went out alone: there was no data
+			}
+			continue
 		}
 		now = time.Now()
 	}

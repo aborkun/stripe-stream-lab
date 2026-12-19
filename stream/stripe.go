@@ -635,6 +635,7 @@ func (c *Conn) stripeDone(s *stripe) {
 		p.b = nil
 	}
 	s.members, s.reps, s.block = nil, nil, nil
+	c.updateInflight()
 }
 
 // stripeOwing is the oldest stripe to be sent a repair now, if any.
@@ -839,10 +840,11 @@ type recvStore struct {
 }
 
 type recvSlot struct {
-	got   bool
-	b     []byte
-	first uint64 // the first packet of the stripe it is of, if it is of one (packets are numbered from 1)
-	index int    // and its index there
+	got     bool
+	arrived bool
+	b       []byte
+	first   uint64 // the first packet of the stripe it is of, if it is of one (packets are numbered from 1)
+	index   int    // and its index there
 }
 
 // advance moves the watermark to w and forgets what is below it.
@@ -865,10 +867,17 @@ func (r *recvStore) got(pn uint64) bool {
 	return pn < r.base || (pn-r.base < uint64(len(r.slots)) && r.slots[pn-r.base].got)
 }
 
+// arrived says whether packet pn has arrived on the wire.
+// Below the watermark every packet that mattered has.
+func (r *recvStore) arrived(pn uint64) bool {
+	return pn < r.base || (pn-r.base < uint64(len(r.slots)) && r.slots[pn-r.base].arrived)
+}
+
 // put records packet pn: with first not zero, as packet index of the stripe
-// beginning at first, and with its bytes if they are to be kept. It refuses
+// beginning at first, and with its bytes if they are to be kept. wire says
+// whether it arrived on the wire (false when rebuilt from repairs). It refuses
 // one too far above the watermark to keep track of.
-func (r *recvStore) put(pn uint64, b []byte, first uint64, index int) bool {
+func (r *recvStore) put(pn uint64, b []byte, first uint64, index int, wire bool) bool {
 	if pn < r.base {
 		return true
 	}
@@ -880,7 +889,7 @@ func (r *recvStore) put(pn uint64, b []byte, first uint64, index int) bool {
 		r.slots = append(r.slots, recvSlot{})
 	}
 	if !r.slots[i].got {
-		r.slots[i] = recvSlot{true, b, first, index}
+		r.slots[i] = recvSlot{true, wire, b, first, index}
 		r.held += len(b)
 	}
 	return true
