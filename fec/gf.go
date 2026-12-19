@@ -68,9 +68,42 @@ func addMul(dst, src []byte, c byte) {
 		n = len(dst) &^ (k.block - 1)
 		k.mulAdd(dst[:n], src[:n], c)
 	}
-	row := &gfMul[c]
-	for i := n; i < len(dst); i++ {
-		dst[i] ^= row[src[i]]
+	if n < len(dst) {
+		row := &gfMul[c]
+		for i := n; i < len(dst); i++ {
+			dst[i] ^= row[src[i]]
+		}
+	}
+}
+
+// addMul4Table does d0..d3[i] ^= src[i]*c0..c3 in one pass over src using the
+// product table, amortizing source byte reads across four destinations.
+func addMul4Table(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
+	n := len(src)
+	d0, d1, d2, d3 = d0[:n], d1[:n], d2[:n], d3[:n]
+	t0, t1, t2, t3 := &gfMul[c0], &gfMul[c1], &gfMul[c2], &gfMul[c3]
+	for i, x := range src {
+		d0[i] ^= t0[x]
+		d1[i] ^= t1[x]
+		d2[i] ^= t2[x]
+		d3[i] ^= t3[x]
+	}
+}
+
+// addMul4 does d0..d3[i] ^= src[i]*c0..c3 over GF(256) in a single pass over
+// src. All five slices must have the same length.
+func addMul4(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
+	n := len(src)
+	if n == 0 || c0|c1|c2|c3 == 0 {
+		return
+	}
+	done := 0
+	if k := best; k != nil && k.mulAdd4 != nil && n >= k.block4 {
+		done = n &^ (k.block4 - 1)
+		k.mulAdd4(d0[:done], d1[:done], d2[:done], d3[:done], src[:done], c0, c1, c2, c3)
+	}
+	if done < n {
+		addMul4Table(d0[done:n], d1[done:n], d2[done:n], d3[done:n], src[done:n], c0, c1, c2, c3)
 	}
 }
 
@@ -88,9 +121,11 @@ func scale(v []byte, c byte) {
 		n = len(v) &^ (k.block - 1)
 		k.mul(v[:n], v[:n], c)
 	}
-	row := &gfMul[c]
-	for i := n; i < len(v); i++ {
-		v[i] = row[v[i]]
+	if n < len(v) {
+		row := &gfMul[c]
+		for i := n; i < len(v); i++ {
+			v[i] = row[v[i]]
+		}
 	}
 }
 

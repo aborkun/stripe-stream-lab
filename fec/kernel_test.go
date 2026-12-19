@@ -129,6 +129,38 @@ func TestEveryKernelMultipliesAsTheFieldDoes(t *testing.T) {
 				}
 			}
 		}
+		if k.mulAdd4 != nil {
+			lengths4 := []int{k.block4, 2 * k.block4, 3 * k.block4, 10 * k.block4}
+			for c := 0; c < 256; c++ {
+				coeffs := [4]byte{byte(c), byte((c * 73) & 0xff), byte((c*137 + 19) & 0xff), byte(255 - c)}
+				for _, n := range lengths4 {
+					for _, off := range []int{0, 1, 7} {
+						src := everyByte(rng, guard+off+n+guard)
+						lo, hi := guard+off, guard+off+n
+						var before [4][]byte
+						var dst [4][]byte
+						for j := range dst {
+							before[j] = everyByte(rng, len(src))
+							dst[j] = bytes.Clone(before[j])
+						}
+						k.mulAdd4(dst[0][lo:hi], dst[1][lo:hi], dst[2][lo:hi], dst[3][lo:hi], src[lo:hi],
+							coeffs[0], coeffs[1], coeffs[2], coeffs[3])
+						for j := range dst {
+							for i := range dst[j] {
+								want := before[j][i]
+								if i >= lo && i < hi {
+									want ^= product(coeffs[j], src[i])
+								}
+								if dst[j][i] != want {
+									t.Fatalf("%s mulAdd4 lane %d, coeff %d, %d bytes at offset %d: byte %d is %#02x, want %#02x",
+										k.name, j, coeffs[j], n, off, i-lo, dst[j][i], want)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	t.Logf("kernels checked on this processor: %v; in use: %s", ran, Kernel())
 	if len(notRun) > 0 {
@@ -193,6 +225,27 @@ func TestAddMulAndScaleAtEveryLength(t *testing.T) {
 				scale(src, byte(c))
 				if !bytes.Equal(src, want) {
 					t.Fatalf("%s: scale by %d over %d bytes differs from the field", name, c, n)
+				}
+			}
+		}
+		for n := 0; n <= 140; n++ {
+			src := everyByte(rng, n)
+			var dst, want [4][]byte
+			coeffs := [4]byte{byte(n), byte((n*37 + 1) & 0xff), byte((n*91 + 7) & 0xff), byte(255 - n)}
+			if n == 0 || n == 64 {
+				coeffs = [4]byte{0, 0, 0, 0}
+			}
+			for j := range dst {
+				dst[j] = everyByte(rng, n)
+				want[j] = make([]byte, n)
+				for i := range want[j] {
+					want[j][i] = dst[j][i] ^ product(coeffs[j], src[i])
+				}
+			}
+			addMul4(dst[0], dst[1], dst[2], dst[3], src, coeffs[0], coeffs[1], coeffs[2], coeffs[3])
+			for j := range dst {
+				if !bytes.Equal(dst[j], want[j]) {
+					t.Fatalf("%s: addMul4 lane %d by %d over %d bytes differs from the field", name, j, coeffs[j], n)
 				}
 			}
 		}

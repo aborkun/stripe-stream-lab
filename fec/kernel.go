@@ -2,23 +2,27 @@
 
 package fec
 
-// A kernel multiplies a run of bytes by one coefficient with the processor's
-// vector instructions. There are five, for the processors of the last years:
-// on amd64 GFNI at 512 bits and at 256, and AVX2; on arm64 NEON, with and
-// without the three-way exclusive-or of the SHA-3 instructions. Anything
-// older, or of another kind, uses the table of products in Go, which is what
-// the kernels are checked against, coefficient by coefficient.
+// A kernel multiplies a run of bytes by one or four coefficients with the
+// processor's vector instructions. On amd64 there are GFNI at 512 bits and at
+// 256, AVX2, and SSSE3; on arm64 NEON, with and without the three-way
+// exclusive-or of the SHA-3 instructions. Anything older, or of another kind,
+// uses the table of products in Go, which is what the kernels are checked
+// against, coefficient by coefficient.
 //
-// Both functions take slices of equal length, a multiple of block and not
+// mulAdd and mul take slices of equal length, a multiple of block and not
 // empty (a kernel whose block is 1 takes any length). mulAdd does
 // dst[i] ^= c*src[i]; mul does dst[i] = c*src[i], and dst may be src.
+// mulAdd4 takes five slices of equal length, a multiple of block4 and not
+// empty, and computes d0..d3[i] ^= c0..c3*src[i] in a single pass over src.
 type kernel struct {
-	name   string
-	block  int // a power of two
-	usable bool
-	why    string // when not usable: what the processor lacks
-	mulAdd func(dst, src []byte, c byte)
-	mul    func(dst, src []byte, c byte)
+	name    string
+	block   int // a power of two
+	block4  int // a power of two
+	usable  bool
+	why     string // when not usable: what the processor lacks
+	mulAdd  func(dst, src []byte, c byte)
+	mul     func(dst, src []byte, c byte)
+	mulAdd4 func(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte)
 }
 
 // best is the kernel in use: the first usable one of this architecture's, or
@@ -44,13 +48,12 @@ func Kernel() string {
 // of a byte can take, and by those of a high half. A byte's product is the
 // sum of the two, which a processor that shuffles bytes by a table (PSHUFB,
 // TBL) finds sixteen or thirty-two at a time.
-var nibbles = func() *[256][32]byte {
-	var t [256][32]byte
+var nibbles = func() (t [256][32]byte) {
 	for c := 0; c < 256; c++ {
 		for x := 0; x < 16; x++ {
 			t[c][x] = gmul(byte(c), byte(x))
 			t[c][16+x] = gmul(byte(c), byte(x<<4))
 		}
 	}
-	return &t
+	return t
 }()
