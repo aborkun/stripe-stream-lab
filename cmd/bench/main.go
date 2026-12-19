@@ -29,45 +29,50 @@ import (
 )
 
 type benchOpts struct {
-	mode         string
-	rateMode     string
-	dropFirst    bool
-	rates        []float64
-	losses       []float64
-	lossCorr     float64
-	rtt          time.Duration
-	jitter       time.Duration
-	queue        time.Duration
-	burstBytes   int
-	streams      int
-	rpc          bool
-	rpcBytes     int
-	rpcInterval  time.Duration
-	asyncRebuild bool
-	stripeMax    int
-	tailRepair   bool
-	windowMB     int
-	mtu          int
-	dur          time.Duration
-	warmup       time.Duration
-	seed         int64
-	cpuProfile   string
-	jsonOut      bool
+	mode           string
+	rateMode       string
+	dropFirst      bool
+	rates          []float64
+	losses         []float64
+	lossCorr       float64
+	rtt            time.Duration
+	jitter         time.Duration
+	queue          time.Duration
+	burstBytes     int
+	streams        int
+	rpc            bool
+	rpcBytes       int
+	rpcInterval    time.Duration
+	asyncRebuild   bool
+	rebuildWorkers int
+	stripeMax      int
+	tailRepair     bool
+	streamWinMB    int
+	connWinMB      int
+	mtu            int
+	dur            time.Duration
+	warmup         time.Duration
+	seed           int64
+	cpuProfile     string
+	jsonOut        bool
 }
 
 type benchResult struct {
-	Mode         string  `json:"mode"`
-	RateMode     string  `json:"rate_mode"`
-	DropFirst    bool    `json:"drop_first"`
-	RateMbps     float64 `json:"rate_mbps"`
-	RTTMs        float64 `json:"rtt_ms"`
-	LossPct      float64 `json:"loss_pct"`
-	QueueMs      float64 `json:"queue_ms"`
-	Streams      int     `json:"streams"`
-	AsyncRebuild bool    `json:"async_rebuild"`
-	StripeMax    int     `json:"stripe_max"`
-	TailRepair   bool    `json:"tail_repair"`
-	DurationSec  float64 `json:"duration_sec"`
+	Mode           string  `json:"mode"`
+	RateMode       string  `json:"rate_mode"`
+	DropFirst      bool    `json:"drop_first"`
+	RateMbps       float64 `json:"rate_mbps"`
+	RTTMs          float64 `json:"rtt_ms"`
+	LossPct        float64 `json:"loss_pct"`
+	QueueMs        float64 `json:"queue_ms"`
+	Streams        int     `json:"streams"`
+	AsyncRebuild   bool    `json:"async_rebuild"`
+	RebuildWorkers int     `json:"rebuild_workers"`
+	StripeMax      int     `json:"stripe_max"`
+	StreamWinMB    int     `json:"stream_win_mb"`
+	ConnWinMB      int     `json:"conn_win_mb"`
+	TailRepair     bool    `json:"tail_repair"`
+	DurationSec    float64 `json:"duration_sec"`
 
 	GoodputMbps float64 `json:"goodput_mbps"`
 	GoodputMiB  float64 `json:"goodput_mib"`
@@ -87,59 +92,74 @@ type benchResult struct {
 
 func main() {
 	var (
-		mode         = flag.String("mode", "udp", "benchmark transport mode: sim or udp")
-		rateMode     = flag.String("rate-mode", "fifo", "rate limiter mode: fifo or policer")
-		dropFirst    = flag.Bool("drop-first", false, "apply transit loss before rate cap (default: rate cap before transit loss)")
-		rate         = flag.Float64("rate", 100, "link rate in Mbps (ignored if -rates or -matrix is set)")
-		ratesFlag    = flag.String("rates", "", "comma-separated list of rates in Mbps (e.g. 100,200,500,1000)")
-		loss         = flag.Float64("loss", 0.20, "packet loss probability in [0, 1) (ignored if -losses or -matrix is set)")
-		lossesFlag   = flag.String("losses", "", "comma-separated list of loss probabilities (e.g. 0,0.1,0.2,0.4)")
-		lossCorr     = flag.Float64("loss-corr", 0, "Gilbert-Elliott burst loss correlation in [0, 0.99] (udp mode)")
-		matrix       = flag.Bool("matrix", false, "run full preset grid: 100,200,500,1000 Mbps x 0,0.1,0.2,0.4 loss")
-		rtt          = flag.Duration("rtt", 100*time.Millisecond, "round-trip base propagation delay")
-		jitter       = flag.Duration("jitter", 0, "one-way uniform +/- jitter (udp mode)")
-		queue        = flag.Duration("queue", 80*time.Millisecond, "FIFO queue depth (or policer burst horizon when -burst-bytes=0)")
-		burstBytes   = flag.Int("burst-bytes", 0, "policer token-bucket burst size in bytes (0 = rate * queue)")
-		streams      = flag.Int("streams", 1, "number of concurrent bulk streams (0 = RPC-only)")
-		rpc          = flag.Bool("rpc", false, "run concurrent short-flow RPC probes and report P50/P95/P99 latency")
-		rpcBytes     = flag.Int("rpc-bytes", 16<<10, "RPC response payload size in bytes")
-		rpcInterval  = flag.Duration("rpc-interval", 50*time.Millisecond, "delay between consecutive RPC probes")
-		asyncRebuild = flag.Bool("async-rebuild", false, "enable stream.Config.AsyncRebuild")
-		stripeMax    = flag.Int("stripe-max", 0, "override stream.Config.MaxStripe (0 = 256)")
-		tailRepair   = flag.Bool("tail-repair", true, "enable stream.Config.TailRepair")
-		windowMB     = flag.Int("window-mb", 8, "per-stream receive window in MiB (conn window = 4x)")
-		mtu          = flag.Int("mtu", 1300, "maximum stream packet payload in bytes")
-		dur          = flag.Duration("dur", 5*time.Second, "measurement duration per case")
-		warmup       = flag.Duration("warmup", 2*time.Second, "warmup duration before measurement")
-		seed         = flag.Int64("seed", 42, "deterministic RNG seed")
-		cpuProfile   = flag.String("cpuprofile", "", "write CPU profile to file")
-		jsonOut      = flag.Bool("json", false, "emit JSON instead of Markdown table")
+		mode           = flag.String("mode", "udp", "benchmark transport mode: sim or udp")
+		rateMode       = flag.String("rate-mode", "fifo", "rate limiter mode: fifo or policer")
+		dropFirst      = flag.Bool("drop-first", false, "apply transit loss before rate cap (default: rate cap before transit loss)")
+		rate           = flag.Float64("rate", 100, "link rate in Mbps (ignored if -rates or -matrix is set)")
+		ratesFlag      = flag.String("rates", "", "comma-separated list of rates in Mbps (e.g. 100,200,500,1000)")
+		loss           = flag.Float64("loss", 0.20, "packet loss probability in [0, 1) (ignored if -losses or -matrix is set)")
+		lossesFlag     = flag.String("losses", "", "comma-separated list of loss probabilities (e.g. 0,0.1,0.2,0.4)")
+		lossCorr       = flag.Float64("loss-corr", 0, "Gilbert-Elliott burst loss correlation in [0, 0.99] (udp mode)")
+		matrix         = flag.Bool("matrix", false, "run full preset grid: 100,200,500,1000 Mbps x 0,0.1,0.2,0.4 loss")
+		rtt            = flag.Duration("rtt", 100*time.Millisecond, "round-trip base propagation delay")
+		jitter         = flag.Duration("jitter", 0, "one-way uniform +/- jitter (udp mode)")
+		queue          = flag.Duration("queue", 80*time.Millisecond, "FIFO queue depth (or policer burst horizon when -burst-bytes=0)")
+		burstBytes     = flag.Int("burst-bytes", 0, "policer token-bucket burst size in bytes (0 = rate * queue)")
+		streams        = flag.Int("streams", 1, "number of concurrent bulk streams (0 = RPC-only)")
+		rpc            = flag.Bool("rpc", false, "run concurrent short-flow RPC probes and report P50/P95/P99 latency")
+		rpcBytes       = flag.Int("rpc-bytes", 16<<10, "RPC response payload size in bytes")
+		rpcInterval    = flag.Duration("rpc-interval", 50*time.Millisecond, "delay between consecutive RPC probes")
+		asyncRebuild   = flag.Bool("async-rebuild", false, "enable stream.Config.AsyncRebuild")
+		rebuildWorkers = flag.Int("rebuild-workers", 0, "number of concurrent background FEC decode workers (0 = default; >0 implies -async-rebuild)")
+		stripeMax      = flag.Int("stripe-max", 0, "override stream.Config.MaxStripe (0 = 256)")
+		tailRepair     = flag.Bool("tail-repair", true, "enable stream.Config.TailRepair")
+		streamWinMB    = flag.Int("stream-win", 0, "per-stream receive window in MiB (0 = auto max(8, 3*BDP))")
+		connWinMB      = flag.Int("conn-win", 0, "connection receive window in MiB (0 = 4 * stream-win)")
+		windowMB       = flag.Int("window-mb", 0, "alias for -stream-win (MiB; 0 = auto)")
+		mtu            = flag.Int("mtu", 1300, "maximum stream packet payload in bytes")
+		dur            = flag.Duration("dur", 5*time.Second, "measurement duration per case")
+		warmup         = flag.Duration("warmup", 2*time.Second, "warmup duration before measurement")
+		seed           = flag.Int64("seed", 42, "deterministic RNG seed")
+		cpuProfile     = flag.String("cpuprofile", "", "write CPU profile to file")
+		jsonOut        = flag.Bool("json", false, "emit JSON instead of Markdown table")
 	)
 	flag.Parse()
 
+	swMB := *streamWinMB
+	if swMB == 0 && *windowMB > 0 {
+		swMB = *windowMB
+	}
+	async := *asyncRebuild || *rebuildWorkers > 0
+	workers := *rebuildWorkers
+	if async && workers <= 0 {
+		workers = 1
+	}
+
 	opts := benchOpts{
-		mode:         strings.ToLower(strings.TrimSpace(*mode)),
-		rateMode:     strings.ToLower(strings.TrimSpace(*rateMode)),
-		dropFirst:    *dropFirst,
-		lossCorr:     *lossCorr,
-		rtt:          *rtt,
-		jitter:       *jitter,
-		queue:        *queue,
-		burstBytes:   *burstBytes,
-		streams:      *streams,
-		rpc:          *rpc,
-		rpcBytes:     *rpcBytes,
-		rpcInterval:  *rpcInterval,
-		asyncRebuild: *asyncRebuild,
-		stripeMax:    *stripeMax,
-		tailRepair:   *tailRepair,
-		windowMB:     *windowMB,
-		mtu:          *mtu,
-		dur:          *dur,
-		warmup:       *warmup,
-		seed:         *seed,
-		cpuProfile:   *cpuProfile,
-		jsonOut:      *jsonOut,
+		mode:           strings.ToLower(strings.TrimSpace(*mode)),
+		rateMode:       strings.ToLower(strings.TrimSpace(*rateMode)),
+		dropFirst:      *dropFirst,
+		lossCorr:       *lossCorr,
+		rtt:            *rtt,
+		jitter:         *jitter,
+		queue:          *queue,
+		burstBytes:     *burstBytes,
+		streams:        *streams,
+		rpc:            *rpc,
+		rpcBytes:       *rpcBytes,
+		rpcInterval:    *rpcInterval,
+		asyncRebuild:   async,
+		rebuildWorkers: workers,
+		stripeMax:      *stripeMax,
+		tailRepair:     *tailRepair,
+		streamWinMB:    swMB,
+		connWinMB:      *connWinMB,
+		mtu:            *mtu,
+		dur:            *dur,
+		warmup:         *warmup,
+		seed:           *seed,
+		cpuProfile:     *cpuProfile,
+		jsonOut:        *jsonOut,
 	}
 	if opts.mode != "sim" && opts.mode != "udp" {
 		fatalf("unknown -mode %q (want sim or udp)", opts.mode)
@@ -410,27 +430,31 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 		cpuMsPerMiB = (cpuDelta.Seconds() * 1000) / goodputMiB
 	}
 
+	streamWinMB, connWinMB := resolveWindowsMB(opts, rateMbps)
 	res := benchResult{
-		Mode:         opts.mode,
-		RateMode:     opts.rateMode,
-		DropFirst:    opts.dropFirst,
-		RateMbps:     rateMbps,
-		RTTMs:        float64(opts.rtt) / float64(time.Millisecond),
-		LossPct:      loss * 100,
-		QueueMs:      float64(opts.queue) / float64(time.Millisecond),
-		Streams:      opts.streams,
-		AsyncRebuild: opts.asyncRebuild,
-		StripeMax:    stripeMax,
-		TailRepair:   opts.tailRepair,
-		DurationSec:  wall.Seconds(),
-		GoodputMbps:  goodputMbps,
-		GoodputMiB:   goodputMiB,
-		WireRatio:    wireRatio,
-		CPUPct:       cpuPct,
-		CPUMsPerMiB:  cpuMsPerMiB,
-		Rebuilt:      sv1.Rebuilt - sv0.Rebuilt,
-		RepairsSent:  cl1.Repairs - cl0.Repairs,
-		PTOs:         cl1.PTOs - cl0.PTOs,
+		Mode:           opts.mode,
+		RateMode:       opts.rateMode,
+		DropFirst:      opts.dropFirst,
+		RateMbps:       rateMbps,
+		RTTMs:          float64(opts.rtt) / float64(time.Millisecond),
+		LossPct:        loss * 100,
+		QueueMs:        float64(opts.queue) / float64(time.Millisecond),
+		Streams:        opts.streams,
+		AsyncRebuild:   opts.asyncRebuild,
+		RebuildWorkers: opts.rebuildWorkers,
+		StripeMax:      stripeMax,
+		StreamWinMB:    streamWinMB,
+		ConnWinMB:      connWinMB,
+		TailRepair:     opts.tailRepair,
+		DurationSec:    wall.Seconds(),
+		GoodputMbps:    goodputMbps,
+		GoodputMiB:     goodputMiB,
+		WireRatio:      wireRatio,
+		CPUPct:         cpuPct,
+		CPUMsPerMiB:    cpuMsPerMiB,
+		Rebuilt:        sv1.Rebuilt - sv0.Rebuilt,
+		RepairsSent:    cl1.Repairs - cl0.Repairs,
+		PTOs:           cl1.PTOs - cl0.PTOs,
 	}
 	if opts.rpc {
 		rpcMu.Lock()
@@ -447,18 +471,36 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	return res, nil
 }
 
-func makeStreamConfig(client bool, opts benchOpts, send func([]byte) error, sendBatch func([][]byte) error) stream.Config {
-	win := uint64(opts.windowMB) << 20
+func resolveWindowsMB(opts benchOpts, rateMbps float64) (streamMB, connMB int) {
+	streamMB = opts.streamWinMB
+	if streamMB <= 0 {
+		bdpBytes := (rateMbps * 1e6 / 8) * opts.rtt.Seconds()
+		autoMB := int(math.Ceil(3 * bdpBytes / (1 << 20)))
+		streamMB = max(8, autoMB)
+	}
+	connMB = opts.connWinMB
+	if connMB <= 0 {
+		connMB = 4 * streamMB
+	}
+	return streamMB, connMB
+}
+
+func makeStreamConfig(client bool, opts benchOpts, rateMbps float64, send func([]byte) error, sendBatch func([][]byte) error) stream.Config {
+	streamMB, connMB := resolveWindowsMB(opts, rateMbps)
+	sw := uint64(streamMB) << 20
+	cw := uint64(connMB) << 20
 	return stream.Config{
-		Client:       client,
-		Send:         send,
-		SendBatch:    sendBatch,
-		MaxPacket:    func() int { return opts.mtu },
-		StreamWindow: win,
-		ConnWindow:   4 * win,
-		TailRepair:   opts.tailRepair,
-		AsyncRebuild: opts.asyncRebuild,
-		MaxStripe:    opts.stripeMax,
+		Client:         client,
+		Send:           send,
+		SendBatch:      sendBatch,
+		MaxPacket:      func() int { return opts.mtu },
+		StreamWindow:   sw,
+		ConnWindow:     cw,
+		SendBuffer:     int(sw),
+		TailRepair:     opts.tailRepair,
+		AsyncRebuild:   opts.asyncRebuild,
+		RebuildWorkers: opts.rebuildWorkers,
+		MaxStripe:      opts.stripeMax,
 	}
 }
 
@@ -519,21 +561,44 @@ func newSimLink(opts benchOpts, rateMbps, loss float64, seed uint64) *simLink {
 
 func (l *simLink) run() {
 	defer l.wg.Done()
+	const coalesce = 250 * time.Microsecond
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	var pending simPkt
+	hasPending := false
 	for {
-		select {
-		case <-l.done:
-			return
-		case pkt := <-l.ch:
-			if d := time.Until(pkt.arrive); d > 0 {
-				timer := time.NewTimer(d)
-				select {
-				case <-l.done:
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
+		var pkt simPkt
+		if hasPending {
+			pkt, hasPending = pending, false
+		} else {
+			select {
+			case <-l.done:
+				return
+			case pkt = <-l.ch:
 			}
-			l.deliver(pkt.b)
+		}
+		if d := time.Until(pkt.arrive); d > coalesce {
+			timer.Reset(d)
+			select {
+			case <-l.done:
+				return
+			case <-timer.C:
+			}
+		}
+		l.deliver(pkt.b)
+		// Drain all already-due packets in one batch without extra timer syscalls.
+		now := time.Now().Add(coalesce)
+		for {
+			select {
+			case next := <-l.ch:
+				if !next.arrive.After(now) {
+					l.deliver(next.b)
+					continue
+				}
+				pending, hasPending = next, true
+			default:
+			}
+			break
 		}
 	}
 }
@@ -588,7 +653,8 @@ func (l *simLink) send(p []byte) error {
 	arrive := start.Add(l.delay)
 	l.mu.Unlock()
 
-	cp := append([]byte(nil), p...)
+	cp := make([]byte, len(p))
+	copy(cp, p)
 	select {
 	case l.ch <- simPkt{b: cp, arrive: arrive}:
 	default:
@@ -608,8 +674,8 @@ func (l *simLink) sendBatch(pkts [][]byte) error {
 func setupSimPair(opts benchOpts, rateMbps, loss float64, seed int64) (*stream.Conn, *stream.Conn, func()) {
 	up := newSimLink(opts, rateMbps, loss, uint64(seed))
 	down := newSimLink(opts, rateMbps, loss, uint64(seed+1))
-	cl := stream.New(makeStreamConfig(true, opts, up.send, up.sendBatch))
-	sv := stream.New(makeStreamConfig(false, opts, down.send, down.sendBatch))
+	cl := stream.New(makeStreamConfig(true, opts, rateMbps, up.send, up.sendBatch))
+	sv := stream.New(makeStreamConfig(false, opts, rateMbps, down.send, down.sendBatch))
 	up.deliver = sv.Receive
 	down.deliver = cl.Receive
 	return cl, sv, func() {
@@ -701,8 +767,8 @@ func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64) (*stream.C
 		return nil
 	}
 
-	cl := stream.New(makeStreamConfig(true, opts, clSend, clBatch))
-	sv := stream.New(makeStreamConfig(false, opts, svSend, svBatch))
+	cl := stream.New(makeStreamConfig(true, opts, rateMbps, clSend, clBatch))
+	sv := stream.New(makeStreamConfig(false, opts, rateMbps, svSend, svBatch))
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -784,21 +850,21 @@ func percentile(sorted []time.Duration, q float64) time.Duration {
 
 func printMarkdownTable(results []benchResult, showRPC bool) {
 	if showRPC {
-		fmt.Println("| Mode | RateMode | DropFirst | Rate (Mbps) | RTT (ms) | Loss (%) | Async | Stripe | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Rebuilt | PTOs | RPC n | RPC P50/P95/P99 (ms) |")
-		fmt.Println("|------|----------|-----------|------------:|---------:|---------:|:-----:|-------:|---------------:|-----------:|--------:|-----------:|--------:|-----:|------:|---------------------:|")
+		fmt.Println("| Mode | RateMode | DropFirst | Rate (Mbps) | RTT (ms) | Loss (%) | Workers | Stripe | Win (MiB) | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Rebuilt | PTOs | RPC n | RPC P50/P95/P99 (ms) |")
+		fmt.Println("|------|----------|-----------|------------:|---------:|---------:|--------:|-------:|----------:|---------------:|-----------:|--------:|-----------:|--------:|-----:|------:|---------------------:|")
 	} else {
-		fmt.Println("| Mode | RateMode | DropFirst | Rate (Mbps) | RTT (ms) | Loss (%) | Async | Stripe | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Rebuilt | PTOs |")
-		fmt.Println("|------|----------|-----------|------------:|---------:|---------:|:-----:|-------:|---------------:|-----------:|--------:|-----------:|--------:|-----:|")
+		fmt.Println("| Mode | RateMode | DropFirst | Rate (Mbps) | RTT (ms) | Loss (%) | Workers | Stripe | Win (MiB) | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Rebuilt | PTOs |")
+		fmt.Println("|------|----------|-----------|------------:|---------:|---------:|--------:|-------:|----------:|---------------:|-----------:|--------:|-----------:|--------:|-----:|")
 	}
 	for _, r := range results {
 		if showRPC {
-			fmt.Printf("| %s | %s | %v | %.0f | %.0f | %.1f | %v | %d | %.2f | %.3f | %.1f | %.3f | %d | %d | %d | %.1f / %.1f / %.1f |\n",
-				r.Mode, r.RateMode, r.DropFirst, r.RateMbps, r.RTTMs, r.LossPct, r.AsyncRebuild, r.StripeMax,
+			fmt.Printf("| %s | %s | %v | %.0f | %.0f | %.1f | %d | %d | %d/%d | %.2f | %.3f | %.1f | %.3f | %d | %d | %d | %.1f / %.1f / %.1f |\n",
+				r.Mode, r.RateMode, r.DropFirst, r.RateMbps, r.RTTMs, r.LossPct, r.RebuildWorkers, r.StripeMax, r.StreamWinMB, r.ConnWinMB,
 				r.GoodputMbps, r.WireRatio, r.CPUPct, r.CPUMsPerMiB, r.Rebuilt, r.PTOs,
 				r.RPCCount, r.RPCP50Ms, r.RPCP95Ms, r.RPCP99Ms)
 		} else {
-			fmt.Printf("| %s | %s | %v | %.0f | %.0f | %.1f | %v | %d | %.2f | %.3f | %.1f | %.3f | %d | %d |\n",
-				r.Mode, r.RateMode, r.DropFirst, r.RateMbps, r.RTTMs, r.LossPct, r.AsyncRebuild, r.StripeMax,
+			fmt.Printf("| %s | %s | %v | %.0f | %.0f | %.1f | %d | %d | %d/%d | %.2f | %.3f | %.1f | %.3f | %d | %d |\n",
+				r.Mode, r.RateMode, r.DropFirst, r.RateMbps, r.RTTMs, r.LossPct, r.RebuildWorkers, r.StripeMax, r.StreamWinMB, r.ConnWinMB,
 				r.GoodputMbps, r.WireRatio, r.CPUPct, r.CPUMsPerMiB, r.Rebuilt, r.PTOs)
 		}
 	}
