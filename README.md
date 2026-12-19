@@ -2,171 +2,204 @@
 
 A non-turnkey transport and erasure-coding performance laboratory derived from [`AFK-in-RL/tsubasa`](https://github.com/AFK-in-RL/tsubasa) `v1.0.0-rc.3` (`de0620b`).
 
-> **Scope & License:** This repository contains **only** the `fec/` GF(256) random linear network coding package, the `stream/` reliable stream & BBR congestion-control engine, and the `cmd/bench/` weak-network benchmark harness (using [`aborkun/netem-udp`](https://github.com/aborkun/netem-udp)). It is **not** a turnkey tunnel or proxy — there is no TUN interface, no proxy CLI, and no encryption, obfuscation, or traffic mimicry. Licensed under [`PolyForm-Noncommercial-1.0.0`](LICENSE), matching upstream `AFK-in-RL/tsubasa`.
-
-## Motivation & Architecture
-
-High-loss, high-BDP UDP transports live or die by two budgets:
-
-1. **GF(256) coding throughput (`fec/`)**: On a 256-packet stripe ($K = 512$ half-symbols, $E \approx 620\text{ B}$), repair generation and Gaussian elimination scale as $O(K^2)$ in symbol operations. A single legacy SSE instruction inside an AVX2 loop, missing SIMD support on x86-64-v2 CPUs, scalar tail loops, or two-pass Gauss-Jordan elimination can cap single-connection goodput far below link capacity.
-2. **Per-packet control-plane overhead (`stream/`)**: Calling `covered()` / `binomRow()` on every outgoing repair packet ($O(R^2)$ per stripe) and inserting rebuilt out-of-order segments into a flat sorted `[]segment` slice ($O(N^2)$ `memmove`) together consumed **23%–30% of total CPU** at 500 Mbps / 20%–40% loss.
-
-This lab isolates and eliminates each bottleneck in a clean, linear commit stack on top of the stock `v1.0.0-rc.3` baseline (`1681854`) while keeping the `fec/` public API 100% compatible and bit-exact with the reference `table` implementation.
-
-## Atomic Commit Stack (`1681854` → `192aea4`)
-
-| Commit | Area | Summary |
-|--------|------|---------|
-| `1681854` | baseline | Import stock `AFK-in-RL/tsubasa` `v1.0.0-rc.3` (`de0620b`) `fec/` and `stream/` |
-| `30f1540` | `fec` | Replace legacy SSE `MOVQ` in AVX2/GFNI kernels with pure VEX (`VBROADCASTI128` / `VPBROADCASTQ`); unroll amd64 & hoist ARM64 NEON dst `VLD1` loads |
-| `6a43e1b` | `fec` | Add SSSE3 1-way kernel (x86-64-v2, zero AVX) and 4-way fused `addMul4` kernels (`GFNI512`, `GFNI`, `AVX2`, `SSSE3`, `EOR3`, `NEON`, `table`) |
-| `6e1ac2f` | `fec` | Pad internal working rows to 64 B (`rowStride`), batch 4-way `Block.Repair`, add zero-alloc streaming coefficients, reuse `Encoder` buffers |
-| `e379958` | `fec` | Single-pass column-by-column LU factorization and L1d-blocked 4-way `Rebuild` solver |
-| `255f242` | `stream` | Apply verified `rc.3` fixes: `bbrDrain` `lossFactor()` scaling, heavy-loss Startup/foldFate, Careful Resume `crJudge()`, `stripeDone` `inflight` cleanup, multipath rebuilt-packet `lateness`, idle `ProbeRTT` guard, datagram/report edge fixes |
-| `584b3d8` | `stream` | Zero-alloc tail-pruned `binomRowRange` + per-stripe cached `coveredTarget` binary search in `stripeWants` |
-| `58731ed` | `stream` | Replace `Stream.segs` sorted slice with an $O(\log N)$ binary min-heap + lazy `segOffs` deduplication map |
-| `fb2d8aa` | `stream` | Add opt-in `Config.AsyncRebuild` background decode worker and configurable `Config.MaxStripe` (`1..256`) |
-| `192aea4` | `bench` | Add `cmd/bench` supporting in-process `simLink` (`-mode sim`) and real OS UDP sockets over `netem-udp` (`-mode udp`) |
+> **Scope & License:** This repository contains **only** the `fec/` erasure-coding package (dense GF(256) RLNC + `Hybrid12` pre-coded sparse-XOR/GF(256) codec), the `stream/` reliable stream & BBR congestion-control engine, and the `cmd/bench/` weak-network benchmark harness (using [`aborkun/netem-udp`](https://github.com/aborkun/netem-udp)). It is **not** a turnkey tunnel or proxy — there is no TUN interface, no proxy CLI, and no encryption, obfuscation, or traffic mimicry. Licensed under [`PolyForm-Noncommercial-1.0.0`](LICENSE), matching upstream `AFK-in-RL/tsubasa`.
 
 ---
 
-## Microbenchmarks
+## Headline Progression (`stock rc.3` → `Wave 1` → `Wave 2` → `Wave 3`)
 
-### 1. Multi-Hardware `fec/` Benchmarks (`1681854` Baseline → `e379958`)
+All end-to-end runs use **110 ms base RTT**, **1300 B MTU**, `TailRepair=true`, and measure **both client and server in the same process** (`getrusage(RUSAGE_SELF)`). Values are **Goodput Mbps (`ms CPU/MiB`)**; `sim -drop-first` models a downstream bottleneck after transit loss (`100 ms` FIFO queue; `250 ms` for 1000M/2000M).
 
-Measured with `go test -run=^$ -bench . -benchmem -benchtime=500ms ./fec` across four architectures/microarchitectures. All kernels are verified bit-exact against `-tags=purego` (`table`).
+| Hardware & Default/Tuned Config | Link (110 ms RTT) | Stock `rc.3` (`1681854`) | Wave 1 (`192aea4`) | Wave 2 (`3244622`) | **Wave 3 (`7346e64`)** | Wave 3 Gain |
+|---|---|---:|---:|---:|---:|---|
+| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge, AVX1, no AVX2; sync N=256) | `100M / 10%` | 18.69 (`239.5`) | 86.84 (`50.8`) | 95.94 (`24.3`) | **94.06 (`20.8`)** | **5.0×** goodput, **11.5×** less CPU/MiB vs rc.3 |
+| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256) | `100M / 20%` | 12.70 (`305.1`) | 71.63 (`72.9`) | 90.78 (`39.6`) | **95.45 (`17.9`)** | **7.5×** goodput, **17.0×** less CPU/MiB vs rc.3 |
+| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256) | `500M / 20%` | — | — | 251.72 (`27.7`) | **417.13 (`14.2`)*** | **+65.7%** goodput, **1.9×** less CPU/MiB vs W2 |
+| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256) | `500M / 40%` | — | — | 71.56 (`82.5`) | **402.47 (`14.5`)*** | **5.6×** goodput, **5.7×** less CPU/MiB vs W2 |
+| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256, q250) | `1000M / 20%` | — | — | — | **728.38 (`9.87`)** | 1 single 2013 vCPU @ 20% loss, 0 PTO |
+| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256, q250) | `1000M / 40%` | — | — | — | **716.15 (`10.53`)** | 1 single 2013 vCPU @ 40% loss, 0 PTO |
+| **ARMv8 Cortex-A53** (2 cores, NEON; **default** sync N=256) | `100M / 20%` | 20.52 (`423.3`) | 42.15 (`225.6`) | 47.88 (`187.6`) | **92.12 (`66.2`)** | **4.5×** goodput, **6.4×** less CPU/MiB vs rc.3 |
+| **ARMv8 Cortex-A53** (2 cores, NEON; **default** sync N=256) | `100M / 40%` | 13.37 (`690.8`) | 21.10 (`456.0`) | 23.69 (`378.9`) | **91.75 (`83.7`)** | **6.9×** goodput, **8.3×** less CPU/MiB vs rc.3 |
+| **ARMv8 Cortex-A53** (2 cores, NEON; **default** sync N=256) | `200M / 40%` | — | — | — | **179.64 (`75.5`)** | **8.8×** vs half-dense (`21.3 Mbps`), 0 PTO |
+| **ARMv8 Cortex-A53** (2 cores, NEON; tuned N=128, 2 workers) | `300M / 40%` | — | — | — | **260.26 (`56.4`)** | 0 PTOs on embedded ARMv8 |
+| **Intel Core i3-9100T** (1 vCPU, AVX2; sync N=256) | `500M / 40%` | — | — | 385.40 (`21.2`, w2) | **453.53 (`5.49`)** | **29.7% CPU** on 1 vCPU (**3.9×** less CPU/MiB vs W2) |
+| **Intel Core i3-9100T** (1 vCPU, AVX2; 2 workers, q250) | `1000M / 40%` | — | — | — | **790.46 (`6.50`)** | **61.2% CPU** on 1 vCPU, 0 PTO |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers) | `500M / 40%` | 56.31 (`175.6`) | 309.78 (`34.4`) | 444.72 (`24.3`) | **439.51 (`6.88`)** | **7.8×** goodput, **25.5×** less CPU/MiB vs rc.3 |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 20%` | 164.53 (`72.6`) | 360.09 (`19.8`) | 807.89 (`14.6`) | **883.67 (`6.61`)** | **5.4×** goodput, **11.0×** less CPU/MiB vs rc.3 |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 40%` | — | — | 665.90 (`22.3`) | **840.87 (`9.04`)** | **+26.3%** goodput, **2.5×** less CPU/MiB vs W2 |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; real OS UDP `netem-udp`) | `500M / 20%` | — | — | 316.77 (`33.6`) | **372.17 (`27.5`)** | **93.0%** of 400M post-loss UDP ceiling, 0 PTO |
 
-| CPU (Active Kernel: Base → Opt) | `AddMul/620B` | `AddMul4/640B` (eff / out) | `BlockRepair` K512/R135 (20%) | `Rebuild` K512/m104 (20%) | `Rebuild` K512/m205 (40%) | `SealReuse` K32R12 |
-|---|---|---|---|---|---|---|
-| **AMD EPYC 7K62 48-Core Processor** (`avx2` → pure-VEX `avx2` 4-way) | 127.4 ns → **32.3 ns** (**3.95×**, 19.2 GB/s) | 120.4 ns → **15.0 ns** (**8.05×**, 42.8 GB/s) | 9.21 ms → **1.21 ms** (**7.64×**) | 9.46 ms → **1.26 ms** (**7.54×**) | 22.59 ms → **2.65 ms** (**8.54×**) | 95.1 µs → **15.0 µs** (**6.35×**) |
-| **Intel(R) Core(TM) i3-9100T CPU @ 3.10GHz** (`avx2` → pure-VEX `avx2` 4-way) | 34.5 ns → **33.6 ns** (**1.03×**, 18.4 GB/s) | 26.5 ns → **15.6 ns** (**1.70×**, 41.0 GB/s) | 3.23 ms → **1.35 ms** (**2.40×**) | 3.09 ms → **1.22 ms** (**2.54×**) | 7.36 ms → **2.60 ms** (**2.83×**) | 49.7 µs → **15.1 µs** (**3.30×**) |
-| **Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz** (`table` → `ssse3` 4-way) | 791.4 ns → **90.6 ns** (**8.73×**, 6.8 GB/s) | 709.5 ns → **49.1 ns** (**14.46×**, 13.1 GB/s) | 87.22 ms → **5.01 ms** (**17.40×**) | 41.25 ms → **3.51 ms** (**11.77×**) | 97.69 ms → **7.26 ms** (**13.45×**) | 634.6 µs → **46.9 µs** (**13.53×**) |
-| **ARM Cortex-A53 (aarch64)** (`neon` → hoisted `neon` 4-way) | 674.8 ns → **569.2 ns** (**1.19×**, 1.09 GB/s) | 571.0 ns → **315.8 ns** (**1.81×**, 2.03 GB/s) | 61.67 ms → **24.33 ms** (**2.53×**) | 63.91 ms → **21.48 ms** (**2.98×**) | 154.86 ms → **44.76 ms** (**3.46×**) | 739.1 µs → **277.4 µs** (**2.66×**) |
-
-Heap allocations per `Rebuild/K512/m205` dropped from **1,069 → 22**; `BlockRepair/K512/R340` from **680 → 85**; `SealReuse/K32R12` from **64 → 3**.
-
-### 2. `stream/` Control-Plane Microbenchmarks (`584b3d8`, `58731ed`)
-
-Measured on `AMD EPYC 7K62 48-Core Processor` (`-cpu=1 -bench='Benchmark(Covered|StripeWants|KeepSegment)' -benchmem -benchtime=300ms -count=3`, medians):
-
-| Benchmark | Baseline | Optimized | Speedup | Allocs (`base → opt`) |
-|---|---:|---:|---:|---:|
-| `Covered` (20% loss, 256 srcs, 128 reps) | 4,774 ns/op | **2,148 ns/op** | **2.22×** | 2 → **0** |
-| `Covered` (40% loss, 256 srcs, 340 reps) | 7,735 ns/op | **3,471 ns/op** | **2.23×** | 2 → **0** |
-| `StripeWants` full stripe (20%, $K=256$) | 525.8 µs/op (368 KB) | **24.3 µs/op** (0 B) | **21.7×** | 258 → **0** |
-| `StripeWants` full stripe (40%, $K=256$) | 1,864.7 µs/op (1.29 MB) | **38.8 µs/op** (0 B) | **48.1×** | 684 → **0** |
-| `KeepSegment` reverse stripe-rebuild + drain ($N=2000$, 1200 B/seg) | 6.75 ms/op | **1.36 ms/op** | **4.95×** | eliminates $O(N^2)$ `typedslicecopy` |
-| `KeepSegment` reverse stripe-rebuild + drain ($N=6000$, 1200 B/seg) | 38.22 ms/op | **4.79 ms/op** | **7.98×** | eliminates $O(N^2)$ `typedslicecopy` |
+*\*3-seed medians (`42, 43, 44`, 0 PTOs across all seeds). Every optimization commit in Wave 3 carries its own standalone multi-hardware Before → After benchmark table directly in `git log`.*
 
 ---
 
-## End-to-End Benchmarks (`1681854` Baseline vs Combined `192aea4`)
+## Architecture & Three Optimization Waves
 
-All end-to-end runs use 110 ms base RTT, 100 ms FIFO queue, 2 s warmup + 8 s measured window, `TailRepair=true`, and 8 MiB stream / 32 MiB connection windows (`CGO_ENABLED=0`). Process CPU% and `ms CPU/MiB` are measured via `getrusage(RUSAGE_SELF)` across both client and server in the same process (200% = 2 full cores).
+### Wave 1 (`1681854` → `192aea4`): SIMD Correctness, 4-Way Fused Kernels, & Control-Plane $O(N^2)$ Removal
+1. **Zen 2 Legacy SSE → AVX2 Transition Fix (`30f1540`)**: Stock `mulAddAVX2` used legacy non-VEX `MOVQ DX, X2` after dirtying `Y0`/`Y1`, triggering an ~88–93 ns SSE/AVX state-transition stall on AMD Zen 2 on every call (`4.87 → 19.20 GB/s`). Replaced with pure-VEX `VBROADCASTI128` / `VPBROADCASTQ` (`objdump -d` verified: 0 legacy SSE in VEX/EVEX kernels; 0 AVX in SSSE3 kernels). Also hoisted ARM64 NEON destination loads out of the inner loop.
+2. **Cross-Arch SIMD & 4-Way Fused Kernels (`6a43e1b`, `6e1ac2f`, `e379958`)**: Added SSSE3 1-way & 4-way for x86-64-v2 CPUs without AVX2, 64 B padded working rows (`rowStride`, zero scalar tails), 4-repair batched `Block.Repair`, single-pass column-by-column LU + L1d-blocked 4-way `Rebuild` (`1,069 → 22` allocs), and `Encoder` buffer reuse.
+3. **Stream Control-Plane $O(N^2)$ Elimination (`584b3d8`, `58731ed`, `fb2d8aa`)**: Zero-alloc tail-pruned `binomRowRange` + per-stripe cached `coveredTarget` (`StripeWants` 40% loss: **48.1×**, `684 → 0` allocs), $O(\log N)$ binary min-heap for `Stream.segs` (`KeepSegment` $N=6000$: **7.98×**), opt-in `Config.AsyncRebuild`, and `Config.MaxStripe`.
 
-### 1. AMD EPYC 7K62 48-Core Processor (2 vCPU)
+### Wave 2 (`3667df9` → `3244622`): BLAS Register-Blocked GF(256) GEMM & 1 Gbps High-BDP Unlock
+1. **128-Bit Pure VEX (`avx128`) & Register-Blocked GF(256) GEMM (`3667df9`..`f4eb526`)**:
+   - Moved the entire `k`-source inner loop inside assembly (`mulAdd4Batch*`), keeping 4 destination accumulators live in SIMD registers across all `k` sources with a single `VZEROUPPER` — hitting **61.7 GB/s** on EPYC 7K62 (`+42%`), **46.1 GB/s** on Core i3-9100T (**93.0%** of Coffee Lake's single Port-5 `VPSHUFB` hardware ceiling!), **14.5–14.9 GB/s** on Ivy Bridge (~68% of Port-5 ceiling), and **150.3 GB/s** on GFNI.
+   - Hardware profiling on in-order ARM Cortex-A53 caught that strided 64 B-tile GEMM regressed from L2 stride misses; switching ARM64 to a **2-source × 4-dest sequential NEON kernel** utilizing all 32 vector registers (`V0..V31`) flipped it to a **+45.4%** win over strided (`+12.9%` over Wave 1).
+2. **$O(1)$ `inflight`, Zero-Drift Ring Buffers, & `maxStripesNamed = 128` (`8d91fce`..`3244622`)**:
+   - Eliminated `updateInflight`'s per-TALLY $O(|\text{unacked}|)$ scan (`11.83% → 0.00%` CPU), added a mathematical lower-bound guard `estMissing := set.k - set.got` before `gather()` (>99% fewer calls), replaced `segOffs` map with a generation-cleared open-addressed table, converted `recvStore` to a power-of-2 bitmask ring, added multi-worker `Config.RebuildWorkers`, and raised `maxStripesNamed` from `32 → 128` to lift the 110 ms RTT report-truncation ceiling from ~353 Mbps to >880 Mbps.
 
-#### In-Process `simLink` (`-mode sim -drop-first=true` — downstream bottleneck after transit loss)
+### Wave 3 (`12e5e18` → `7346e64`): Breaking the Dense $O(K \cdot R)$ Wall with `Hybrid12` + Full-Packet `F=1` + Zero-Copy Pooling
+After Wave 2 drove dense GF(256) `PSHUFB` to 68%–93% of Port-5 silicon ceiling, `pprof` showed **78%–80% of total CPU** on Ivy Bridge and Cortex-A53 was still dense GF(256) coding. Wave 3 broke past the hardware `PSHUFB` ceiling algorithmically:
 
-| Link Profile | Build | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Rebuilt | PTOs |
+1. **Full-Packet `F=1` Coding (`50f7302`, `56649d6`)**:
+   - Replaced fixed 32 B STREAM framing overhead with exact uvarint sizing (`streamMaxData`), enforced strict `maxOwn = maxPacket - 44` MTU invariants with single-commit repair generation and byte-bounded TALLY truncation.
+   - Switched default stripes from 2 half-symbols/packet (`F=2`, $K=512, E=620\text{ B}$) to **1 full-packet symbol (`F=1`, $K=256, E=1240\text{ B}$)** with exact single-binomial coverage `coveredF`, immediately cutting dense GF(256) work by **2×**, LU by **8×**, and repair packet headers by **2×** while keeping `F=2` (`-codec half`) as baseline and dynamic-MTU fallback.
+2. **`Hybrid12` Pre-Coded Sparse-XOR + 12-Column GF(256) Codec (`12e5e18`, `34c4b10`, `68145c6`, `927451b`, `a422be7`)**:
+   - Pre-computes **12 local GF(256) parity rows** $Z = P \cdot X$ (never sent on the wire) using L1-tiled 16-row (`20 KiB`) fused `addMul4Batch` passes.
+   - Each on-demand repair row computes $Y_r = B_r \cdot X \oplus J_r \cdot Z$ where $B_r$ is sparse binary ($q = 1/8$, 3-word SplitMix64 AND) and $J_r$ is a uniform 12-bit binary mask.
+   - Across **320,000 simulated stripes** (N=128/256 × IID & Gilbert-Elliott burst GE8 × 10%/20%/40%/65% loss), rank failure at `m` rows is **`0.41%–0.56%`** (virtually identical to dense GF(256)'s theoretical `0.392%`), `≤ 0.005%` at `m+1`, and **`0/320,000` at `m+2`** — adding **`< 0.002%`** wire overhead vs ideal MDS!
+   - `Workspace.Solve12` runs coefficient-only bitset GF(2) elimination (register-specialized 1-word/2-word loops + column-major SWAR `[][2]uint64` `lowerMat`) and verifies exact rank of the tiny `≤12×12` GF(256) core before touching any payload bytes.
+   - **256-bit AVX1 `xorManyAVX`** (`VMOVUPS` + `VXORPS`, 0 legacy SSE, 0 AVX2) unlocks full 256-bit width on 13-year-old **Ivy Bridge (`25.9–44.8 GB/s`)** and hits **`92.7–109.3 GB/s`** on Zen 2; **4-source sequential `xorManyNEON`** hits **`3.4–4.5 GB/s`** on Cortex-A53. Size-classed noscan slab pooling cuts `Hybrid12` allocations from `416–558 KB / 35–88 allocs` down to **`64 B / 1 alloc` (Encode)** and **`80 B / 1 alloc` (Decode)**.
+3. **Adaptive `FECAuto`, Post-H12 Zero-Copy Pooling, & Adversarial Audit Hardening (`b4ebed2`, `1220f6a`, `7346e64`)**:
+   - Default `-codec auto` selects `Hybrid12` when `k >= 64 && wantReps >= 24 && poke == 0` and keeps short/low-loss/PTO stripes on `FullDense` (`F=1`).
+   - Two-holder refcounted `SendBatch` wire-buffer pool (`Conn.txBufFree`), zero-copy immutable borrowing in `Stream.keepSegment` and `Conn.onRepair`, and single-threaded `sentPacket` recycling cut 5s `alloc_space` by **73.6%** (`1,528.6 → 403.0 MB`; `sendPacket` `-98.8%`) and `memclrNoHeapPointers` from `4.75% → 0.70%`.
+   - Hardening commit `7346e64` resolved dynamic MTU shrink repair spin-loops (in-place `F=1 → F=2` pre-repair downgrade + bounded exponential backoff), `stripeDone` `memberIn` confirmation leaks when an earlier hole holds back `TALLY.next`, `gone()` nil-`Send` panics in `SendBatch`-only mode, unsendable `OPEN` reaping / `Open()` lock ordering / second-datagram `soloHalf`, and `sync.WaitGroup`-synchronized async worker shutdown.
+
+---
+
+## Atomic Commit Stack (`1681854` → `7346e64`)
+
+| Wave | Commit | Area | Summary |
+|---|---|---|---|
+| Base | `1681854` | baseline | Import stock `AFK-in-RL/tsubasa` `v1.0.0-rc.3` (`de0620b`) `fec/` and `stream/` |
+| W1 | `30f1540` | `fec` | Pure-VEX AVX2/GFNI (fixes Zen 2 88 ns SSE→AVX2 stall) & hoisted ARM64 NEON dst load |
+| W1 | `6a43e1b` | `fec` | SSSE3 1-way & 4-way fused SIMD kernels across amd64/arm64/purego |
+| W1 | `6e1ac2f` | `fec` | 64 B padded working rows, 4-way batched `Block.Repair`, `Encoder` reuse |
+| W1 | `e379958` | `fec` | Single-pass column LU & L1d-blocked 4-way `Rebuild` solver |
+| W1 | `255f242` | `stream` | Verified `rc.3` BBR Drain, Careful Resume, heavy-loss, and stripe fixes |
+| W1 | `584b3d8` | `stream` | Zero-alloc `binomRowRange` + cached `coveredTarget` (`48.1×` faster `StripeWants`) |
+| W1 | `58731ed` | `stream` | Replace `Stream.segs` sorted slice with $O(\log N)$ min-heap (`7.98×` at $N=6000$) |
+| W1 | `fb2d8aa` | `stream` | Opt-in `Config.AsyncRebuild` and configurable `Config.MaxStripe` |
+| W1 | `192aea4` | `bench` | `cmd/bench` harness over `simLink` and real Linux UDP (`netem-udp`) |
+| W1 | `fc4d587` | `docs` | Wave 1 architecture notes and multi-hardware results |
+| W2 | `3667df9` | `fec` | 128-bit pure-VEX (`avx128`) 1-way and 4-way kernels for AVX1 CPUs |
+| W2 | `7c8c52b` | `fec` | BLAS-style register-blocked GF(256) GEMM kernels (`mulAdd4Batch*`) |
+| W2 | `f412218` | `fec` | Switch ARM64 `mulAdd4Batch` to 2-source × 4-dest sequential NEON/EOR3 |
+| W2 | `f4eb526` | `fec` | Wire `mulAdd4Batch` GEMM into `Block.Repair`, `Rebuild`, and `Encoder` |
+| W2 | `8d91fce` | `stream` | $O(1)$ incremental `inflight`, `gather` lower-bound guard, zero-map hot lookups |
+| W2 | `3ab6efd` | `stream` | Pool packet/wire buffers, power-of-2 `recvStore` ring, cut `memmove`/`memclr` |
+| W2 | `a51f9d2` | `stream` | Multi-worker `Config.RebuildWorkers` pool & high-BDP loop tuning |
+| W2 | `326e777` | `bench` | Auto BDP windows (`-stream-win`, `-conn-win`), `-rebuild-workers`, batched `simLink` |
+| W2 | `3244622` | `stream` | Raise `maxStripesNamed` `32 → 128` to unlock 1 Gbps high-BDP lossy paths |
+| W3 | `12e5e18` | `fec` | Implement `Hybrid12` pre-coded sparse-XOR + GF(256) codec & `Workspace` *(with 4-host bench)* |
+| W3 | `34c4b10` | `fec` | 256-bit AVX1 `xorManyAVX`, sequential `xorManyNEON`, & noscan slab pooling *(with 4-host bench)* |
+| W3 | `50f7302` | `stream` | Exact uvarint STREAM framing & single-commit repair MTU invariant *(with 2-host bench)* |
+| W3 | `56649d6` | `stream` | Full-packet `F=1` dense FEC mode, exact binomial `coveredF`, & `-codec` flag *(with 2-host bench)* |
+| W3 | `68145c6` | `fec` | SWAR column-major `lowerMat`, bitmask filtering, & register GF(2) elim in `Solve12` *(with 4-host bench)* |
+| W3 | `927451b` | `fec` | L1-tiled fused 12-row GF(256) passes & eliminate 6,192 B `RepairInto` stack zeroing *(with 4-host bench)* |
+| W3 | `a422be7` | `fec` | Pool internal `knownSlab` and `coeffsBuf` in dense `Rebuild` (`-70–83%` allocs) *(with 4-host bench)* |
+| W3 | `b4ebed2` | `stream` | Wire `fec.Hybrid12` with adaptive `FECAuto` & per-worker `Workspace` *(with 2-host bench)* |
+| W3 | `1220f6a` | `stream` | Refcounted `SendBatch` tx buffer pool, zero-copy `keepSegment`/`onRepair`, `pktFree` *(with 2-host bench + pprof)* |
+| W3 | `7346e64` | `stream` | Fix dynamic MTU shrink spin-loop, `stripeDone` `memberIn` leak, `SendBatch` `GONE` panic, & clean worker shutdown |
+
+---
+
+## Wave 3 Microbenchmarks (`fec/` — Full-Stripe Encode + Decode, `GOMAXPROCS=1`)
+
+Measured across all 4 real architectures (`N=256` = `316,928 B` stripe: `HalfDense` = `512 × 620 B`, `FullDense` & `Hybrid12` = `256 × 1240 B`; median of 3 runs, **µs/stripe**):
+
+| CPU (Active Kernels) | Loss | HalfDense (`W2`) | FullDense (`F=1`) | **Hybrid12 (`W3`)** | **H12 ms/MiB** | **Speedup vs Half / Full** | `xorMany` 1280B k=38 |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **100M / 20%** | Baseline `1681854` | 92.90 | 1.327 | 87.3% | 78.82 | 14,926 | 0 |
-| **100M / 20%** | Combined `192aea4` (sync) | 93.31 | 1.310 | 23.9% | 21.46 | 14,957 | 0 |
-| **100M / 20%** | Combined `192aea4` (`-async-rebuild`) | **93.63** | 1.304 | **23.2%** | **20.74** (**3.80×** less) | 15,029 | 0 |
-| **500M / 20%** | Baseline `1681854` | 164.40 | 1.273 | 144.6% | 73.80 | 26,581 | 0 |
-| **500M / 20%** | Combined `192aea4` (sync) | 333.66 | 1.291 | 69.1% | **17.38** (**4.25×** less) | 52,215 | 0 |
-| **500M / 20%** | Combined `192aea4` (`-async-rebuild`) | **355.16** (**2.16×**) | 1.303 | 77.2% | 18.22 | 56,029 | 0 |
-| **500M / 40%** | Baseline `1681854` | 56.31 | 1.777 | 117.9% | 175.64 | 18,020 | 0 |
-| **500M / 40%** | Combined `192aea4` (sync) | 302.86 | 1.752 | 121.9% | **33.78** (**5.20×** less) | 97,181 | 0 |
-| **500M / 40%** | Combined `192aea4` (`-async-rebuild`) | **309.78** (**5.50×**) | 1.731 | 126.9% | 34.36 | 100,330 | 0 |
-| **1000M / 20%** | Baseline `1681854` | 164.53 | 1.256 | 142.5% | 72.63 | 26,638 | 0 |
-| **1000M / 20%** | Combined `192aea4` (sync) | 314.71 | 1.299 | 65.7% | 17.52 | 49,469 | 2 |
-| **1000M / 20%** | Combined `192aea4` (`-async-rebuild`) | **360.09** (**2.19×**) | 1.282 | 84.9% | 19.77 | 56,365 | 0 |
+| **Intel Xeon E5-2697 v2** (1 vCPU, `avx128` + `avx1`) | 10% | 3,157 | 1,687 | **708** | **2.34** | **4.46× / 2.38×** | 25.9 GB/s |
+| **Intel Xeon E5-2697 v2** (1 vCPU, `avx128` + `avx1`) | 20% | 8,654 | 3,519 | **880** | **2.91** | **9.83× / 4.00×** | 25.9 GB/s |
+| **Intel Xeon E5-2697 v2** (1 vCPU, `avx128` + `avx1`) | 40% | 14,716 | 7,412 | **1,391** | **4.60** | **10.58× / 5.33×** | 25.9 GB/s |
+| **ARMv8 Cortex-A53** (`neon` 2×4 + 4-src `veor`) | 10% | 18,672 | 9,105 | **5,088** | **16.8** | **3.67× / 1.79×** | 3.41 GB/s |
+| **ARMv8 Cortex-A53** (`neon` 2×4 + 4-src `veor`) | 20% | 38,684 | 17,851 | **6,487** | **21.5** | **5.96× / 2.75×** | 3.41 GB/s |
+| **ARMv8 Cortex-A53** (`neon` 2×4 + 4-src `veor`) | 40% | 89,928 | 40,450 | **10,636** | **35.2** | **8.46× / 3.80×** | 3.41 GB/s |
+| **Intel Core i3-9100T** (`avx2` + `avx1`) | 20% | 2,077 | 1,064 | **296** | **0.98** | **7.02× / 3.59×** | 89.8 GB/s |
+| **Intel Core i3-9100T** (`avx2` + `avx1`) | 40% | 4,775 | 2,362 | **477** | **1.58** | **10.01× / 4.95×** | 89.8 GB/s |
+| **AMD EPYC 7K62** (`avx2` + `avx1`) | 20% | 1,678 | 817 | **263** | **0.87** | **6.38× / 3.11×** | 92.7 GB/s |
+| **AMD EPYC 7K62** (`avx2` + `avx1`) | 40% | 3,911 | 1,816 | **427** | **1.41** | **9.16× / 4.25×** | 92.7 GB/s |
 
-#### Real Linux UDP Sockets via `netem-udp` (`-mode udp -drop-first=false` — rate-before-drop, post-loss ceiling = 80% of cap)
-
-| Link Profile | Build | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | 16 KiB RPC P50 / P95 / P99 |
-|---|---|---:|---:|---:|---:|---:|
-| **100M / 20% + RPC** (80M ceiling) | Baseline `1681854` | 72.76 | 1.399 | 99.4% | 114.66 | 421.1 / 624.7 / 624.7 ms |
-| **100M / 20% + RPC** (80M ceiling) | Combined `192aea4` (`-async-rebuild`) | **73.18** | **1.367** | **51.0%** | **58.52** (**1.96×** less) | **323.8 / 543.0 / 543.0 ms** |
-| **200M / 20%** (160M ceiling) | Baseline `1681854` | 87.32 | 1.439 | 130.5% | 125.33 | — |
-| **200M / 20%** (160M ceiling) | Combined `192aea4` (`-async-rebuild`) | **147.77** (**1.69×**) | **1.340** | **79.4%** | **45.09** (**2.78×** less) | — |
-
-### 2. Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz (1 vCPU, x86-64-v2 without AVX2)
-
-In-process `simLink` (`-mode sim -drop-first=true`):
-
-| Link Profile | Build (Kernel) | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Speedup |
-|---|---|---:|---:|---:|---:|---:|
-| **100M / 10%** | Baseline `1681854` (`table`) | 18.69 | 1.120 | 53.4% | 239.48 | — |
-| **100M / 10%** | Combined `192aea4` (`ssse3` 4-way) | **86.84** | 1.163 | 52.6% | **50.82** | **4.65×** goodput / **4.71×** less CPU/MiB |
-| **100M / 20%** | Baseline `1681854` (`table`) | 12.70 | 1.308 | 46.2% | 305.08 | — |
-| **100M / 20%** | Combined `192aea4` (`ssse3` 4-way) | **71.63** | 1.297 | 62.3% | **72.90** | **5.64×** goodput / **4.18×** less CPU/MiB |
-
-### 3. ARM Cortex-A53 (aarch64, 2 cores @ 1.3 GHz)
-
-In-process `simLink` (`-mode sim -drop-first=true`):
-
-| Link Profile | Build | Stripe | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Speedup |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **100M / 10%** | Baseline `1681854` (`neon`) | 256 | 44.41 | 1.056 | 117.5% | 221.94 | — |
-| **100M / 10%** | Combined `192aea4` (sync) | 256 | **74.66** | 1.157 | 122.0% | **137.06** | **1.68×** |
-| **100M / 20%** | Baseline `1681854` (`neon`) | 256 | 20.52 | 1.236 | 103.5% | 423.28 | — |
-| **100M / 20%** | Combined `192aea4` (sync) | 256 | 42.15 | 1.297 | 113.3% | 225.57 | **2.05×** |
-| **100M / 20%** | Combined `192aea4` (`-stripe-max 128`) | **128** | **90.38** | 1.309 | 159.3% | **147.85** | **4.40×** |
-| **100M / 40%** | Baseline `1681854` (`neon`) | 256 | 13.37 | 1.743 | 110.1% | 690.76 | — |
-| **100M / 40%** | Combined `192aea4` (sync) | 256 | **21.10** | 1.732 | 114.7% | **456.04** | **1.58×** |
+Steady-state heap allocations per stripe:
+- Encode (`N=256`, 20%/40%): `416–558 KB / 35–88 allocs` (`HalfDense`) → **`64 B / 1 alloc`** (`Hybrid12`)
+- Decode (`N=256`, 20%/40%): `442–548 KB / 22–23 allocs` (`HalfDense`) → **`80 B / 1 alloc`** (`Hybrid12`)
 
 ---
 
-## Key Engineering Notes
+## Wave 3 End-to-End Multi-Hardware Details (`1220f6a`, 110 ms RTT, 1300 B MTU)
 
-### Zen 2 Legacy SSE → AVX2 Transition Penalty (`MOVQ` vs `VMOVQ` / `VBROADCASTI128`)
-In the baseline `mulAddAVX2` assembly, loading the nibble mask via legacy SSE `MOVQ DX, X2` (non-VEX encoding) inside a VEX-256 function triggered an ~88 ns SSE/AVX state transition stall on AMD Zen 2 (`EPYC 7K62`) on **every single `addMul` call** — masking the entire 32-byte SIMD benefit (`4.87 GB/s` vs `19.20 GB/s` after replacing with pure-VEX `VBROADCASTI128 nibbleMask<>(SB)` and `VPBROADCASTQ`). Disassembly inspection (`objdump -d`) verifies **0 legacy SSE instructions** across all 9 VEX/EVEX amd64 kernels and **0 AVX/VEX/`VZEROUPPER` instructions** across all 3 SSSE3 kernels.
+### 1. Intel Xeon E5-2697 v2 (1 vCPU, Ivy Bridge, AVX1, no AVX2 — Default Sync N=256)
 
-### Stripe-Size Scaling on Weak In-Order ARM64
-FEC encoding and decoding cost per byte grows roughly linearly with stripe size $K$, while the statistical parity margin shrinks slowly past $K = 128$. On a 1.3 GHz dual-core Cortex-A53 at 100 Mbps / 20% loss, setting `-stripe-max 128` keeps wire overhead virtually unchanged (`1.297` → `1.309`) while lifting goodput from `42.15 Mbps` to **`90.38 Mbps`** (**4.40×** over baseline).
+#### 3-Seed A/B Codec Progression (`sim -drop-first -queue 100ms`, medians across seeds `42, 43, 44`, 0 PTOs)
 
-### Remaining `pprof` Profile After All Optimizations
-CPU profile of `192aea4` (sync) on `AMD EPYC 7K62` at `500M / 20%` (`333.7 Mbps` goodput, `69.1%` total CPU across client + server):
+| Link | `-codec half` (F=2) | `-codec full` (F=1 dense) | **`-codec auto` (Hybrid12)** | `half → auto` Bidir IP | `half → auto` CPU/MiB |
+|---|---:|---:|---:|---:|---:|
+| `200M / 20%` | 177.33 Mbps (`29.6 ms/MiB`) | 171.70 Mbps (`26.6 ms/MiB`) | **183.50 Mbps (`17.6 ms/MiB`)** | 1.342 → 1.346 | **-40.3%** |
+| `500M / 20%` | 210.94 Mbps (`32.8 ms/MiB`) | 371.14 Mbps (`19.0 ms/MiB`) | **417.13 Mbps (`14.2 ms/MiB`)** | 1.311 → 1.324 | **-56.6%** |
+| `500M / 40%` | 110.78 Mbps (`60.0 ms/MiB`) | 213.36 Mbps (`34.7 ms/MiB`) | **402.47 Mbps (`14.5 ms/MiB`)** | 1.827 → **1.795** | **-75.8%** (**3.63×** Mbps) |
 
-```text
-  flat%    cum%   function
- 28.88%  28.88%   fec.mulAdd4AVX2          (4-way fused GF(256) SIMD core @ 42.8 GB/s)
- 10.78%  10.78%   runtime.memmove          (packet/stream payload copies)
-  5.89%   5.89%   stream.(*Conn).updateInflight
-  5.46%   5.46%   runtime.memclrNoHeapPointers
-  3.74%  36.93%   fec.addMul4
-  2.30%  20.98%   fec.rebuild
-  1.01%   1.29%   stream.binomRowRange     (was 10.3%–17.0%)
-  0.57%   0.57%   stream.segLess           (was 12.6% typedslicecopy)
-```
+#### 1000 Mbps High-BDP (`-queue 250ms`, `-codec auto`, 1 vCPU sync) & Real OS UDP (`netem-udp`, rate-before-drop)
 
-All three original CPU bottlenecks (`fec`, `covered/binomRow`, and `keepSegment`) are now either eliminated or running near L1 cache bandwidth; at 334–360 Mbps the connection is no longer CPU-bound on 2 vCPUs.
+| Mode & Link | Goodput (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | PTOs |
+|---|---:|---:|---:|---:|---:|---:|
+| `sim` 1000M / 0% (`-queue 250ms`) | 768.45 | 1.037 | 1.060 | 47.6% | 5.20 | 0 |
+| `sim` 1000M / 20% (`-queue 250ms`) | **728.38** | 1.345 | 1.378 | 85.7% | **9.87** | 0 |
+| `sim` 1000M / 40% (`-queue 250ms`) | **716.15** | 1.720 | 1.759 | 89.9% | **10.53** | 0 |
+| `udp` 100M / 20% + 16 KiB RPC (80M ceiling) | **71.69** (RPC P50 `321.8 ms`) | 1.401 | 1.447 | 56.3% | 65.84 | 0 |
+| `udp` 200M / 20% (160M ceiling, `-codec auto`) | **148.10** (**92.6%** ceiling) | 1.349 | 1.386 | **65.2%** | **36.92** | 0 |
+| `udp` 200M / 20% (160M ceiling, `-codec half`) | 134.33 | 1.246 | 1.282 | 90.1% | 56.25 | 0 |
+| `udp` 200M / 20% GE burst (`-loss-corr 0.75`) | **110.93** | 1.384 | 1.418 | 75.1% | 56.79 | 0 |
+| `udp` 500M / 20% (400M ceiling) | **272.35** | 1.288 | 1.318 | 94.2% | 29.00 | 0 |
+
+### 2. ARMv8 Cortex-A53 (2 Cores, NEON)
+
+| Config & Link | `-codec half` | `-codec full` | **`-codec auto` (Hybrid12)** | CPU/MiB (`auto`) | PTOs |
+|---|---:|---:|---:|---:|---:|
+| Default sync N=256 — `sim 100M / 20%` | 47.88 Mbps | 85.32 Mbps | **92.12 Mbps** | **66.2 ms/MiB** | 0 |
+| Default sync N=256 — `sim 100M / 40%` | 23.69 Mbps | 47.14 Mbps | **91.75 Mbps** | **83.7 ms/MiB** | 0 |
+| Default sync N=256 — `sim 200M / 20%` | 48.10 Mbps | 115.60 Mbps | **181.30 Mbps** (**3.77×**) | **59.7 ms/MiB** | 0 |
+| Default sync N=256 — `sim 200M / 40%` | 21.31 Mbps | 51.47 Mbps | **188.13 Mbps** (**8.83×**) | **70.8 ms/MiB** | 0 |
+| Tuned N=128, 2 workers — `sim 300M / 20%` | — | — | **278.92 Mbps** | **49.7 ms/MiB** | 0 |
+| Tuned N=128, 2 workers — `sim 300M / 40%` | — | — | **260.26 Mbps** | **56.4 ms/MiB** | 0 |
+| Default sync N=256 — `udp 100M / 20%` (80M ceiling) | — | — | **73.61 Mbps** (**92.0%** ceiling) | 166.4 ms/MiB | 0 |
+
+### 3. AMD EPYC 7K62 (2 vCPU, AVX2) & Intel Core i3-9100T (1 vCPU, AVX2)
+
+| Hardware & Config | Mode & Link | Goodput (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | PTOs |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **AMD EPYC 7K62** (2 vCPU, w2) | `sim 500M / 20%` | **457.60** | 1.355 | 1.392 | 31.4% | **5.76** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2) | `sim 500M / 40%` | **439.51** | 1.875 | 1.924 | 36.0% | **6.88** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 1000M / 20%` | **883.67** | 1.373 | 1.412 | 69.7% | **6.61** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 1000M / 40%` | **840.87** | 1.905 | 1.954 | 90.6% | **9.04** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 0%` | **1,925.36** | 0.999 | 1.022 | 66.4% | **2.89** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2) | `udp 500M / 20%` (400M cap) | **372.17** (**93.0%**) | 1.349 | 1.400 | 122.0% | 27.49 | 0 |
+| **Intel Core i3-9100T** (1 vCPU, sync) | `sim 500M / 40%` | **453.53** | 1.822 | 1.867 | **29.7%** | **5.49** | 0 |
+| **Intel Core i3-9100T** (1 vCPU, sync, q250) | `sim 1000M / 10%` | **934.45** | 1.069 | 1.095 | 51.3% | **4.61** | 0 |
+| **Intel Core i3-9100T** (1 vCPU, w2, q250) | `sim 1000M / 40%` | **790.46** | 1.640 | 1.680 | **61.2%** | **6.50** | 0 |
 
 ---
 
 ## Reproducing Locally
 
 ```bash
-# Run full FEC & stream test suites
-go test -race -count=1 ./fec
+# Run full FEC & stream test suites with race detector
+go test -race -count=1 ./fec ./stream
 go test -count=1 -tags=purego ./fec
-go test -race -count=1 -run 'TestResume|TestDrain|TestCovered|TestKeepSegment|TestAsyncRebuild|TestStripe' ./stream
 
-# FEC & stream microbenchmarks
-go test -run=^$ -bench . -benchmem -benchtime=500ms ./fec
-go test -run=^$ -bench 'BenchmarkCovered|BenchmarkStripeWants|BenchmarkKeepSegment' -benchmem ./stream
+# FEC microbenchmarks (HalfDense vs FullDense vs Hybrid12 + xorMany)
+go test -run=^$ -bench 'Benchmark(Wave3|GEMM4|XorMany)' -benchmem -benchtime=500ms ./fec
 
-# End-to-end in-process simLink benchmark
-go run ./cmd/bench -mode sim -drop-first=true -rtt 110ms -queue 100ms -warmup 2s -dur 8s \
-  -rates 100,500 -losses 0.20,0.40 -async-rebuild
+# Compare codecs head-to-head on 500 Mbps / 20% & 40% loss (110 ms RTT)
+for c in half full auto; do
+  go run ./cmd/bench -mode sim -drop-first -codec "$c" -rtt 110ms -queue 100ms \
+    -rate 500 -losses 0.20,0.40 -warmup 2s -dur 6s
+done
 
-# End-to-end real OS UDP sockets through netem-udp (with concurrent 16 KiB RPC probes)
-go run ./cmd/bench -mode udp -drop-first=false -rtt 110ms -queue 100ms -warmup 2s -dur 8s \
-  -rate 100 -loss 0.20 -rpc -async-rebuild
+# Real OS UDP sockets through netem-udp (with concurrent 16 KiB RPC probes or GE burst loss)
+go run ./cmd/bench -mode udp -codec auto -rtt 110ms -queue 100ms -rate 200 -loss 0.20 -rpc
+go run ./cmd/bench -mode udp -codec auto -rtt 110ms -queue 100ms -rate 200 -loss 0.20 -loss-corr 0.75
 
-# Tuned stripe size for constrained ARM64 CPUs
-go run ./cmd/bench -mode sim -drop-first=true -rtt 110ms -queue 100ms -warmup 2s -dur 8s \
-  -rate 100 -loss 0.20 -stripe-max 128
+# High-BDP 1 Gbps lossy benchmark with 2 async decode workers
+go run ./cmd/bench -mode sim -drop-first -codec auto -rtt 110ms -queue 250ms \
+  -rate 1000 -losses 0.10,0.20,0.40 -rebuild-workers 2 -warmup 2s -dur 6s
 ```
