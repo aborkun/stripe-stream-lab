@@ -355,6 +355,9 @@ type stripe struct {
 	wantLimit int
 	wantReps  int
 
+	mtuBlockedUntil time.Time // earliest retry when repair exceeds shrunk maxPacket
+	mtuBlockCount   int       // consecutive MTU deferrals for bounded backoff
+
 	burstRate float64 // the rate of the short burst it went in, if it did: its repairs go as fast
 }
 
@@ -760,6 +763,19 @@ func (c *Conn) stripeDone(s *stripe) {
 	s.done = true
 	c.live--
 	s.aim, s.poke = 0, 0
+	s.mtuBlockedUntil = time.Time{}
+	s.mtuBlockCount = 0
+	if s.queued {
+		s.queued = false
+		for i, q := range c.supply {
+			if q == s {
+				copy(c.supply[i:], c.supply[i+1:])
+				c.supply[len(c.supply)-1] = nil
+				c.supply = c.supply[:len(c.supply)-1]
+				break
+			}
+		}
+	}
 	if len(c.unacked) > 0 {
 		minPN := c.unacked[0].pn
 		for i := len(s.reps) - 1; i >= 0; i-- {
@@ -778,7 +794,11 @@ func (c *Conn) stripeDone(s *stripe) {
 			}
 		}
 	}
+	allArrived := s.got == s.k
 	for _, p := range s.members {
+		if allArrived {
+			c.memberIn(p)
+		}
 		p.b = nil
 		if p.txBuf != nil {
 			c.putTxBuf(p.txBuf)
@@ -812,6 +832,136 @@ func (c *Conn) stripeOwing() *stripe {
 	return nil
 }
 
+// repairFrameLen returns the exact wire bytes of one repair frame for s.
+func (s *stripe) repairFrameLen() int {
+	symLen := s.repairSymLen()
+	return repairFrameHeaderLen(s.first, s.span, s.k, symLen) + symLen
+}
+
+// canDowngradeHalf reports whether an un-repaired F=1 stripe still holding its
+// source packets can downgrade in-place to F=2 (half-packet dense) to fit maxPacket.
+func (s *stripe) canDowngradeHalf(headLen, maxPacket int) bool {
+	if s.F() != 1 || s.nextR != 0 || s.enc != nil || len(s.members) == 0 || s.members[0].b == nil {
+		return false
+	}
+	halfSym := (s.maxOwn+1)/2 + fec.SymOverhead
+	halfFrame := repairFrameHeaderLen(s.first, s.span, s.k, halfSym) + halfSym
+	return headLen+halfFrame <= maxPacket
+}
+
+// downgradeStripeHalf switches an un-repaired F=1 stripe to F=2 half-packet dense,
+// invalidating cached repair targets and scaling any pending PTO poke count.
+func (c *Conn) downgradeStripeHalf(s *stripe) {
+	s.profile = profileHalfDense
+	s.symPerPkt = 2
+	s.profileFrozen = true
+	s.wantValid = false
+	s.mtuBlockedUntil = time.Time{}
+	s.mtuBlockCount = 0
+	if s.poke > 0 {
+		f := s.F()
+		poke := max(s.poke*2, 2*f)
+		maxPoke := 8 * f
+		for p := c.sizing().sized(true); poke < maxPoke && c.coveredF(p, f, f, 0, poke) < s.sure(); {
+			poke++
+		}
+		s.poke = min(poke, maxPoke)
+	}
+}
+
+// deferStripeMTU sets an exponentially backed-off retry deadline for a stripe
+// whose repair cannot fit in the current MTU, avoiding a zero-delay timer spin.
+func (c *Conn) deferStripeMTU(s *stripe, now time.Time) {
+	base := 25 * time.Millisecond
+	if c.srtt > 0 {
+		base = min(max(c.srtt/4, 25*time.Millisecond), 100*time.Millisecond)
+	}
+	shift := min(s.mtuBlockCount, 4)
+	d := base << shift
+	capD := max(c.srtt, 100*time.Millisecond)
+	if capD > 500*time.Millisecond {
+		capD = 500 * time.Millisecond
+	}
+	if d > capD {
+		d = capD
+	}
+	s.mtuBlockCount++
+	s.mtuBlockedUntil = now.Add(d)
+}
+
+func (c *Conn) peekHeadLen() int {
+	pn := c.pn + 1
+	w := pn
+	for _, s := range c.stripes {
+		if !s.done {
+			w = s.first
+			break
+		}
+	}
+	return uvLen(pn) + uvLen(pn-w)
+}
+
+// hasReadySupply reports whether any queued stripe can send a repair at mp now
+// or has reached its MTU retry deadline.
+func (c *Conn) hasReadySupply(now time.Time, mp int) bool {
+	if len(c.supply) == 0 {
+		return false
+	}
+	headLen := c.peekHeadLen()
+	for _, s := range c.supply {
+		if s.done {
+			continue
+		}
+		if headLen+s.repairFrameLen() <= mp || s.canDowngradeHalf(headLen, mp) {
+			return true
+		}
+		if s.mtuBlockedUntil.IsZero() || !now.Before(s.mtuBlockedUntil) {
+			return true
+		}
+	}
+	return false
+}
+
+// stripeOwingFor returns the oldest queued stripe whose repair fits maxPacket
+// (downgrading un-repaired F=1 stripes to F=2 when possible). Stripes whose
+// repair exceeds maxPacket are deferred with bounded backoff so later smaller
+// stripes are not head-of-line blocked and the loop does not spin.
+func (c *Conn) stripeOwingFor(now time.Time, headLen, maxPacket int) *stripe {
+	for i := 0; i < len(c.supply); {
+		s := c.supply[i]
+		if !c.stripeWants(s) {
+			s.queued = false
+			copy(c.supply[i:], c.supply[i+1:])
+			c.supply[len(c.supply)-1] = nil
+			c.supply = c.supply[:len(c.supply)-1]
+			c.touch(s) // supplied: it may have nothing more to wait for
+			continue
+		}
+		if headLen+s.repairFrameLen() <= maxPacket {
+			s.mtuBlockedUntil = time.Time{}
+			s.mtuBlockCount = 0
+			return s
+		}
+		if s.canDowngradeHalf(headLen, maxPacket) {
+			c.downgradeStripeHalf(s)
+			if c.stripeWants(s) {
+				return s
+			}
+			s.queued = false
+			copy(c.supply[i:], c.supply[i+1:])
+			c.supply[len(c.supply)-1] = nil
+			c.supply = c.supply[:len(c.supply)-1]
+			c.touch(s)
+			continue
+		}
+		if s.mtuBlockedUntil.IsZero() || !now.Before(s.mtuBlockedUntil) {
+			c.deferStripeMTU(s, now)
+		}
+		i++
+	}
+	return nil
+}
+
 // stripeProbe is the oldest stripe with something that has to arrive still
 // out, for a probe timeout to send repairs of: where a probe used to repeat
 // the oldest data, it now carries what would rebuild that and its neighbours
@@ -824,13 +974,26 @@ func (c *Conn) stripeOwing() *stripe {
 // repair to a probe, two probes: a request of one packet, lost, was rebuilt
 // only if both arrived, and on a path losing a tenth waited a second timeout
 // one time in five -- a second and more for a response that takes 280 ms.)
-func (c *Conn) stripeProbe(now time.Time) *stripe {
+func (c *Conn) stripeProbe(now time.Time, headLen, maxPacket int) *stripe {
 	for _, s := range c.stripes {
 		if s.done || s.must == 0 || s.got == s.k {
 			continue
 		}
 		if !s.closed {
 			c.stripeClose(s, now, 0)
+		}
+		if headLen+s.repairFrameLen() > maxPacket {
+			if s.canDowngradeHalf(headLen, maxPacket) {
+				c.downgradeStripeHalf(s)
+			} else {
+				if s.mtuBlockedUntil.IsZero() || !now.Before(s.mtuBlockedUntil) {
+					c.deferStripeMTU(s, now)
+				}
+				continue
+			}
+		} else {
+			s.mtuBlockedUntil = time.Time{}
+			s.mtuBlockCount = 0
 		}
 		if s.poke == 0 {
 			f := s.F()
@@ -903,13 +1066,20 @@ func (c *Conn) stripeRepair(s *stripe) (typ byte, id uint32, sym []byte) {
 }
 
 // appendStripeRepair encodes the next repair of s directly into packet buffer b
-// via RepairInto, avoiding an intermediate symbol allocation and copy.
-func (c *Conn) appendStripeRepair(b []byte, s *stripe) ([]byte, byte) {
+// via RepairInto, avoiding an intermediate symbol allocation and copy. On error
+// b is rolled back and s.nextR is not incremented.
+func (c *Conn) appendStripeRepair(b []byte, s *stripe) ([]byte, byte, bool) {
+	start := len(b)
 	c.ensureStripeEncoder(s)
+	if s.enc == nil {
+		return b[:start], 0, false
+	}
 	typ := s.profile.frameType()
 	e := s.enc.E()
+	if e <= 0 {
+		return b[:start], 0, false
+	}
 	r := s.nextR
-	s.nextR++
 
 	b = append(b, typ)
 	b = putUv(b, s.first)
@@ -928,20 +1098,52 @@ func (c *Conn) appendStripeRepair(b []byte, s *stripe) ([]byte, byte) {
 	}
 	id, err := s.enc.RepairInto(b[off:off+e], r)
 	if err != nil {
-		var sym []byte
-		id, sym = s.enc.Repair(r)
-		copy(b[off:off+e], sym)
+		return b[:start], 0, false
 	}
+	s.nextR++
 	b[idPos] = byte(id >> 24)
 	b[idPos+1] = byte(id >> 16)
 	b[idPos+2] = byte(id >> 8)
 	b[idPos+3] = byte(id)
-	return b, typ
+	return b, typ, true
 }
 
-// releaseStripeResources frees pooled encoder slabs, packet buffers, and any
-// unread async decode results when Conn.run exits.
+// releaseStripeResources stops async decode workers, releases all pooled
+// encoder slabs and unread decode results, and clears retained buffer slices
+// when Conn.run exits.
 func (c *Conn) releaseStripeResources() {
+	select {
+	case <-c.done:
+	default:
+		c.Close()
+	}
+	// Wait for all background decode workers to exit before draining rebuildRes
+	// so no in-flight result can be sent after draining. Never hold c.mu here.
+	c.rebuildWG.Wait()
+	if c.rebuildRes != nil {
+		for {
+			select {
+			case res := <-c.rebuildRes:
+				res.res.Release()
+			default:
+				goto drainedRes
+			}
+		}
+	}
+drainedRes:
+	if c.rebuildReq != nil {
+		for {
+			select {
+			case <-c.rebuildReq:
+			default:
+				goto drainedReq
+			}
+		}
+	}
+drainedReq:
+	clear(c.rebuildQueue)
+	c.rebuildQueue = nil
+	c.rebuildInflight = 0
 	for i, s := range c.stripes {
 		if s != nil {
 			for _, p := range s.members {
@@ -952,10 +1154,16 @@ func (c *Conn) releaseStripeResources() {
 				s.enc.Release()
 				s.enc = nil
 			}
+			s.members, s.reps = nil, nil
 		}
 		c.stripes[i] = nil
 	}
 	c.stripes = nil
+	c.open = nil
+	clear(c.supply)
+	c.supply = nil
+	clear(c.touched)
+	c.touched = nil
 	clear(c.outq)
 	c.outq = nil
 	clear(c.outqBufs)
@@ -968,16 +1176,27 @@ func (c *Conn) releaseStripeResources() {
 	c.streamSnap = nil
 	clear(c.encSrc)
 	c.encSrc = nil
-	if c.rebuildRes != nil {
-		for {
-			select {
-			case res := <-c.rebuildRes:
-				res.res.Release()
-			default:
-				return
-			}
+	clear(c.unacked)
+	c.unacked = nil
+	clear(c.doneAbove)
+	c.doneAbove = nil
+	clear(c.fed)
+	c.fed = nil
+	clear(c.gatherHave)
+	c.gatherHave = nil
+	clear(c.syncEqs)
+	c.syncEqs = nil
+	c.syncDecoders = [numStripeProfiles]stripeDecoder{}
+	for i, set := range c.sets {
+		if set != nil {
+			set.repairs = nil
 		}
+		c.sets[i] = nil
 	}
+	c.sets = nil
+	c.store.slots = nil
+	c.store.top = c.store.base
+	c.store.held = 0
 }
 
 // quiet notes that the sender has stopped: it has nothing more to send for
@@ -1548,7 +1767,11 @@ func (c *Conn) gather(set *recvSet) (have [][]byte, missing int) {
 	if cap(c.gatherHave) < set.k {
 		c.gatherHave = make([][]byte, set.k)
 	}
-	have = c.gatherHave[:set.k]
+	if len(c.gatherHave) > set.k {
+		clear(c.gatherHave[set.k:])
+	}
+	c.gatherHave = c.gatherHave[:set.k]
+	have = c.gatherHave
 	clear(have)
 	missing = set.k
 	for pn := set.first; pn <= set.first+set.span; pn++ {
@@ -1577,7 +1800,8 @@ func (c *Conn) setsOnData(first uint64, now time.Time) {
 }
 
 // validateRebuilt checks every recovered packet in res against set's bounds,
-// wire framing, stripe first/index alignment, PN uniqueness/order, and
+// pure ownPart wire framing (no leading report prefix, below <= pn), unique
+// trailing MEMBER alignment, PN uniqueness/order, store conflict absence, and
 // recvStore span before committing setWhole + onRebuilt.
 func (c *Conn) validateRebuilt(set *recvSet, missingIdx []int, packets [][]byte) bool {
 	if len(packets) == 0 || len(missingIdx) != len(packets) {
@@ -1586,11 +1810,11 @@ func (c *Conn) validateRebuilt(set *recvSet, missingIdx []int, packets [][]byte)
 	var frameBuf [8]frame
 	var prevPN uint64
 	for j, pkt := range packets {
-		if len(pkt) == 0 {
+		if len(pkt) == 0 || pkt[0] == 0 {
 			return false
 		}
-		pn, _, frames, err := parsePacketInto(pkt, frameBuf[:0], nil)
-		if err != nil || pn == 0 {
+		pn, below, frames, err := parsePacketInto(pkt, frameBuf[:0], nil)
+		if err != nil || pn == 0 || below > pn {
 			return false
 		}
 		if pn < set.first || pn > set.first+set.span {
@@ -1599,9 +1823,23 @@ func (c *Conn) validateRebuilt(set *recvSet, missingIdx []int, packets [][]byte)
 		if pn >= c.store.base && pn-c.store.base >= maxRecvSpan {
 			return false
 		}
+		memberCount := 0
+		for i := range frames {
+			if frames[i].typ == fMember {
+				memberCount++
+			}
+		}
+		if memberCount != 1 || frames[len(frames)-1].typ != fMember {
+			return false
+		}
 		of, idx := memberOf(pn, frames)
 		if of != set.first || idx != missingIdx[j] {
 			return false
+		}
+		if sl := c.store.slot(pn); sl != nil && sl.got {
+			if sl.first != set.first || sl.index != missingIdx[j] {
+				return false
+			}
 		}
 		if j > 0 && pn <= prevPN {
 			return false
@@ -1704,9 +1942,16 @@ func (c *Conn) startRebuildWorker() {
 	c.rebuildReq = make(chan rebuildJob, workers)
 	c.rebuildRes = make(chan rebuildResult, workers)
 	for w := 0; w < workers; w++ {
+		c.rebuildWG.Add(1)
 		go func() {
+			defer c.rebuildWG.Done()
 			var decoders [numStripeProfiles]stripeDecoder
 			for {
+				select {
+				case <-c.done:
+					return
+				default:
+				}
 				select {
 				case job := <-c.rebuildReq:
 					dec := decoders[job.profile]
@@ -1798,6 +2043,9 @@ func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
 		return
 	}
 	if !c.validateRebuilt(set, res.res.Missing, res.res.Packets) {
+		if len(set.repairs) > res.usedRep || set.got > set.k-res.missing {
+			c.setTry(set, now)
+		}
 		return
 	}
 	if extra := len(set.repairs) - set.F()*res.missing; extra > 0 {

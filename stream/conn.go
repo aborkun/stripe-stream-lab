@@ -37,6 +37,12 @@ type Config struct {
 	// SendBatch, when set, transmits several packets at once in place of Send:
 	// what one turn of the loop sends, in a single call (a system call that
 	// sends many datagrams costs about what one that sends one does).
+	//
+	// Both the outer pkts slice and every inner packet slice are read-only
+	// borrows backed by connection-owned pooled buffers and are valid only until
+	// SendBatch returns. Callers that retain packets asynchronously, modify them
+	// in place, or forward them directly to Receive must copy the packet bytes
+	// before returning.
 	SendBatch func(pkts [][]byte) error
 	// MaxPacket is the largest packet Send can carry, read before each packet.
 	MaxPacket func() int
@@ -94,9 +100,12 @@ type Config struct {
 	RebuildWorkers int
 	// MaxStripe caps the number of packets in one FEC stripe (1..256; 0 = 256).
 	MaxStripe int
-	// FECMode selects the FEC stripe coding mode: "" / FECAuto / FECFull use
-	// full-packet dense GF(256) (F=1); FECHalf uses legacy two-half dense
-	// GF(256) (F=2); FECH12 selects H12 when registered.
+	// FECMode selects the FEC stripe coding mode: "" / FECAuto adaptively picks
+	// Hybrid12 (F=1, fRepairH12) for large stripes with substantial repair
+	// demand (k >= 64, wantReps >= 24, poke == 0) and full-packet dense GF(256)
+	// (F=1, fRepairFull) otherwise; FECFull always uses full-packet dense (F=1);
+	// FECHalf uses legacy two-half dense (F=2, fRepair); FECH12 forces Hybrid12
+	// for all multi-packet stripes (k >= 2; k == 1 stays full-packet dense).
 	FECMode FECMode
 	Logf    func(string, ...any)
 }
@@ -304,6 +313,7 @@ type Conn struct {
 	rebuildRes      chan rebuildResult
 	rebuildQueue    []rebuildJob
 	rebuildInflight int
+	rebuildWG       sync.WaitGroup
 	arr       arrivals // the account of what has arrived, as the reports say it (tally.go)
 	far       farState // and the far end's, as its last report said it
 	tellWhole int      // reports still to go by themselves after a stripe became whole (reportsSent)
@@ -516,7 +526,12 @@ func (c *Conn) Close() {
 // thinks of the packet's numbers.
 func (c *Conn) gone() {
 	c.cfg.Logf("stream: the far end reports packets this connection never sent: it was talking to another; closing")
-	_ = c.cfg.Send(reportPart(nil, []byte{fGone}))
+	pkt := reportPart(nil, []byte{fGone})
+	if c.cfg.SendBatch != nil {
+		_ = c.cfg.SendBatch([][]byte{pkt})
+	} else if c.cfg.Send != nil {
+		_ = c.cfg.Send(pkt)
+	}
 	c.Close()
 }
 
@@ -591,12 +606,13 @@ func (c *Conn) Open(addr string) (*Stream, error) {
 	if len(addr) > 255 {
 		return nil, errors.New("stream: address too long")
 	}
+	mp := c.cfg.MaxPacket()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return nil, ErrClosed
 	}
-	if mp := c.cfg.MaxPacket(); mp >= minPacketBytes {
+	if mp >= minPacketBytes {
 		openLen := 1 + uvLen(c.nextID) + 1 + len(addr)
 		if openLen > mp-repairOwnReserve-memberRoom-maxPacketHead {
 			c.mu.Unlock()
@@ -1252,7 +1268,12 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 		consider(c.lastEliciting.Add(c.pto()))
 	}
 	mp := c.cfg.MaxPacket()
-	if c.wantSend() && c.windowOpen(mp) {
+	for _, s := range c.supply {
+		if !s.done && !s.mtuBlockedUntil.IsZero() {
+			consider(s.mtuBlockedUntil)
+		}
+	}
+	if c.wantSendAt(now, mp) && c.windowOpen(mp) {
 		consider(c.paceWake())
 	}
 	d := next.Sub(now)
@@ -1299,8 +1320,13 @@ func (c *Conn) keepsAlive() bool {
 // symbols until then, took that trip longer.
 func (c *Conn) windowOpen(size int) bool {
 	w := c.cc.cwnd()
-	if len(c.supply) > 0 && c.supply[0].tail && c.cc.mode != bbrProbeRTT {
-		w *= 2 // (not in ProbeRTT, which is there to empty the path)
+	if c.cc.mode != bbrProbeRTT {
+		for _, s := range c.supply {
+			if !s.done && s.tail && (s.mtuBlockedUntil.IsZero() || s.repairFrameLen() <= size) {
+				w *= 2 // (not in ProbeRTT, which is there to empty the path)
+				break
+			}
+		}
 	}
 	return c.inflight+size <= w
 }
@@ -1328,7 +1354,11 @@ func (c *Conn) hasUnsent() bool {
 }
 
 func (c *Conn) wantSend() bool {
-	if len(c.ctrl) > 0 || c.probesDue > 0 || c.pingDue || len(c.supply) > 0 {
+	return c.wantSendAt(time.Now(), c.cfg.MaxPacket())
+}
+
+func (c *Conn) wantSendAt(now time.Time, mp int) bool {
+	if len(c.ctrl) > 0 || c.probesDue > 0 || c.pingDue || c.hasReadySupply(now, mp) {
 		return true
 	}
 	c.mu.Lock()
@@ -1399,7 +1429,7 @@ func (c *Conn) sendAll(now time.Time) {
 			if c.ackNow {
 				c.sendPacket(now, mp, false) // a report alone, which neither window nor pacing holds back
 			}
-			if !c.wantSend() {
+			if !c.wantSendAt(now, mp) {
 				// The last of the data went out just now: nothing will wake the
 				// loop for it until acknowledgements return, a round trip on.
 				c.quiet(now, false)
@@ -1427,7 +1457,7 @@ func (c *Conn) sendAll(now time.Time) {
 			c.probesDue--
 		}
 		if !eliciting {
-			if !c.wantSend() {
+			if !c.wantSendAt(now, mp) {
 				return // a report went out alone: there was no data
 			}
 			continue
@@ -1454,12 +1484,11 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	var rep *stripe
 	repFrameLen := 0
 	if withData {
-		if rep = c.stripeOwing(); rep == nil && c.probesDue > 0 {
-			rep = c.stripeProbe(now)
+		if rep = c.stripeOwingFor(now, c.headLen, maxPacket); rep == nil && c.probesDue > 0 {
+			rep = c.stripeProbe(now, c.headLen, maxPacket)
 		}
 		if rep != nil {
-			symLen := rep.repairSymLen()
-			repFrameLen = repairFrameHeaderLen(rep.first, rep.span, rep.k, symLen) + symLen
+			repFrameLen = rep.repairFrameLen()
 			if c.headLen+repFrameLen > maxPacket {
 				// Current MTU cannot carry a repair for this stripe; never emit >MTU.
 				rep, repFrameLen = nil, 0
@@ -1549,19 +1578,25 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		// Single commit point: generate the repair symbol directly into b and
 		// advance nextR only after the repair packet is committed to emit.
 		var typ byte
-		b, typ = c.appendStripeRepair(b, rep)
-		frames = append(frames, sentFrame{typ: typ})
+		var ok bool
+		b, typ, ok = c.appendStripeRepair(b, rep)
+		if ok {
+			frames = append(frames, sentFrame{typ: typ})
+		} else {
+			rep = nil
+		}
 	} else if withData {
 		sourceLimit := min(maxPacket, own+maxOwn) - memberRoom
 		ownLimit := maxOwn - memberRoom
+		soloLimit := maxPacket - memberRoom
 		if soloHalf {
 			if c.open != nil {
 				c.stripeClose(c.open, now, c.aheadConf())
 			}
-			sourceLimit = maxPacket - memberRoom
-			ownLimit = maxPacket - memberRoom
+			sourceLimit = soloLimit
+			ownLimit = soloLimit
 		}
-		b, frames = c.fill(b, sourceLimit, ownLimit, frames)
+		b, frames = c.fill(b, sourceLimit, ownLimit, soloLimit, frames)
 		if len(frames) == 0 && (c.pingDue || c.probesDue > 0) && len(b)+1 <= maxPacket {
 			b = append(b, fPing)
 			frames = append(frames, sentFrame{typ: fPing})
@@ -1849,7 +1884,7 @@ func (c *Conn) minFrameNeed() int {
 }
 
 // fill adds control frames, then data, to the packet.
-func (c *Conn) fill(b []byte, maxPacket, ownLimit int, frames []sentFrame) ([]byte, []sentFrame) {
+func (c *Conn) fill(b []byte, maxPacket, ownLimit, soloLimit int, frames []sentFrame) ([]byte, []sentFrame) {
 	// This end's windows, where they are not the usual, go with the first
 	// packet it has occasion to build: by themselves if nothing else does.
 	if c.windowsDue {
@@ -1876,7 +1911,7 @@ func (c *Conn) fill(b []byte, maxPacket, ownLimit int, frames []sentFrame) ([]by
 		frames = append(frames, sentFrame{typ: f.typ, id: f.id, max: f.max, off: f.off, code: f.code})
 		c.ctrl = c.ctrl[1:]
 	}
-	b, frames = c.fillDatagrams(b, maxPacket, ownLimit, frames)
+	b, frames = c.fillDatagrams(b, maxPacket, ownLimit, soloLimit, frames)
 	c.mu.Lock()
 	ss := c.streamSnap[:0]
 	for _, s := range c.streams {
@@ -1914,9 +1949,20 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket, ownLimit int, frames [
 		} else {
 			if c.headLen+len(nb)-len(b) > ownLimit {
 				// Cannot fit in any standalone packet at the current MTU:
-				// fail the stream instead of spinning wantSend forever.
-				s.err = errors.New("stream: address too long for packet")
+				// fail the stream, free queued bytes, and allow reap().
+				if s.err == nil {
+					s.err = errors.New("stream: address too long for packet")
+				}
+				s.sendQ.reset()
+				s.readQ.reset()
+				s.writeClosed = true
 				s.resetSent = true
+				s.writeOffLocked()
+				if !s.idExposed && s.sendNext == 0 && s.recvHigh == 0 {
+					s.resetAcked = true
+				} else {
+					c.ctrl = append(c.ctrl, ctrlFrame{typ: fReset, id: s.id})
+				}
 				s.cond.Broadcast()
 			}
 			return b, frames

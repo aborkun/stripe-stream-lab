@@ -48,7 +48,7 @@ const (
 	fTally      = 0x0D // the state of the account of what has arrived at the sender of this, and what it holds of each stripe (tally.go)
 	fWindows    = 0x0E // how far ahead of its reader the sender of this lets a stream be sent, and all streams together: said once
 	fGone       = 0x0F // the receiver has been talking to another connection: its report named a packet the sender never sent
-	fRepairH12  = 0x10 // full-packet H12 hybrid repair (F=1, reserved for Phase 3B): first, span, k, rowID:u32, len, coded
+	fRepairH12  = 0x10 // full-packet Hybrid12 repair (F=1): first, span, k, rowID:u32, len, coded
 
 	flagFIN = 0x01
 )

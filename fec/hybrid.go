@@ -50,6 +50,8 @@ type Equation struct {
 // When Deficit > 0, Packets is nil; Exact is true if Deficit is the exact rank
 // deficit of the residual core, or false if Deficit is a lower bound from the
 // binary stage. Callers must call Release once on every non-nil SolveResult.
+// Do not copy a SolveResult by value; pass pointers only so Release is never
+// invoked on a shallow copy.
 type SolveResult struct {
 	Missing []int
 	Packets [][]byte
@@ -78,6 +80,8 @@ func (r *SolveResult) Release() {
 // using the SIMD addMul4Batch kernel. Each repair row r is then a sparse XOR of
 // ~1/8 of the source packets X and ~1/2 of Z, generated on demand without
 // knowing the final repair count in advance.
+// Do not copy a Hybrid12 by value after creation; pass pointers only so Release
+// is never invoked on a shallow copy.
 type Hybrid12 struct {
 	n      int32
 	e      int32
@@ -267,8 +271,8 @@ func (h *Hybrid12) Release() {
 
 // Workspace holds reusable scratch buffers for (*Workspace).Solve12.
 // Its zero value is ready to use; a Workspace must be used by at most one
-// goroutine at a time. All scratch slices hold non-pointer primitives so GC
-// never scans them.
+// goroutine at a time and must not be copied by value after first use. All
+// scratch slices hold non-pointer primitives so GC never scans them.
 type Workspace struct {
 	missing      []int
 	known        []int

@@ -39,6 +39,7 @@ type Stream struct {
 	peerTold    bool // the peer has said how far this stream may go (fMaxData), not only where streams begin
 	openSent    bool
 	openAcked   bool
+	idExposed   bool // Conn.run-only: true once any frame naming this stream ID has been emitted
 
 	// Receiving: readQ holds bytes in order not yet read; segs, bytes that
 	// arrived ahead of a gap.

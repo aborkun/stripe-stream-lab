@@ -13,14 +13,16 @@ import (
 type FECMode string
 
 const (
-	// FECAuto selects the default coding profile (full-packet dense F=1).
+	// FECAuto adaptively selects Hybrid12 (F=1, fRepairH12) for large stripes
+	// with substantial repair demand (k >= 64, wantReps >= 24, poke == 0) and
+	// full-packet dense GF(256) (F=1, fRepairFull) otherwise.
 	FECAuto FECMode = "auto"
 	// FECFull uses full-packet dense GF(256) stripes (F=1, fRepairFull).
 	FECFull FECMode = "full"
 	// FECHalf uses legacy two-half dense GF(256) stripes (F=2, fRepair).
 	FECHalf FECMode = "half"
-	// FECH12 selects full-packet H12 hybrid stripes (F=1, fRepairH12) when an
-	// H12 backend is registered, falling back to full-packet dense otherwise.
+	// FECH12 selects full-packet Hybrid12 stripes (F=1, fRepairH12) for
+	// multi-packet stripes (k >= 2; single-packet stripes use full-packet dense).
 	FECH12 FECMode = "h12"
 )
 
@@ -294,15 +296,28 @@ type h12Encoder struct {
 	h *fec.Hybrid12
 }
 
-func (e *h12Encoder) E() int { return e.h.E() }
+func (e *h12Encoder) E() int {
+	if e.h == nil {
+		return 0
+	}
+	return e.h.E()
+}
 
 func (e *h12Encoder) Repair(r int) (uint32, []byte) {
+	if e.h == nil {
+		return 0, nil
+	}
 	buf := make([]byte, e.h.E())
-	_ = e.h.RepairInto(buf, uint32(r))
+	if err := e.h.RepairInto(buf, uint32(r)); err != nil {
+		return 0, nil
+	}
 	return uint32(r), buf
 }
 
 func (e *h12Encoder) RepairInto(dst []byte, r int) (uint32, error) {
+	if e.h == nil {
+		return 0, errors.New("stream: h12 encoder released")
+	}
 	if err := e.h.RepairInto(dst, uint32(r)); err != nil {
 		return 0, err
 	}

@@ -147,10 +147,11 @@ func (c *Conn) datagramHead() int {
 
 // fillDatagrams puts queued datagrams in the packet being built, oldest first,
 // dropping those too old to be of use and any no packet can hold. maxPacket is
-// the end offset limit in b; ownLimit is the standalone ownPart frame budget
-// (excluding memberRoom) when b has no riding report or earlier frames.
+// the end offset limit in b; ownLimit is the normal standalone ownPart frame
+// budget (excluding memberRoom), and soloLimit is the standalone soloHalf
+// budget (maxPacket - memberRoom) when b has no riding report or earlier frames.
 // The caller does not hold c.mu.
-func (c *Conn) fillDatagrams(b []byte, maxPacket, ownLimit int, frames []sentFrame) ([]byte, []sentFrame) {
+func (c *Conn) fillDatagrams(b []byte, maxPacket, ownLimit, soloLimit int, frames []sentFrame) ([]byte, []sentFrame) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.dgOut) == 0 {
@@ -167,17 +168,24 @@ func (c *Conn) fillDatagrams(b []byte, maxPacket, ownLimit int, frames []sentFra
 		}
 		nb := appendDatagram(b, d.s.id, d.b)
 		if len(nb) > maxPacket {
-			if c.headLen+len(nb)-len(b) > ownLimit {
-				// A packet with nothing else in it cannot hold it either.
+			if len(frames) > 0 {
+				// Current packet already carries frames: stop here so the next
+				// packet sees this datagram at the queue head and can engage
+				// soloHalf fallback if it exceeds normal ownLimit.
+				break
+			}
+			if c.headLen+len(nb)-len(b) > soloLimit {
+				// Cannot fit in any standalone packet (not even soloHalf) at this MTU.
 				c.dgOut[0] = outDatagram{}
 				c.dgOut = c.dgOut[1:]
 				c.dgDropped++
 				continue
 			}
-			break // the next packet
+			break // the next packet (re-evaluates soloHalf / without riding report)
 		}
 		b = nb
 		frames = append(frames, sentFrame{typ: fDatagram, id: d.s.id})
+		d.s.idExposed = true
 		c.dgOut[0] = outDatagram{}
 		c.dgOut = c.dgOut[1:]
 		c.dgSent++
