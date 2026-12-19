@@ -161,6 +161,47 @@ func TestEveryKernelMultipliesAsTheFieldDoes(t *testing.T) {
 				}
 			}
 		}
+		if k.mulAdd4Batch != nil {
+			lengthsB := []int{k.block4Batch, 2 * k.block4Batch, 3 * k.block4Batch, 10 * k.block4Batch}
+			for _, ks := range []int{1, 2, 7, 19, 256} {
+				coeffs := make([]byte, 4*ks)
+				for i := 0; i < ks; i++ {
+					coeffs[4*i] = byte(i & 0xff)
+					coeffs[4*i+1] = byte((i * 73) & 0xff)
+					coeffs[4*i+2] = byte((i*137 + 19) & 0xff)
+					coeffs[4*i+3] = byte((255 - i) & 0xff)
+				}
+				for _, n := range lengthsB {
+					for _, extraStride := range []int{0, 64} {
+						srcStride := n + extraStride
+						for _, off := range []int{0, 1, 7} {
+							srcSlab := everyByte(rng, off+ks*srcStride+guard)
+							var before [4][]byte
+							var dst [4][]byte
+							lo, hi := guard+off, guard+off+n
+							for j := range dst {
+								before[j] = everyByte(rng, guard+off+n+guard)
+								dst[j] = bytes.Clone(before[j])
+							}
+							k.mulAdd4Batch(dst[0][lo:hi], dst[1][lo:hi], dst[2][lo:hi], dst[3][lo:hi],
+								srcSlab[off:], srcStride, ks, n, coeffs)
+							var want [4][]byte
+							for j := range want {
+								want[j] = bytes.Clone(before[j])
+							}
+							addMul4BatchTable(want[0][lo:hi], want[1][lo:hi], want[2][lo:hi], want[3][lo:hi],
+								srcSlab[off:], srcStride, ks, n, coeffs)
+							for j := range dst {
+								if !bytes.Equal(dst[j], want[j]) {
+									t.Fatalf("%s mulAdd4Batch k=%d n=%d stride=%d off=%d lane %d mismatch",
+										k.name, ks, n, srcStride, off, j)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	t.Logf("kernels checked on this processor: %v; in use: %s", ran, Kernel())
 	if len(notRun) > 0 {
@@ -246,6 +287,25 @@ func TestAddMulAndScaleAtEveryLength(t *testing.T) {
 			for j := range dst {
 				if !bytes.Equal(dst[j], want[j]) {
 					t.Fatalf("%s: addMul4 lane %d by %d over %d bytes differs from the field", name, j, coeffs[j], n)
+				}
+			}
+		}
+		for n := 0; n <= 140; n++ {
+			const ks = 9
+			stride := n + 17
+			srcSlab := everyByte(rng, ks*stride)
+			coeffs := everyByte(rng, 4*ks)
+			coeffs[0], coeffs[1], coeffs[2], coeffs[3] = 0, 0, 0, 0 // zero-row check
+			var dst, want [4][]byte
+			for j := range dst {
+				dst[j] = everyByte(rng, n)
+				want[j] = bytes.Clone(dst[j])
+			}
+			addMul4Batch(dst[0], dst[1], dst[2], dst[3], srcSlab, stride, ks, n, coeffs)
+			addMul4BatchTable(want[0], want[1], want[2], want[3], srcSlab, stride, ks, n, coeffs)
+			for j := range dst {
+				if !bytes.Equal(dst[j], want[j]) {
+					t.Fatalf("%s: addMul4Batch lane %d over %d bytes differs from table", name, j, n)
 				}
 			}
 		}

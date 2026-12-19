@@ -25,6 +25,9 @@ func mulSSSE3(tab *[32]byte, dst, src *byte, n int)
 func mulAdd4SSSE3(d0, d1, d2, d3, src *byte, n int, c0, c1, c2, c3 byte)
 
 //go:noescape
+func mulAdd4BatchSSSE3(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
+
+//go:noescape
 func mulAddAVX128(tab *[32]byte, dst, src *byte, n int)
 
 //go:noescape
@@ -32,6 +35,9 @@ func mulAVX128(tab *[32]byte, dst, src *byte, n int)
 
 //go:noescape
 func mulAdd4AVX128(d0, d1, d2, d3, src *byte, n int, c0, c1, c2, c3 byte)
+
+//go:noescape
+func mulAdd4BatchAVX128(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
 
 //go:noescape
 func mulAddAVX2(tab *[32]byte, dst, src *byte, n int)
@@ -43,6 +49,9 @@ func mulAVX2(tab *[32]byte, dst, src *byte, n int)
 func mulAdd4AVX2(d0, d1, d2, d3, src *byte, n int, c0, c1, c2, c3 byte)
 
 //go:noescape
+func mulAdd4BatchAVX2(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
+
+//go:noescape
 func mulAddGFNI512(m uint64, dst, src *byte, n int)
 
 //go:noescape
@@ -52,6 +61,9 @@ func mulGFNI512(m uint64, dst, src *byte, n int)
 func mulAdd4GFNI512(d0, d1, d2, d3, src *byte, n int, c0, c1, c2, c3 byte)
 
 //go:noescape
+func mulAdd4BatchGFNI512(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
+
+//go:noescape
 func mulAddGFNI(m uint64, dst, src *byte, n int)
 
 //go:noescape
@@ -59,6 +71,9 @@ func mulGFNI(m uint64, dst, src *byte, n int)
 
 //go:noescape
 func mulAdd4GFNI(d0, d1, d2, d3, src *byte, n int, c0, c1, c2, c3 byte)
+
+//go:noescape
+func mulAdd4BatchGFNI(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
 
 // affine[c] is multiplication by c as GF2P8AFFINEQB takes it: eight rows of
 // eight bits, the row for bit i of the product in byte 7-i, its bit j set
@@ -93,7 +108,7 @@ var kernels = func() []kernel {
 	// processors did -- which have no GFNI, and use the avx2 kernel.
 	wide := cpu.X86.HasAVX512F && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512GFNI && cpu.X86.HasBMI2
 	ks := []kernel{
-		{name: "gfni512", block: 1, block4: 64, usable: wide, why: "no GFNI with AVX-512",
+		{name: "gfni512", block: 1, block4: 64, block4Batch: 64, usable: wide, why: "no GFNI with AVX-512",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddGFNI512(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
@@ -102,8 +117,11 @@ var kernels = func() []kernel {
 			},
 			mulAdd4: func(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
 				mulAdd4GFNI512(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(src), len(src), c0, c1, c2, c3)
+			},
+			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
+				mulAdd4BatchGFNI512(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
-		{name: "gfni", block: 16, block4: 32, usable: cpu.X86.HasAVX2 && gfni, why: "no GFNI with AVX2",
+		{name: "gfni", block: 16, block4: 32, block4Batch: 64, usable: cpu.X86.HasAVX2 && gfni, why: "no GFNI with AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddGFNI(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
@@ -112,8 +130,11 @@ var kernels = func() []kernel {
 			},
 			mulAdd4: func(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
 				mulAdd4GFNI(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(src), len(src), c0, c1, c2, c3)
+			},
+			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
+				mulAdd4BatchGFNI(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
-		{name: "avx2", block: 16, block4: 32, usable: cpu.X86.HasAVX2, why: "no AVX2",
+		{name: "avx2", block: 16, block4: 32, block4Batch: 64, usable: cpu.X86.HasAVX2, why: "no AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddAVX2(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
@@ -122,8 +143,11 @@ var kernels = func() []kernel {
 			},
 			mulAdd4: func(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
 				mulAdd4AVX2(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(src), len(src), c0, c1, c2, c3)
+			},
+			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
+				mulAdd4BatchAVX2(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
-		{name: "avx128", block: 16, block4: 16, usable: cpu.X86.HasAVX && cpu.X86.HasSSSE3, why: "no AVX",
+		{name: "avx128", block: 16, block4: 16, block4Batch: 32, usable: cpu.X86.HasAVX && cpu.X86.HasSSSE3, why: "no AVX",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddAVX128(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
@@ -132,8 +156,11 @@ var kernels = func() []kernel {
 			},
 			mulAdd4: func(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
 				mulAdd4AVX128(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(src), len(src), c0, c1, c2, c3)
+			},
+			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
+				mulAdd4BatchAVX128(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
-		{name: "ssse3", block: 16, block4: 16, usable: cpu.X86.HasSSSE3, why: "no SSSE3",
+		{name: "ssse3", block: 16, block4: 16, block4Batch: 32, usable: cpu.X86.HasSSSE3, why: "no SSSE3",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddSSSE3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
@@ -142,6 +169,9 @@ var kernels = func() []kernel {
 			},
 			mulAdd4: func(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
 				mulAdd4SSSE3(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(src), len(src), c0, c1, c2, c3)
+			},
+			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
+				mulAdd4BatchSSSE3(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
 	}
 	return ks

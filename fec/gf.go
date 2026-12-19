@@ -113,6 +113,45 @@ func addMul4(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte) {
 	}
 }
 
+// addMul4BatchTable computes d0..d3[0:rowBytes] ^= sum_{i=0..k-1} coeffs[i*4+j] * src[i][0:rowBytes]
+// for j in 0..3 using the product table.
+func addMul4BatchTable(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
+	d0, d1, d2, d3 = d0[:rowBytes], d1[:rowBytes], d2[:rowBytes], d3[:rowBytes]
+	for i := 0; i < k; i++ {
+		co := i * 4
+		c0, c1, c2, c3 := coeffs[co], coeffs[co+1], coeffs[co+2], coeffs[co+3]
+		if c0|c1|c2|c3 == 0 {
+			continue
+		}
+		src := srcBase[i*srcStride : i*srcStride+rowBytes]
+		t0, t1, t2, t3 := &gfMul[c0], &gfMul[c1], &gfMul[c2], &gfMul[c3]
+		for pos, x := range src {
+			d0[pos] ^= t0[x]
+			d1[pos] ^= t1[x]
+			d2[pos] ^= t2[x]
+			d3[pos] ^= t3[x]
+		}
+	}
+}
+
+// addMul4Batch computes d0..d3[0:rowBytes] ^= sum_{i=0..k-1} coeffs[i*4+j] * src[i][0:rowBytes]
+// for j in 0..3, where src[i] begins at srcBase[i*srcStride:]. On SIMD kernels,
+// dst0..3 stay live in vector registers across the entire k-source sum.
+func addMul4Batch(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
+	if k <= 0 || rowBytes <= 0 {
+		return
+	}
+	done := 0
+	if kr := best; kr != nil && kr.mulAdd4Batch != nil && rowBytes >= kr.block4Batch {
+		done = rowBytes &^ (kr.block4Batch - 1)
+		kr.mulAdd4Batch(d0[:done], d1[:done], d2[:done], d3[:done], srcBase, srcStride, k, done, coeffs)
+	}
+	if done < rowBytes {
+		addMul4BatchTable(d0[done:rowBytes], d1[done:rowBytes], d2[done:rowBytes], d3[done:rowBytes],
+			srcBase[done:], srcStride, k, rowBytes-done, coeffs)
+	}
+}
+
 // scale does v[i] *= c over GF(256), in place.
 func scale(v []byte, c byte) {
 	if c == 1 {

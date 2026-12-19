@@ -706,3 +706,419 @@ w4loop:
 	JB        w4loop
 	VZEROUPPER
 	RET
+
+// ---- Register-blocked GF(256) GEMM kernels (mulAdd4Batch*) -----------------
+//
+// Computes for j in 0..3:
+//   dst[j][0:rowBytes] ^= sum_{i=0..k-1} coeffs[i*4+j] * src[i*srcStride : i*srcStride+rowBytes]
+// keeping dst0..3 accumulators live in SIMD registers across all k sources.
+// Caller guarantees k > 0 and rowBytes is a positive multiple of the tile width.
+
+// Pure SSSE3 register-blocked GEMM (32B tile = 8 XMM accumulators, zero AVX).
+#define SSSE3_BATCH_DST(cOff, acc0, acc1) \
+	MOVBLZX cOff(AX), DX;       \
+	SHLQ    $5, DX;             \
+	MOVOU   (BX)(DX*1), X5;     \
+	MOVOU   16(BX)(DX*1), X6;   \
+	MOVO    X5, X7;             \
+	PSHUFB  X1, X7;             \
+	PSHUFB  X3, X5;             \
+	PXOR    X7, acc0;           \
+	PXOR    X5, acc1;           \
+	MOVO    X6, X7;             \
+	PSHUFB  X2, X7;             \
+	PSHUFB  X4, X6;             \
+	PXOR    X7, acc0;           \
+	PXOR    X6, acc1
+
+// func mulAdd4BatchSSSE3(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
+// rowBytes is a positive multiple of 32, k > 0.
+TEXT ·mulAdd4BatchSSSE3(SB), NOSPLIT, $0-72
+	MOVQ  d0+0(FP), R8
+	MOVQ  d1+8(FP), R9
+	MOVQ  d2+16(FP), R10
+	MOVQ  d3+24(FP), R11
+	MOVQ  srcBase+32(FP), R12
+	MOVQ  srcStride+40(FP), R13
+	MOVQ  k+48(FP), R14
+	MOVQ  rowBytes+56(FP), DI
+	MOVQ  coeffs+64(FP), R15
+	LEAQ  ·nibbles(SB), BX
+	MOVOU nibbleMask<>(SB), X0
+
+sb_outer:
+	MOVOU (R8), X8
+	MOVOU 16(R8), X9
+	MOVOU (R9), X10
+	MOVOU 16(R9), X11
+	MOVOU (R10), X12
+	MOVOU 16(R10), X13
+	MOVOU (R11), X14
+	MOVOU 16(R11), X15
+	MOVQ  R12, SI
+	MOVQ  R15, AX
+	MOVQ  R14, CX
+
+sb_inner:
+	MOVOU (SI), X1
+	MOVOU 16(SI), X3
+	MOVO  X1, X2
+	MOVO  X3, X4
+	PSRLW $4, X2
+	PSRLW $4, X4
+	PAND  X0, X1
+	PAND  X0, X2
+	PAND  X0, X3
+	PAND  X0, X4
+	SSSE3_BATCH_DST(0, X8, X9)
+	SSSE3_BATCH_DST(1, X10, X11)
+	SSSE3_BATCH_DST(2, X12, X13)
+	SSSE3_BATCH_DST(3, X14, X15)
+	ADDQ  R13, SI
+	ADDQ  $4, AX
+	DECQ  CX
+	JNZ   sb_inner
+
+	MOVOU X8, (R8)
+	MOVOU X9, 16(R8)
+	MOVOU X10, (R9)
+	MOVOU X11, 16(R9)
+	MOVOU X12, (R10)
+	MOVOU X13, 16(R10)
+	MOVOU X14, (R11)
+	MOVOU X15, 16(R11)
+	ADDQ  $32, R8
+	ADDQ  $32, R9
+	ADDQ  $32, R10
+	ADDQ  $32, R11
+	ADDQ  $32, R12
+	SUBQ  $32, DI
+	JNZ   sb_outer
+	RET
+
+// Pure VEX.128 register-blocked GEMM (32B tile = 8 XMM accumulators, zero MOVO, zero YMM).
+#define AVX128_BATCH_DST(cOff, acc0, acc1) \
+	MOVBLZX cOff(AX), DX;      \
+	SHLQ    $5, DX;            \
+	VMOVDQU (BX)(DX*1), X5;    \
+	VMOVDQU 16(BX)(DX*1), X6;  \
+	VPSHUFB X1, X5, X7;        \
+	VPSHUFB X3, X5, X5;        \
+	VPXOR   X7, acc0, acc0;    \
+	VPXOR   X5, acc1, acc1;    \
+	VPSHUFB X2, X6, X7;        \
+	VPSHUFB X4, X6, X6;        \
+	VPXOR   X7, acc0, acc0;    \
+	VPXOR   X6, acc1, acc1
+
+// func mulAdd4BatchAVX128(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
+// rowBytes is a positive multiple of 32, k > 0.
+TEXT ·mulAdd4BatchAVX128(SB), NOSPLIT, $0-72
+	MOVQ    d0+0(FP), R8
+	MOVQ    d1+8(FP), R9
+	MOVQ    d2+16(FP), R10
+	MOVQ    d3+24(FP), R11
+	MOVQ    srcBase+32(FP), R12
+	MOVQ    srcStride+40(FP), R13
+	MOVQ    k+48(FP), R14
+	MOVQ    rowBytes+56(FP), DI
+	MOVQ    coeffs+64(FP), R15
+	LEAQ    ·nibbles(SB), BX
+	VMOVDQU nibbleMask<>(SB), X0
+
+xb_outer:
+	VMOVDQU (R8), X8
+	VMOVDQU 16(R8), X9
+	VMOVDQU (R9), X10
+	VMOVDQU 16(R9), X11
+	VMOVDQU (R10), X12
+	VMOVDQU 16(R10), X13
+	VMOVDQU (R11), X14
+	VMOVDQU 16(R11), X15
+	MOVQ    R12, SI
+	MOVQ    R15, AX
+	MOVQ    R14, CX
+
+xb_inner:
+	VMOVDQU (SI), X1
+	VMOVDQU 16(SI), X3
+	VPSRLW  $4, X1, X2
+	VPSRLW  $4, X3, X4
+	VPAND   X0, X1, X1
+	VPAND   X0, X2, X2
+	VPAND   X0, X3, X3
+	VPAND   X0, X4, X4
+	AVX128_BATCH_DST(0, X8, X9)
+	AVX128_BATCH_DST(1, X10, X11)
+	AVX128_BATCH_DST(2, X12, X13)
+	AVX128_BATCH_DST(3, X14, X15)
+	ADDQ    R13, SI
+	ADDQ    $4, AX
+	DECQ    CX
+	JNZ     xb_inner
+
+	VMOVDQU X8, (R8)
+	VMOVDQU X9, 16(R8)
+	VMOVDQU X10, (R9)
+	VMOVDQU X11, 16(R9)
+	VMOVDQU X12, (R10)
+	VMOVDQU X13, 16(R10)
+	VMOVDQU X14, (R11)
+	VMOVDQU X15, 16(R11)
+	ADDQ    $32, R8
+	ADDQ    $32, R9
+	ADDQ    $32, R10
+	ADDQ    $32, R11
+	ADDQ    $32, R12
+	SUBQ    $32, DI
+	JNZ     xb_outer
+	RET
+
+// Pure VEX AVX2 register-blocked GEMM (64B tile = 8 YMM accumulators, ONE VZEROUPPER).
+#define AVX2_BATCH_DST(cOff, acc0, acc1) \
+	MOVBLZX        cOff(AX), DX;        \
+	SHLQ           $5, DX;              \
+	VBROADCASTI128 (BX)(DX*1), Y5;      \
+	VBROADCASTI128 16(BX)(DX*1), Y6;    \
+	VPSHUFB        Y1, Y5, Y7;          \
+	VPSHUFB        Y3, Y5, Y5;          \
+	VPXOR          Y7, acc0, acc0;      \
+	VPXOR          Y5, acc1, acc1;      \
+	VPSHUFB        Y2, Y6, Y7;          \
+	VPSHUFB        Y4, Y6, Y6;          \
+	VPXOR          Y7, acc0, acc0;      \
+	VPXOR          Y6, acc1, acc1
+
+// func mulAdd4BatchAVX2(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
+// rowBytes is a positive multiple of 64, k > 0.
+TEXT ·mulAdd4BatchAVX2(SB), NOSPLIT, $0-72
+	MOVQ           d0+0(FP), R8
+	MOVQ           d1+8(FP), R9
+	MOVQ           d2+16(FP), R10
+	MOVQ           d3+24(FP), R11
+	MOVQ           srcBase+32(FP), R12
+	MOVQ           srcStride+40(FP), R13
+	MOVQ           k+48(FP), R14
+	MOVQ           rowBytes+56(FP), DI
+	MOVQ           coeffs+64(FP), R15
+	LEAQ           ·nibbles(SB), BX
+	VBROADCASTI128 nibbleMask<>(SB), Y0
+
+ab_outer:
+	VMOVDQU (R8), Y8
+	VMOVDQU 32(R8), Y9
+	VMOVDQU (R9), Y10
+	VMOVDQU 32(R9), Y11
+	VMOVDQU (R10), Y12
+	VMOVDQU 32(R10), Y13
+	VMOVDQU (R11), Y14
+	VMOVDQU 32(R11), Y15
+	MOVQ    R12, SI
+	MOVQ    R15, AX
+	MOVQ    R14, CX
+
+ab_inner:
+	VMOVDQU (SI), Y1
+	VMOVDQU 32(SI), Y3
+	VPSRLW  $4, Y1, Y2
+	VPSRLW  $4, Y3, Y4
+	VPAND   Y0, Y1, Y1
+	VPAND   Y0, Y2, Y2
+	VPAND   Y0, Y3, Y3
+	VPAND   Y0, Y4, Y4
+	AVX2_BATCH_DST(0, Y8, Y9)
+	AVX2_BATCH_DST(1, Y10, Y11)
+	AVX2_BATCH_DST(2, Y12, Y13)
+	AVX2_BATCH_DST(3, Y14, Y15)
+	ADDQ    R13, SI
+	ADDQ    $4, AX
+	DECQ    CX
+	JNZ     ab_inner
+
+	VMOVDQU Y8, (R8)
+	VMOVDQU Y9, 32(R8)
+	VMOVDQU Y10, (R9)
+	VMOVDQU Y11, 32(R9)
+	VMOVDQU Y12, (R10)
+	VMOVDQU Y13, 32(R10)
+	VMOVDQU Y14, (R11)
+	VMOVDQU Y15, 32(R11)
+	ADDQ    $64, R8
+	ADDQ    $64, R9
+	ADDQ    $64, R10
+	ADDQ    $64, R11
+	ADDQ    $64, R12
+	SUBQ    $64, DI
+	JNZ     ab_outer
+	VZEROUPPER
+	RET
+
+// Pure VEX GFNI register-blocked GEMM (64B tile = 8 YMM accumulators, ONE VZEROUPPER).
+#define GFNI_BATCH_DST(cOff, mReg, acc0, acc1) \
+	MOVBLZX        cOff(AX), DX;         \
+	VPBROADCASTQ   (BX)(DX*8), mReg;     \
+	VGF2P8AFFINEQB $0, mReg, Y0, Y6;     \
+	VGF2P8AFFINEQB $0, mReg, Y1, mReg;   \
+	VPXOR          Y6, acc0, acc0;       \
+	VPXOR          mReg, acc1, acc1
+
+// func mulAdd4BatchGFNI(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
+// rowBytes is a positive multiple of 64, k > 0.
+TEXT ·mulAdd4BatchGFNI(SB), NOSPLIT, $0-72
+	MOVQ d0+0(FP), R8
+	MOVQ d1+8(FP), R9
+	MOVQ d2+16(FP), R10
+	MOVQ d3+24(FP), R11
+	MOVQ srcBase+32(FP), R12
+	MOVQ srcStride+40(FP), R13
+	MOVQ k+48(FP), R14
+	MOVQ rowBytes+56(FP), DI
+	MOVQ coeffs+64(FP), R15
+	LEAQ ·affine(SB), BX
+
+gb_outer:
+	VMOVDQU (R8), Y8
+	VMOVDQU 32(R8), Y9
+	VMOVDQU (R9), Y10
+	VMOVDQU 32(R9), Y11
+	VMOVDQU (R10), Y12
+	VMOVDQU 32(R10), Y13
+	VMOVDQU (R11), Y14
+	VMOVDQU 32(R11), Y15
+	MOVQ    R12, SI
+	MOVQ    R15, AX
+	MOVQ    R14, CX
+
+gb_inner:
+	VMOVDQU (SI), Y0
+	VMOVDQU 32(SI), Y1
+	GFNI_BATCH_DST(0, Y2, Y8, Y9)
+	GFNI_BATCH_DST(1, Y3, Y10, Y11)
+	GFNI_BATCH_DST(2, Y4, Y12, Y13)
+	GFNI_BATCH_DST(3, Y5, Y14, Y15)
+	ADDQ    R13, SI
+	ADDQ    $4, AX
+	DECQ    CX
+	JNZ     gb_inner
+
+	VMOVDQU Y8, (R8)
+	VMOVDQU Y9, 32(R8)
+	VMOVDQU Y10, (R9)
+	VMOVDQU Y11, 32(R9)
+	VMOVDQU Y12, (R10)
+	VMOVDQU Y13, 32(R10)
+	VMOVDQU Y14, (R11)
+	VMOVDQU Y15, 32(R11)
+	ADDQ    $64, R8
+	ADDQ    $64, R9
+	ADDQ    $64, R10
+	ADDQ    $64, R11
+	ADDQ    $64, R12
+	SUBQ    $64, DI
+	JNZ     gb_outer
+	VZEROUPPER
+	RET
+
+// Pure EVEX GFNI-512 register-blocked GEMM (128B tile = 8 ZMM accumulators + 64B tail tile, ONE VZEROUPPER).
+#define GFNI512_BATCH128_DST(cOff, mReg, acc0, acc1) \
+	MOVBLZX        cOff(AX), DX;         \
+	VPBROADCASTQ   (BX)(DX*8), mReg;     \
+	VGF2P8AFFINEQB $0, mReg, Z0, Z6;     \
+	VGF2P8AFFINEQB $0, mReg, Z1, mReg;   \
+	VPXORQ         Z6, acc0, acc0;       \
+	VPXORQ         mReg, acc1, acc1
+
+#define GFNI512_BATCH64_DST(cOff, mReg, acc) \
+	MOVBLZX        cOff(AX), DX;         \
+	VPBROADCASTQ   (BX)(DX*8), mReg;     \
+	VGF2P8AFFINEQB $0, mReg, Z0, mReg;   \
+	VPXORQ         mReg, acc, acc
+
+// func mulAdd4BatchGFNI512(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
+// rowBytes is a positive multiple of 64, k > 0.
+TEXT ·mulAdd4BatchGFNI512(SB), NOSPLIT, $0-72
+	MOVQ d0+0(FP), R8
+	MOVQ d1+8(FP), R9
+	MOVQ d2+16(FP), R10
+	MOVQ d3+24(FP), R11
+	MOVQ srcBase+32(FP), R12
+	MOVQ srcStride+40(FP), R13
+	MOVQ k+48(FP), R14
+	MOVQ rowBytes+56(FP), DI
+	MOVQ coeffs+64(FP), R15
+	LEAQ ·affine(SB), BX
+	CMPQ DI, $128
+	JB   wb64_check
+
+wb128_outer:
+	VMOVDQU64 (R8), Z8
+	VMOVDQU64 64(R8), Z9
+	VMOVDQU64 (R9), Z10
+	VMOVDQU64 64(R9), Z11
+	VMOVDQU64 (R10), Z12
+	VMOVDQU64 64(R10), Z13
+	VMOVDQU64 (R11), Z14
+	VMOVDQU64 64(R11), Z15
+	MOVQ      R12, SI
+	MOVQ      R15, AX
+	MOVQ      R14, CX
+
+wb128_inner:
+	VMOVDQU64 (SI), Z0
+	VMOVDQU64 64(SI), Z1
+	GFNI512_BATCH128_DST(0, Z2, Z8, Z9)
+	GFNI512_BATCH128_DST(1, Z3, Z10, Z11)
+	GFNI512_BATCH128_DST(2, Z4, Z12, Z13)
+	GFNI512_BATCH128_DST(3, Z5, Z14, Z15)
+	ADDQ      R13, SI
+	ADDQ      $4, AX
+	DECQ      CX
+	JNZ       wb128_inner
+
+	VMOVDQU64 Z8, (R8)
+	VMOVDQU64 Z9, 64(R8)
+	VMOVDQU64 Z10, (R9)
+	VMOVDQU64 Z11, 64(R9)
+	VMOVDQU64 Z12, (R10)
+	VMOVDQU64 Z13, 64(R10)
+	VMOVDQU64 Z14, (R11)
+	VMOVDQU64 Z15, 64(R11)
+	ADDQ      $128, R8
+	ADDQ      $128, R9
+	ADDQ      $128, R10
+	ADDQ      $128, R11
+	ADDQ      $128, R12
+	SUBQ      $128, DI
+	CMPQ      DI, $128
+	JAE       wb128_outer
+
+wb64_check:
+	TESTQ     DI, DI
+	JZ        wb_done
+	VMOVDQU64 (R8), Z8
+	VMOVDQU64 (R9), Z9
+	VMOVDQU64 (R10), Z10
+	VMOVDQU64 (R11), Z11
+	MOVQ      R12, SI
+	MOVQ      R15, AX
+	MOVQ      R14, CX
+
+wb64_inner:
+	VMOVDQU64 (SI), Z0
+	GFNI512_BATCH64_DST(0, Z1, Z8)
+	GFNI512_BATCH64_DST(1, Z2, Z9)
+	GFNI512_BATCH64_DST(2, Z3, Z10)
+	GFNI512_BATCH64_DST(3, Z4, Z11)
+	ADDQ      R13, SI
+	ADDQ      $4, AX
+	DECQ      CX
+	JNZ       wb64_inner
+
+	VMOVDQU64 Z8, (R8)
+	VMOVDQU64 Z9, (R9)
+	VMOVDQU64 Z10, (R10)
+	VMOVDQU64 Z11, (R11)
+
+wb_done:
+	VZEROUPPER
+	RET
