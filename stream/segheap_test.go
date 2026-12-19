@@ -62,7 +62,7 @@ func TestKeepSegmentHeap(t *testing.T) {
 	// 3. writeOffLocked clears both segs and segSeen.
 	s3 := newStream(c2, 4, "x:1", false)
 	for i := 1; i <= 25; i++ {
-		s3.keepSegment(uint64(i*100), make([]byte, 100))
+		s3.keepSegment(uint64(i*100), make([]byte, 100), false)
 	}
 	s3.mu.Lock()
 	s3.writeOffLocked()
@@ -119,7 +119,7 @@ func BenchmarkKeepSegment(b *testing.B) {
 			for it := 0; it < b.N; it++ {
 				var s Stream
 				for _, off := range offs {
-					s.keepSegment(off, pkt)
+					s.keepSegment(off, pkt, false)
 				}
 				for len(s.segs) > 0 {
 					_ = s.popSegment()

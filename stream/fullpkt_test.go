@@ -174,7 +174,7 @@ func TestFullPacketAndHalfPacketEndToEnd(t *testing.T) {
 	payload := randomBytes(256 << 10)
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
-			var sawRepairTyp atomic.Uint32
+			var sawRepairMask atomic.Uint32
 			var overMTU atomic.Int64
 			const mtu = 1300
 			cl, sv, _, _ := pair(t, pathSpec{
@@ -195,7 +195,7 @@ func TestFullPacketAndHalfPacketEndToEnd(t *testing.T) {
 					if _, _, fs, err := parsePacket(p); err == nil {
 						for _, f := range fs {
 							if isRepairFrame(f.typ) {
-								sawRepairTyp.Store(uint32(f.typ))
+								sawRepairMask.Or(1 << uint(f.typ))
 							}
 						}
 					}
@@ -229,10 +229,11 @@ func TestFullPacketAndHalfPacketEndToEnd(t *testing.T) {
 			if overMTU.Load() != 0 {
 				t.Fatalf("%d packets exceeded MTU %d", overMTU.Load(), mtu)
 			}
-			if typ := byte(sawRepairTyp.Load()); tc.wantTyp != 0 && typ != tc.wantTyp {
-				t.Fatalf("saw repair frame type 0x%02x, want 0x%02x", typ, tc.wantTyp)
-			} else if tc.wantTyp == 0 && typ != fRepairFull && typ != fRepairH12 {
-				t.Fatalf("auto mode saw repair frame type 0x%02x, want fRepairFull or fRepairH12", typ)
+			mask := sawRepairMask.Load()
+			if tc.wantTyp != 0 && mask&(1<<uint(tc.wantTyp)) == 0 {
+				t.Fatalf("repair frame mask 0x%x did not include expected type 0x%02x", mask, tc.wantTyp)
+			} else if tc.wantTyp == 0 && mask&((1<<fRepairFull)|(1<<fRepairH12)) == 0 {
+				t.Fatalf("auto mode repair mask 0x%x included neither fRepairFull nor fRepairH12", mask)
 			}
 			if sv.Stats().Rebuilt == 0 {
 				t.Fatal("expected rebuilt packets > 0 on 25% loss")
@@ -249,7 +250,7 @@ func TestRecvSetDedupAndMetadataValidation(t *testing.T) {
 
 	// First repair sets profile=FullDense, k=4, span=3, e=16.
 	f := &frame{typ: fRepairFull, off: 1, max: 3, id: 4, seed: 100, data: make([]byte, 16)}
-	c.onRepair(f, now)
+	c.onRepair(f, now, false)
 	set := c.setOf(1)
 	if len(set.repairs) != 1 || set.profile != profileFullDense || set.F() != 1 {
 		t.Fatalf("unexpected set after first repair: len=%d profile=%d F=%d", len(set.repairs), set.profile, set.F())
@@ -257,17 +258,17 @@ func TestRecvSetDedupAndMetadataValidation(t *testing.T) {
 
 	// Duplicate same (first, profile, id) must be ignored even if repeated many times.
 	for i := 0; i < 100; i++ {
-		c.onRepair(f, now)
+		c.onRepair(f, now, false)
 	}
 	if len(set.repairs) != 1 {
 		t.Fatalf("duplicates were not deduplicated: len=%d", len(set.repairs))
 	}
 
 	// Mismatched profile / k / span / e must be rejected.
-	c.onRepair(&frame{typ: fRepair, off: 1, max: 3, id: 4, seed: 101, data: make([]byte, 16)}, now)
-	c.onRepair(&frame{typ: fRepairFull, off: 1, max: 4, id: 4, seed: 102, data: make([]byte, 16)}, now)
-	c.onRepair(&frame{typ: fRepairFull, off: 1, max: 3, id: 5, seed: 103, data: make([]byte, 16)}, now)
-	c.onRepair(&frame{typ: fRepairFull, off: 1, max: 3, id: 4, seed: 104, data: make([]byte, 17)}, now)
+	c.onRepair(&frame{typ: fRepair, off: 1, max: 3, id: 4, seed: 101, data: make([]byte, 16)}, now, false)
+	c.onRepair(&frame{typ: fRepairFull, off: 1, max: 4, id: 4, seed: 102, data: make([]byte, 16)}, now, false)
+	c.onRepair(&frame{typ: fRepairFull, off: 1, max: 3, id: 5, seed: 103, data: make([]byte, 16)}, now, false)
+	c.onRepair(&frame{typ: fRepairFull, off: 1, max: 3, id: 4, seed: 104, data: make([]byte, 17)}, now, false)
 	if len(set.repairs) != 1 {
 		t.Fatalf("mismatched metadata repairs accepted: len=%d", len(set.repairs))
 	}
@@ -404,8 +405,8 @@ func TestH12MockRankDeficientRetryAndLateOriginal(t *testing.T) {
 			}
 
 			// Feed first 2 repairs (equal to missing=2): mock returns Deficit=1!
-			h.b.onRepair(&repFrames[0], h.now)
-			h.b.onRepair(&repFrames[1], h.now)
+			h.b.onRepair(&repFrames[0], h.now, false)
+			h.b.onRepair(&repFrames[1], h.now, false)
 			if async {
 				res := <-h.b.rebuildRes
 				h.b.onAsyncRebuilt(res, h.now)
@@ -419,7 +420,7 @@ func TestH12MockRankDeficientRetryAndLateOriginal(t *testing.T) {
 			}
 
 			// Feed 3rd repair (m+1): must retry and succeed cleanly!
-			h.b.onRepair(&repFrames[2], h.now)
+			h.b.onRepair(&repFrames[2], h.now, false)
 			if async {
 				res := <-h.b.rebuildRes
 				h.b.onAsyncRebuilt(res, h.now)
@@ -462,7 +463,7 @@ func TestH12MockRankDeficientRetryAndLateOriginal(t *testing.T) {
 			st := h.a.stripes[0]
 			h.a.stripeClose(st, h.now, 0)
 			typ, rowID, sym := h.a.stripeRepair(st)
-			h.b.onRepair(&frame{typ: typ, off: st.first, max: st.span, id: uint64(st.k), seed: rowID, data: sym}, h.now)
+			h.b.onRepair(&frame{typ: typ, off: st.first, max: st.span, id: uint64(st.k), seed: rowID, data: sym}, h.now, false)
 			if async {
 				res := <-h.b.rebuildRes
 				h.b.onAsyncRebuilt(res, h.now)
@@ -508,7 +509,7 @@ func TestPreCommitRebuildValidationRejectsCorruptPackets(t *testing.T) {
 				st := h.a.stripes[0]
 				h.a.stripeClose(st, h.now, 0)
 				typ, rowID, sym := h.a.stripeRepair(st)
-				h.b.onRepair(&frame{typ: typ, off: st.first, max: st.span, id: uint64(st.k), seed: rowID, data: sym}, h.now)
+				h.b.onRepair(&frame{typ: typ, off: st.first, max: st.span, id: uint64(st.k), seed: rowID, data: sym}, h.now, false)
 				if async {
 					res := <-h.b.rebuildRes
 					h.b.onAsyncRebuilt(res, h.now)

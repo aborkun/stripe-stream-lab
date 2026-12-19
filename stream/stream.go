@@ -450,15 +450,26 @@ func (s *Stream) segSeenCheckOrPut(off uint64, n int) bool {
 	}
 }
 
-// keepSegment keeps a copy of data at off in a min-heap ordered by offset:
-// duplicate offsets keep only strictly longer copies.
-func (s *Stream) keepSegment(off uint64, data []byte) {
-	const tableThreshold = 16
+// keepSegment keeps data at off in a min-heap ordered by offset: duplicate
+// offsets keep only strictly longer copies. When copyData is false and data is
+// large enough (>= 256 B) not to pin a packet for a tiny fragment, data is
+// borrowed directly from the immutable received packet without copying.
+func (s *Stream) keepSegment(off uint64, data []byte, copyData bool) {
+	const (
+		tableThreshold   = 16
+		borrowMinBytes   = 256
+	)
+	storeBytes := func(d []byte) []byte {
+		if !copyData && len(d) >= borrowMinBytes {
+			return d
+		}
+		return append([]byte(nil), d...)
+	}
 	if len(s.segSeen) == 0 {
 		for i := range s.segs {
 			if s.segs[i].off == off {
 				if len(s.segs[i].b) < len(data) {
-					s.segs[i].b = append([]byte(nil), data...)
+					s.segs[i].b = storeBytes(data)
 				}
 				return
 			}
@@ -478,7 +489,7 @@ func (s *Stream) keepSegment(off uint64, data []byte) {
 			return
 		}
 	}
-	sg := segment{off, append([]byte(nil), data...)}
+	sg := segment{off, storeBytes(data)}
 	i := len(s.segs)
 	s.segs = append(s.segs, sg)
 	for i > 0 {

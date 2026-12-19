@@ -539,7 +539,7 @@ func (c *Conn) codecFor(p stripeProfile) stripeCodec {
 
 // stripeAdd puts a packet just built, b, in the stripe stripeFor gave for
 // it, opening one if there was none.
-func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must, forceHalf bool) {
+func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, tb *txBuf, must, forceHalf bool) {
 	if s == nil {
 		prof, frozen := c.initialStripeProfile(forceHalf)
 		s = &stripe{first: p.pn, profile: prof, symPerPkt: prof.symPerPkt(), profileFrozen: frozen}
@@ -548,7 +548,7 @@ func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must, forceHalf boo
 		c.live++
 	}
 	c.lastMember = p.pn
-	p.st, p.b, p.must = s, b, must
+	p.st, p.b, p.txBuf, p.must = s, b, tb, must
 	s.members = append(s.members, p)
 	s.k = len(s.members)
 	s.span = p.pn - s.first
@@ -772,6 +772,7 @@ func (c *Conn) stripeDone(s *stripe) {
 				c.doneRepBytes += p.size
 				if p.pn > c.far.largest {
 					c.doneRepAbove += p.size
+					p.inDoneAbove = true
 					c.doneAbove = append(c.doneAbove, p)
 				}
 			}
@@ -779,6 +780,14 @@ func (c *Conn) stripeDone(s *stripe) {
 	}
 	for _, p := range s.members {
 		p.b = nil
+		if p.txBuf != nil {
+			c.putTxBuf(p.txBuf)
+			p.txBuf = nil
+		}
+		c.tryRecyclePacket(p)
+	}
+	for _, p := range s.reps {
+		c.tryRecyclePacket(p)
 	}
 	if s.enc != nil {
 		s.enc.Release()
@@ -854,7 +863,11 @@ func (c *Conn) ensureStripeEncoder(s *stripe) {
 		return
 	}
 	c.freezeStripeProfile(s)
-	src := make([][]byte, len(s.members))
+	n := len(s.members)
+	if cap(c.encSrc) < n {
+		c.encSrc = make([][]byte, n)
+	}
+	src := c.encSrc[:n]
 	for i, p := range s.members {
 		src[i] = p.b
 	}
@@ -868,9 +881,14 @@ func (c *Conn) ensureStripeEncoder(s *stripe) {
 			enc, _ = fullDenseCodec{}.NewEncoder(s.first, src)
 		}
 	}
+	clear(src)
 	s.enc = enc
 	for _, p := range s.members {
 		p.b = nil // the encoder holds its own copy now
+		if p.txBuf != nil {
+			c.putTxBuf(p.txBuf)
+			p.txBuf = nil
+		}
 	}
 	c.repaired++
 }
@@ -921,17 +939,35 @@ func (c *Conn) appendStripeRepair(b []byte, s *stripe) ([]byte, byte) {
 	return b, typ
 }
 
-// releaseStripeResources frees pooled encoder slabs and any unread async
-// decode results when Conn.run exits.
+// releaseStripeResources frees pooled encoder slabs, packet buffers, and any
+// unread async decode results when Conn.run exits.
 func (c *Conn) releaseStripeResources() {
 	for i, s := range c.stripes {
-		if s != nil && s.enc != nil {
-			s.enc.Release()
-			s.enc = nil
+		if s != nil {
+			for _, p := range s.members {
+				p.b = nil
+				p.txBuf = nil
+			}
+			if s.enc != nil {
+				s.enc.Release()
+				s.enc = nil
+			}
 		}
 		c.stripes[i] = nil
 	}
 	c.stripes = nil
+	clear(c.outq)
+	c.outq = nil
+	clear(c.outqBufs)
+	c.outqBufs = nil
+	clear(c.txBufFree)
+	c.txBufFree = nil
+	clear(c.pktFree)
+	c.pktFree = nil
+	clear(c.streamSnap)
+	c.streamSnap = nil
+	clear(c.encSrc)
+	c.encSrc = nil
 	if c.rebuildRes != nil {
 		for {
 			select {
@@ -1457,8 +1493,10 @@ func (c *Conn) findSet(first uint64) (int, bool) {
 	return i, false
 }
 
-// onRepair takes a repair symbol and rebuilds what it can.
-func (c *Conn) onRepair(f *frame, now time.Time) {
+// onRepair takes a repair symbol and rebuilds what it can. When copyData is
+// false and f.data fills nearly all of its backing packet buffer, f.data is
+// kept directly without copying.
+func (c *Conn) onRepair(f *frame, now time.Time, copyData bool) {
 	prof, ok := profileForFrame(f.typ)
 	if !ok {
 		return
@@ -1495,7 +1533,11 @@ func (c *Conn) onRepair(f *frame, now time.Time) {
 	if len(set.repairs) >= set.F()*k+16 {
 		return
 	}
-	set.repairs = append(set.repairs, recvRepair{id: f.seed, coded: append([]byte(nil), f.data...)})
+	coded := f.data
+	if copyData || cap(f.data)-len(f.data) > 256 {
+		coded = append([]byte(nil), f.data...)
+	}
+	set.repairs = append(set.repairs, recvRepair{id: f.seed, coded: coded})
 	c.setTry(set, now)
 }
 

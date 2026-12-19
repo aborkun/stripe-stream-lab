@@ -247,6 +247,11 @@ type Conn struct {
 	trace        [24]string // the latest notable events, for Dump
 	traceN       int
 	outq         [][]byte  // packets built and waiting for SendBatch
+	outqBufs     []*txBuf  // pooled txBufs aligned 1:1 with outq (nil entries for non-pooled)
+	txBufFree    []*txBuf  // Conn.run-owned free list of outgoing packet buffers
+	pktFree      []*sentPacket // Conn.run-owned free list of settled sentPacket structs
+	streamSnap   []*Stream // Conn.run-owned reusable snapshot for fill and queueWindowUpdates
+	encSrc       [][]byte  // Conn.run-owned reusable slice for ensureStripeEncoder
 	headLen      int       // the bytes of the packet being built that every packet begins with
 	sendErrAt    time.Time // when a failed Send was last logged
 	sendErrCount int
@@ -340,6 +345,65 @@ type ctrlFrame struct {
 	code byte
 }
 
+// txBuf is a Conn.run-owned pooled outgoing packet buffer. refs tracks active
+// holders: 1 for outq until SendBatch returns, plus 1 while a stripe retains
+// its ownPart before encoding or stripeDone.
+type txBuf struct {
+	b    []byte
+	refs uint8
+}
+
+func (c *Conn) getTxBuf(minCap int) *txBuf {
+	if n := len(c.txBufFree); n > 0 {
+		tb := c.txBufFree[n-1]
+		c.txBufFree[n-1] = nil
+		c.txBufFree = c.txBufFree[:n-1]
+		if cap(tb.b) < minCap {
+			tb.b = make([]byte, 0, minCap)
+		} else {
+			tb.b = tb.b[:0]
+		}
+		tb.refs = 0
+		return tb
+	}
+	return &txBuf{b: make([]byte, 0, minCap)}
+}
+
+func (c *Conn) putTxBuf(tb *txBuf) {
+	if tb == nil || tb.refs == 0 {
+		return
+	}
+	tb.refs--
+	if tb.refs == 0 {
+		if len(c.txBufFree) < 1024 {
+			tb.b = tb.b[:0]
+			c.txBufFree = append(c.txBufFree, tb)
+		} else {
+			tb.b = nil
+		}
+	}
+}
+
+func (c *Conn) allocSentPacket() *sentPacket {
+	if n := len(c.pktFree); n > 0 {
+		p := c.pktFree[n-1]
+		c.pktFree[n-1] = nil
+		c.pktFree = c.pktFree[:n-1]
+		return p
+	}
+	return &sentPacket{}
+}
+
+func (c *Conn) tryRecyclePacket(p *sentPacket) {
+	if p == nil || !p.settled || p.inDoneAbove || (p.st != nil && !p.st.done) || p.txBuf != nil {
+		return
+	}
+	*p = sentPacket{}
+	if len(c.pktFree) < 2048 {
+		c.pktFree = append(c.pktFree, p)
+	}
+}
+
 // sentPacket is a packet that asks for an acknowledgement, and what became
 // of it.
 type sentPacket struct {
@@ -349,20 +413,22 @@ type sentPacket struct {
 	frames       []sentFrame
 	inlineFrames [2]sentFrame
 	delivered    uint64
-	deliveredAt time.Time
-	firstSentAt time.Time
-	appLimited  bool
-	phase       uint8 // the congestion controller's, when it was sent
-	cycle       uint8 // and its gain cycle (bbr.cycleID)
+	deliveredAt  time.Time
+	firstSentAt  time.Time
+	appLimited   bool
+	phase        uint8 // the congestion controller's, when it was sent
+	cycle        uint8 // and its gain cycle (bbr.cycleID)
 
-	mark    uint64  // the watermark it carried
-	st      *stripe // the stripe it is of, or is a repair of
-	repair  bool    // a repair of st
-	b       []byte  // the packet as it went, until st has it laid out for coding or is whole
-	must    bool    // something in it has to arrive
-	in      bool    // the far end has it: below the number nothing is missing under, or its stripe is whole
-	settled bool    // removed from c.unacked by settle
-	doneRep bool    // repair of a stripe already marked done while still in c.unacked
+	mark        uint64  // the watermark it carried
+	st          *stripe // the stripe it is of, or is a repair of
+	repair      bool    // a repair of st
+	b           []byte  // the packet as it went, until st has it laid out for coding or is whole
+	txBuf       *txBuf  // pooled backing buffer for b when SendBatch is used
+	must        bool    // something in it has to arrive
+	in          bool    // the far end has it: below the number nothing is missing under, or its stripe is whole
+	settled     bool    // removed from c.unacked by settle
+	doneRep     bool    // repair of a stripe already marked done while still in c.unacked
+	inDoneAbove bool    // currently referenced by c.doneAbove
 }
 
 type sentFrame struct {
@@ -731,7 +797,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	for nr < len(frames) && isReport(frames[nr].typ) {
 		nr++
 	}
-	c.onFrames(frames[:nr], now)
+	c.onFrames(frames[:nr], now, false)
 	if frames = frames[nr:]; pn == 0 {
 		return
 	}
@@ -800,7 +866,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	if dup {
 		return
 	}
-	c.onFrames(frames, now)
+	c.onFrames(frames, now, false)
 	if isMember && len(c.sets) > 0 {
 		c.setsOnData(of, now)
 	}
@@ -819,6 +885,8 @@ func memberOf(pn uint64, frames []frame) (first uint64, index int) {
 
 // onRebuilt takes a packet rebuilt from repairs. It has reached this end,
 // but the path lost it: it is not acknowledged as one that arrived.
+// b may alias pooled FEC decoder memory that will be released when onRebuilt
+// returns, so onFrames copies any retained slices (copyData=true).
 func (c *Conn) onRebuilt(b []byte, now time.Time) {
 	var frameBuf [8]frame
 	pn, _, frames, err := parsePacketInto(b, frameBuf[:0], nil)
@@ -826,11 +894,12 @@ func (c *Conn) onRebuilt(b []byte, now time.Time) {
 		return
 	}
 	c.rebuilt++
-	c.onFrames(frames, now)
+	c.onFrames(frames, now, true)
 }
 
-// onFrames acts on a packet's frames.
-func (c *Conn) onFrames(frames []frame, now time.Time) {
+// onFrames acts on a packet's frames. copyData is true when frame data aliases
+// temporary decoder memory that must be copied before retention.
+func (c *Conn) onFrames(frames []frame, now time.Time, copyData bool) {
 	for i := range frames {
 		f := &frames[i]
 		switch f.typ {
@@ -844,7 +913,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 				c.told = lossShare{share: float64(f.off) / float64(f.max), seen: int(min(f.max, lossSpan))}
 			}
 		case fRepair, fRepairFull, fRepairH12:
-			c.onRepair(f, now)
+			c.onRepair(f, now, copyData)
 		case fDatagram:
 			if s := c.peerStream(f.id); s != nil {
 				if s.pushDatagram(append([]byte(nil), f.data...)) {
@@ -860,7 +929,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 			}
 		case fStream:
 			if s := c.peerStream(f.id); s != nil {
-				c.onStreamData(s, f.off, f.data, f.fin)
+				c.onStreamDataCopy(s, f.off, f.data, f.fin, copyData)
 			} else {
 				c.lateData(f.id, f.off+uint64(len(f.data)))
 			}
@@ -962,6 +1031,10 @@ func (c *Conn) peerStream(id uint64) *Stream {
 }
 
 func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
+	c.onStreamDataCopy(s, off, data, fin, false)
+}
+
+func (c *Conn) onStreamDataCopy(s *Stream, off uint64, data []byte, fin, copyData bool) {
 	end := off + uint64(len(data))
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1001,7 +1074,7 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	}
 	if end > s.recvNext && len(data) > 0 {
 		if off > s.recvNext {
-			s.keepSegment(off, data) // ahead of a gap
+			s.keepSegment(off, data, copyData) // ahead of a gap
 		} else {
 			s.deliverLocked(data[s.recvNext-off:])
 			// Pull in the kept segments the stream now reaches, in order of
@@ -1458,7 +1531,14 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	} else if rep != nil {
 		pktCap = min(maxPacket, len(reports)+8+c.headLen+repFrameLen)
 	}
-	b := reportPart(make([]byte, 0, pktCap), reports)
+	var tb *txBuf
+	var b []byte
+	if c.cfg.SendBatch != nil {
+		tb = c.getTxBuf(pktCap)
+		b = reportPart(tb.b, reports)
+	} else {
+		b = reportPart(make([]byte, 0, pktCap), reports)
+	}
 	own := len(b) // where the packet's own content begins
 	b = binary.AppendUvarint(binary.AppendUvarint(b, pn), pn-mark)
 	var frameBuf [8]sentFrame
@@ -1497,7 +1577,14 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 			b = appendMember(b, index, pn-first)
 		}
 	}
+	if tb != nil {
+		tb.b = b
+	}
 	if len(frames) == 0 && (!hasAck || ackRides) {
+		if tb != nil {
+			tb.refs = 1
+			c.putTxBuf(tb)
+		}
 		c.pn--
 		return false, false
 	}
@@ -1512,10 +1599,23 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		// Reports alone: they go without a number, and the one taken for
 		// this packet is the next packet's.
 		c.pn--
-		c.emit(now, 0, b[:own])
+		if tb != nil {
+			tb.refs = 1
+		}
+		c.emit(now, 0, b[:own], tb)
 		return true, false
 	}
-	c.emit(now, pn, b)
+	// Hold a second reference on tb BEFORE emit() for stripe members: emit()
+	// may flush outq immediately when len(outq) == maxBatch, while the stripe
+	// still needs b[own:] until ensureStripeEncoder() or stripeDone().
+	if tb != nil {
+		if isMember {
+			tb.refs = 2
+		} else {
+			tb.refs = 1
+		}
+	}
+	c.emit(now, pn, b, tb)
 	c.pingDue = false
 	c.lastSendAt = now
 	if c.inflight == 0 {
@@ -1534,25 +1634,28 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		}
 	}
 	limited := c.appLimitedUntil > 0 || !carries || c.cc.mode == bbrProbeRTT
-	p := &sentPacket{pn: pn, at: now, size: len(b), delivered: c.delivered,
+	p := c.allocSentPacket()
+	*p = sentPacket{pn: pn, at: now, size: len(b), delivered: c.delivered,
 		deliveredAt: c.deliveredAt, firstSentAt: c.firstSentAt, appLimited: limited,
 		phase: c.crPhaseNow(limited), cycle: c.cc.cycleID(limited), mark: mark}
-	if len(frames) <= len(p.inlineFrames) {
-		copy(p.inlineFrames[:], frames)
-		p.frames = p.inlineFrames[:len(frames)]
-	} else {
-		p.frames = append([]sentFrame(nil), frames...)
-	}
 	if rep != nil {
 		p.st, p.repair = rep, true
 		rep.reps = append(rep.reps, p)
 		rep.poke = max(rep.poke-1, 0)
 		rep.repFly++
 		c.repairsSent++
-	} else if isMember {
-		c.stripeAdd(of, p, b[own:], must, soloHalf)
-		if soloHalf && c.open != nil {
-			c.stripeClose(c.open, now, c.aheadConf())
+	} else {
+		if len(frames) <= len(p.inlineFrames) {
+			copy(p.inlineFrames[:], frames)
+			p.frames = p.inlineFrames[:len(frames)]
+		} else {
+			p.frames = append([]sentFrame(nil), frames...)
+		}
+		if isMember {
+			c.stripeAdd(of, p, b[own:], tb, must, soloHalf)
+			if soloHalf && c.open != nil {
+				c.stripeClose(c.open, now, c.aheadConf())
+			}
 		}
 	}
 	if p.phase == crPhase {
@@ -1597,11 +1700,12 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 }
 
 // emit sends a built packet, now or with the turn's batch.
-func (c *Conn) emit(now time.Time, pn uint64, b []byte) {
+func (c *Conn) emit(now time.Time, pn uint64, b []byte, tb *txBuf) {
 	c.sentBytes += uint64(len(b))
 	c.sentPackets++
 	if c.cfg.SendBatch != nil {
 		c.outq = append(c.outq, b)
+		c.outqBufs = append(c.outqBufs, tb)
 		if len(c.outq) >= maxBatch {
 			c.flush(now)
 		}
@@ -1610,7 +1714,7 @@ func (c *Conn) emit(now time.Time, pn uint64, b []byte) {
 	}
 }
 
-// flush hands SendBatch what is waiting.
+// flush hands SendBatch what is waiting and releases ephemeral packet buffers.
 func (c *Conn) flush(now time.Time) {
 	if len(c.outq) == 0 {
 		return
@@ -1619,8 +1723,13 @@ func (c *Conn) flush(now time.Time) {
 	if err := c.cfg.SendBatch(c.outq); err != nil {
 		c.sendFailed(now, len(c.outq), err)
 	}
+	for i, tb := range c.outqBufs {
+		c.putTxBuf(tb)
+		c.outqBufs[i] = nil
+	}
 	clear(c.outq)
 	c.outq = c.outq[:0]
+	c.outqBufs = c.outqBufs[:0]
 }
 
 // paceMaySend says whether the pacing lets a packet go at now: one that is
@@ -1666,10 +1775,11 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 		rtt = c.cfg.InitialRTT
 	}
 	c.mu.Lock()
-	ss := make([]*Stream, 0, len(c.streams))
+	ss := c.streamSnap[:0]
 	for _, s := range c.streams {
 		ss = append(ss, s)
 	}
+	c.streamSnap = ss
 	c.mu.Unlock()
 	var consumed uint64
 	var resets []*Stream
@@ -1689,6 +1799,8 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 		}
 		s.mu.Unlock()
 	}
+	clear(ss)
+	c.streamSnap = ss[:0]
 	for _, s := range resets {
 		s.mu.Lock()
 		code := s.resetCode
@@ -1766,21 +1878,24 @@ func (c *Conn) fill(b []byte, maxPacket, ownLimit int, frames []sentFrame) ([]by
 	}
 	b, frames = c.fillDatagrams(b, maxPacket, ownLimit, frames)
 	c.mu.Lock()
-	ss := make([]*Stream, 0, len(c.streams))
+	ss := c.streamSnap[:0]
 	for _, s := range c.streams {
 		ss = append(ss, s)
 	}
+	c.streamSnap = ss
 	c.mu.Unlock()
 	// Streams take turns from where the last packet left off, so one busy
 	// stream cannot starve the rest.
 	n := len(ss)
 	for k := 0; k < n; k++ {
 		if len(b)+3 > maxPacket {
-			return b, frames
+			break
 		}
 		s := ss[(int(c.pn)+k)%n]
 		b, frames = c.fillStream(s, b, maxPacket, ownLimit, frames)
 	}
+	clear(ss)
+	c.streamSnap = ss[:0]
 	return b, frames
 }
 

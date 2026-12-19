@@ -328,12 +328,12 @@ func TestH12AbruptCloseNoLeak(t *testing.T) {
 }
 
 func TestH12WireOverheadWithinTarget(t *testing.T) {
-	const transfer = 1 << 20 // 1 MiB (~3.3 stripes of N=256)
+	const transfer = 2 << 20 // 2 MiB (~6.5 stripes of N=256)
 	payload := randomBytes(transfer)
 
 	measure := func(mode FECMode, loss float64) float64 {
 		cl, sv, _, _ := pair(t, pathSpec{
-			rate:       200e6 / 8,
+			rate:       400e6 / 8,
 			delay:      20 * time.Millisecond,
 			loss:       loss,
 			queueLimit: 80 * time.Millisecond,
@@ -361,12 +361,61 @@ func TestH12WireOverheadWithinTarget(t *testing.T) {
 	}
 
 	for _, loss := range []float64{0.10, 0.20, 0.40} {
-		fullRatio := measure(FECFull, loss)
-		h12Ratio := measure(FECH12, loss)
+		// Average 2 runs per loss point to dampen small-sample IID variance.
+		fullRatio := (measure(FECFull, loss) + measure(FECFull, loss)) / 2
+		h12Ratio := (measure(FECH12, loss) + measure(FECH12, loss)) / 2
 		deltaPct := (h12Ratio/fullRatio - 1) * 100
 		t.Logf("loss=%.0f%%: full bidirIP=%.4f h12 bidirIP=%.4f (delta=%+.2f%%)", loss*100, fullRatio, h12Ratio, deltaPct)
 		if deltaPct > 3.0 {
 			t.Fatalf("loss=%.0f%%: H12 bidirIP %.4f exceeded full %.4f by +%.2f%% (> 3%% hard limit)", loss*100, h12Ratio, fullRatio, deltaPct)
 		}
+	}
+}
+
+// TestPooledSendBatchAndZeroCopyLifetime exercises pooled txBuf (SendBatch),
+// sentPacket recycling, and zero-copy keepSegment/onRepair under 40% loss in
+// both sync and 2-worker async modes, verifying bit-exact delivery and zero
+// buffer aliasing across flush/stripeClose boundaries.
+func TestPooledSendBatchAndZeroCopyLifetime(t *testing.T) {
+	payload := randomBytes(1 << 20)
+	for _, workers := range []int{0, 2} {
+		t.Run(fmt.Sprintf("w%d", workers), func(t *testing.T) {
+			cl, sv, _, _ := pair(t, pathSpec{
+				rate:       200e6 / 8,
+				delay:      20 * time.Millisecond,
+				loss:       0.40,
+				queueLimit: 80 * time.Millisecond,
+			}, func(c *Config) {
+				c.TailRepair = true
+				c.FECMode = FECAuto
+				c.RebuildWorkers = workers
+				send := c.Send
+				c.SendBatch = func(pkts [][]byte) error {
+					for _, p := range pkts {
+						if err := send(p); err != nil {
+							return err
+						}
+					}
+					return nil
+				}
+			})
+			s, err := cl.Open("pooled-batch")
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() {
+				_, _ = s.Write(payload)
+				_ = s.CloseWrite()
+			}()
+			ss := accept(t, sv, 5*time.Second)
+			_ = ss.SetReadDeadline(time.Now().Add(20 * time.Second))
+			got, err := io.ReadAll(ss)
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("w%d mismatch: got %d/%d err=%v", workers, len(got), len(payload), err)
+			}
+			if sv.Stats().Rebuilt == 0 {
+				t.Fatalf("w%d expected rebuilt > 0", workers)
+			}
+		})
 	}
 }

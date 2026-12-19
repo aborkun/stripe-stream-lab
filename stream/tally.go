@@ -472,6 +472,8 @@ func (c *Conn) updateInflight() {
 		for _, p := range c.doneAbove {
 			if p.settled || p.pn <= c.far.largest {
 				c.doneRepAbove -= p.size
+				p.inDoneAbove = false
+				c.tryRecyclePacket(p)
 				continue
 			}
 			c.doneAbove[n] = p
@@ -521,8 +523,10 @@ func (c *Conn) settle(t *tally, was *farState) {
 		c.cc.fateOf(p.phase, got, float64(p.size)-got)
 		c.cc.cycleFateOf(p.cycle, p.phase, got, float64(p.size)-got)
 		c.crFate(p, got, float64(p.size)-got)
+		c.tryRecyclePacket(p)
 	}
 	c.loss.fates(n, int(min(missing, int64(n))))
+	clear(c.unacked[:n])
 	c.unacked = c.unacked[n:]
 	c.listed -= sent
 	c.settled += uint64(sent)
