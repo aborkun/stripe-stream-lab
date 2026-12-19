@@ -3,7 +3,6 @@
 package fec
 
 import (
-	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"math/bits"
@@ -55,18 +54,20 @@ type SolveResult struct {
 	Deficit int
 	Exact   bool
 
-	slab    []byte
-	slabCap int
+	buf *solveResultBuf
 }
 
-// Release frees resources owned by r. It is safe to call on nil or more than once.
+// Release returns pooled buffers owned by r. It is safe to call on nil or more
+// than once.
 func (r *SolveResult) Release() {
-	if r == nil || r.slab == nil {
+	if r == nil || r.buf == nil {
 		return
 	}
-	r.slab = nil
-	r.slabCap = 0
+	b := r.buf
+	r.buf = nil
 	r.Packets = nil
+	r.Missing = nil
+	putSolveBuf(b)
 }
 
 // Hybrid12 is a pre-coded sparse-XOR + GF(256) repair generator.
@@ -85,7 +86,7 @@ type Hybrid12 struct {
 	// rows [0, n) are the length-prefixed zero-padded sources X;
 	// rows [n, n+hybridH) are the GF(256) pre-code rows Z = P*X.
 	slab    []byte
-	slabCap int
+	slabRef *pooledSlab
 }
 
 // NewHybrid12 snapshots src, pre-computes the 12 GF(256) pre-code rows for salt,
@@ -109,17 +110,23 @@ func NewHybrid12(src [][]byte, salt uint64) (*Hybrid12, error) {
 
 	stride := rowStride(e)
 	totalRows := n + hybridH
-	slab := make([]byte, totalRows*stride)
+	slabRef := getSlab(totalRows * stride)
+	slab := slabRef.buf
 
 	for i, s := range src {
-		row := slab[i*stride : i*stride+e]
+		row := slab[i*stride : (i+1)*stride]
 		binary.BigEndian.PutUint16(row, uint16(len(s)))
 		copy(row[symLenHdr:], s)
+		clear(row[symLenHdr+len(s):])
 	}
+
+	zBase := n * stride
+	clear(slab[zBase : zBase+hybridH*stride])
 
 	// Build P (12 x n over GF(256), zeros permitted) in three 4-row batches
 	// directly matching addMul4Batch's interleaved coefficient layout.
-	coeffs := make([]byte, hybridH*n)
+	coeffsRef := getSlab(hybridH * n)
+	coeffs := coeffsRef.buf
 	c0 := coeffs[0 : 4*n]
 	c1 := coeffs[4*n : 8*n]
 	c2 := coeffs[8*n : 12*n]
@@ -134,7 +141,6 @@ func NewHybrid12(src [][]byte, salt uint64) (*Hybrid12, error) {
 		binary.LittleEndian.PutUint32(c2[off:], uint32(w1))
 	}
 
-	zBase := n * stride
 	addMul4Batch(
 		slab[zBase:zBase+stride],
 		slab[zBase+stride:zBase+2*stride],
@@ -156,6 +162,7 @@ func NewHybrid12(src [][]byte, salt uint64) (*Hybrid12, error) {
 		slab[zBase+11*stride:zBase+12*stride],
 		slab, stride, n, stride, c2,
 	)
+	putSlab(coeffsRef)
 
 	return &Hybrid12{
 		n:       n,
@@ -163,7 +170,7 @@ func NewHybrid12(src [][]byte, salt uint64) (*Hybrid12, error) {
 		stride:  stride,
 		salt:    salt,
 		slab:    slab,
-		slabCap: cap(slab),
+		slabRef: slabRef,
 	}, nil
 }
 
@@ -181,11 +188,13 @@ func (h *Hybrid12) RepairInto(dst []byte, row uint32) error {
 		return errHybridShortDst
 	}
 	out := dst[:e]
-	clear(out)
 
 	n := h.n
 	stride := h.stride
 	slab := h.slab
+
+	var idxStack [MaxGenK + hybridH]int32
+	cnt := 0
 
 	st := sm64(h.salt ^ (uint64(row) << 16) ^ hybridRConst)
 	words := (n + 63) / 64
@@ -203,8 +212,8 @@ func (h *Hybrid12) RepairInto(dst []byte, row uint32) error {
 		for mask != 0 {
 			bit := bits.TrailingZeros64(mask)
 			mask &= mask - 1
-			off := (base + bit) * stride
-			subtle.XORBytes(out, out, slab[off:off+e])
+			idxStack[cnt] = int32(base + bit)
+			cnt++
 		}
 	}
 
@@ -212,29 +221,51 @@ func (h *Hybrid12) RepairInto(dst []byte, row uint32) error {
 	for jMask != 0 {
 		j := bits.TrailingZeros64(jMask)
 		jMask &= jMask - 1
-		off := (n + j) * stride
-		subtle.XORBytes(out, out, slab[off:off+e])
+		idxStack[cnt] = int32(n + j)
+		cnt++
 	}
+
+	if cnt == 0 {
+		clear(out)
+		return nil
+	}
+	off0 := int(idxStack[0]) * stride
+	if cnt == 1 {
+		copy(out, slab[off0:off0+e])
+		return nil
+	}
+	// When e is not a 64B multiple (e.g. E=1240, stride=1280) and fits in a
+	// stack buffer, accumulate across the full 64B-padded stride so xorMany
+	// executes pure 256B AVX / 64B NEON tiles with zero tail overhead.
+	var tmp [2048]byte
+	if e != stride && stride <= len(tmp) {
+		s := tmp[:stride]
+		copy(s, slab[off0:off0+stride])
+		xorMany(s, slab, stride, idxStack[1:cnt])
+		copy(out, s[:e])
+		return nil
+	}
+	copy(out, slab[off0:off0+e])
+	xorMany(out, slab, stride, idxStack[1:cnt])
 	return nil
 }
 
-// Release releases the encoder's internal buffers. It is safe to call on nil or
-// more than once.
+// Release returns the encoder's internal buffers to the pool. It is safe to
+// call on nil or more than once.
 func (h *Hybrid12) Release() {
 	if h == nil || h.slab == nil {
 		return
 	}
+	ref := h.slabRef
 	h.slab = nil
-	h.slabCap = 0
-}
-
-type hybridElimOp struct {
-	src int32
+	h.slabRef = nil
+	putSlab(ref)
 }
 
 // Workspace holds reusable scratch buffers for (*Workspace).Solve12.
 // Its zero value is ready to use; a Workspace must be used by at most one
-// goroutine at a time.
+// goroutine at a time. All scratch slices hold non-pointer primitives so GC
+// never scans them.
 type Workspace struct {
 	missing       []int
 	known         []int
@@ -250,8 +281,9 @@ type Workspace struct {
 	srcMaskTmp    []uint64
 	opStart       []int
 	opEnd         []int
-	elimOps       []hybridElimOp
+	elimOps       []int32
 	bitsBuf       []int
+	idxBuf        []int32
 
 	lowerMat  []byte
 	pKnown    [3][]byte
@@ -424,7 +456,7 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			for k := startW; k < nWords; k++ {
 				cur[k] ^= piv[k]
 			}
-			w.elimOps = append(w.elimOps, hybridElimOp{src: int32(p)})
+			w.elimOps = append(w.elimOps, int32(p))
 		}
 		if !accepted {
 			w.elimOps = w.elimOps[:opsStart]
@@ -599,7 +631,8 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		}
 	}
 
-	// Build RHS_upper for the t independent basis rows: Y_r ^ B_known * X_known.
+	// Build RHS_upper for the t independent basis rows: Y_r ^ B_known * X_known,
+	// then replay binary forward elimination via xorMany across full stride bytes.
 	w.rhsUpper = growBytes(w.rhsUpper, t*stride)
 	rhsUpper := w.rhsUpper
 	knownSlab := w.knownSlab
@@ -609,6 +642,7 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		copy(dst[:e], eq[w.basisEqIdx[b]].Data)
 		clear(dst[e:])
 		if nKnown > 0 {
+			w.idxBuf = w.idxBuf[:0]
 			sm := w.basisSrcMask[b*srcWords : (b+1)*srcWords]
 			for sw := 0; sw < srcWords; sw++ {
 				mask := sm[sw]
@@ -617,21 +651,23 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 					bit := bits.TrailingZeros64(mask)
 					mask &= mask - 1
 					if ki := knownIdxOf[base+bit]; ki >= 0 {
-						off := ki * stride
-						subtle.XORBytes(dst[:e], dst[:e], knownSlab[off:off+e])
+						w.idxBuf = append(w.idxBuf, int32(ki))
 					}
 				}
 			}
+			if len(w.idxBuf) > 0 {
+				xorMany(dst, knownSlab, stride, w.idxBuf)
+			}
 		}
-		// Replay binary forward elimination ops for basis row b.
-		for opIdx := w.opStart[b]; opIdx < w.opEnd[b]; opIdx++ {
-			sOff := int(w.elimOps[opIdx].src) * stride
-			subtle.XORBytes(dst[:e], dst[:e], rhsUpper[sOff:sOff+e])
+		if start, end := w.opStart[b], w.opEnd[b]; start < end {
+			xorMany(dst, rhsUpper, stride, w.elimOps[start:end])
 		}
 	}
 
-	// Output slab owned independently by SolveResult (holds V[0..totalCols-1]).
-	valSlab := make([]byte, totalCols*stride)
+	// Pooled output slab owned independently by SolveResult (holds V[0..totalCols-1]).
+	sbuf := getSolveBuf(m)
+	sbuf.slab = getSlab(totalCols * stride)
+	valSlab := sbuf.slab.buf
 
 	if u > 0 {
 		// Compute RHS_lower = P_known * X_known ^ C * RHS_upper in 3+3 addMul4Batch calls.
@@ -674,6 +710,7 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		)
 
 		// Solve free variables: V[freeCols[j]] = sum_{h=0..11} aug[j][h] * rhsLower[h].
+		// Clear free-column rows explicitly since valSlab comes from the pool.
 		w.dummyRow = growBytes(w.dummyRow, stride)
 		dummy := w.dummyRow
 		augCoeffs := w.augCoeffs[:]
@@ -682,7 +719,9 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			for lane := 0; lane < 4; lane++ {
 				if j+lane < u {
 					off := w.freeCols[j+lane] * stride
-					dsts[lane] = valSlab[off : off+stride]
+					row := valSlab[off : off+stride]
+					clear(row)
+					dsts[lane] = row
 				} else {
 					dsts[lane] = dummy
 				}
@@ -697,19 +736,20 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 					}
 				}
 			}
-			addMul4Batch(dsts[0], dsts[1], dsts[2], dsts[3], rhsLower, stride, hybridH, stride, augCoeffs[:])
+			addMul4Batch(dsts[0], dsts[1], dsts[2], dsts[3], rhsLower, stride, hybridH, stride, augCoeffs)
 		}
 	}
 
-	// Back-substitute binary pivot variables in reverse column order.
+	// Back-substitute binary pivot variables in reverse column order across full stride.
 	for col := totalCols - 1; col >= 0; col-- {
 		b := pivRowOfCol[col]
 		if b < 0 {
 			continue
 		}
-		dst := valSlab[col*stride : col*stride+e]
-		copy(dst, rhsUpper[b*stride:b*stride+e])
+		dst := valSlab[col*stride : (col+1)*stride]
+		copy(dst, rhsUpper[b*stride:(b+1)*stride])
 
+		w.idxBuf = w.idxBuf[:0]
 		brow := w.basisMat[b*nWords : (b+1)*nWords]
 		startW := col >> 6
 		firstMask := ^uint64(0) << (uint(col&63) + 1)
@@ -722,31 +762,31 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			for word != 0 {
 				bit := bits.TrailingZeros64(word)
 				word &= word - 1
-				kOff := (base + bit) * stride
-				subtle.XORBytes(dst, dst, valSlab[kOff:kOff+e])
+				w.idxBuf = append(w.idxBuf, int32(base+bit))
 			}
+		}
+		if len(w.idxBuf) > 0 {
+			xorMany(dst, valSlab, stride, w.idxBuf)
 		}
 	}
 
 	// Validate lengths and strip 2-byte length prefixes for missing sources [0..m).
-	outMissing := make([]int, m)
-	copy(outMissing, w.missing)
-	packets := make([][]byte, m)
+	copy(sbuf.missing, w.missing)
 	for i := 0; i < m; i++ {
 		row := valSlab[i*stride : i*stride+e]
 		pktLen := int(binary.BigEndian.Uint16(row))
 		if pktLen > maxPayload {
+			putSolveBuf(sbuf)
 			return nil, errHybridCorruptLen
 		}
-		packets[i] = row[symLenHdr : symLenHdr+pktLen : symLenHdr+pktLen]
+		sbuf.packets[i] = row[symLenHdr : symLenHdr+pktLen : symLenHdr+pktLen]
 	}
 
 	return &SolveResult{
-		Missing: outMissing,
-		Packets: packets,
+		Missing: sbuf.missing,
+		Packets: sbuf.packets,
 		Deficit: 0,
 		Exact:   true,
-		slab:    valSlab,
-		slabCap: cap(valSlab),
+		buf:     sbuf,
 	}, nil
 }

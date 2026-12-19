@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+//go:build amd64 && !purego
+
+package fec
+
+import (
+	"unsafe"
+
+	"golang.org/x/sys/cpu"
+)
+
+//go:noescape
+func xorManyAVX(dst, srcBase *byte, stride int, indices *int32, count, n int)
+
+//go:noescape
+func xorManySSE2(dst, srcBase *byte, stride int, indices *int32, count, n int)
+
+var xorHasAVX = cpu.X86.HasAVX
+
+func xorManyArch(dst, srcBase []byte, stride int, indices []int32) int {
+	n := len(dst)
+	if xorHasAVX && n >= 32 {
+		done := n &^ 31
+		xorManyAVX(unsafe.SliceData(dst), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), done)
+		return done
+	}
+	if n >= 16 {
+		done := n &^ 15
+		xorManySSE2(unsafe.SliceData(dst), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), done)
+		return done
+	}
+	return 0
+}
