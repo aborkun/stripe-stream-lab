@@ -6,10 +6,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+	"unsafe"
 )
 
 const (
 	hybridH      = 12
+	hybridTile   = 16
 	hybridPConst = 0x504345434f444500
 	hybridRConst = 0x584f524c41420000
 	sm64Inc      = 0x9e3779b97f4a7c15
@@ -77,14 +79,17 @@ func (r *SolveResult) Release() {
 // ~1/8 of the source packets X and ~1/2 of Z, generated on demand without
 // knowing the final repair count in advance.
 type Hybrid12 struct {
-	n      int
-	e      int
-	stride int
+	n      int32
+	e      int32
+	stride int32
+	idxOff int32
 	salt   uint64
 
-	// slab holds (n + hybridH) contiguous stride-byte rows:
-	// rows [0, n) are the length-prefixed zero-padded sources X;
-	// rows [n, n+hybridH) are the GF(256) pre-code rows Z = P*X.
+	// slab layout:
+	//   [0, n*stride)                        : length-prefixed zero-padded sources X
+	//   [n*stride, (n+hybridH)*stride)       : 12 GF(256) pre-code rows Z = P*X
+	//   [(n+hybridH)*stride, idxOff)         : scratch row (also holds tile coeffs in NewHybrid12)
+	//   [idxOff, idxOff+4*(n+hybridH))       : reusable int32 index buffer for RepairInto
 	slab    []byte
 	slabRef *pooledSlab
 }
@@ -109,65 +114,63 @@ func NewHybrid12(src [][]byte, salt uint64) (*Hybrid12, error) {
 	}
 
 	stride := rowStride(e)
-	totalRows := n + hybridH
-	slabRef := getSlab(totalRows * stride)
-	slab := slabRef.buf
-
-	for i, s := range src {
-		row := slab[i*stride : (i+1)*stride]
-		binary.BigEndian.PutUint16(row, uint16(len(s)))
-		copy(row[symLenHdr:], s)
-		clear(row[symLenHdr+len(s):])
-	}
-
 	zBase := n * stride
+	scratchOff := (n + hybridH) * stride
+	scratchBytes := rowStride(max(stride, hybridH*hybridTile))
+	idxOff := scratchOff + scratchBytes
+	totalBytes := idxOff + 4*(n+hybridH)
+
+	slabRef := getSlab(totalBytes)
+	slab := slabRef.buf
 	clear(slab[zBase : zBase+hybridH*stride])
 
-	// Build P (12 x n over GF(256), zeros permitted) in three 4-row batches
-	// directly matching addMul4Batch's interleaved coefficient layout.
-	coeffsRef := getSlab(hybridH * n)
-	coeffs := coeffsRef.buf
-	c0 := coeffs[0 : 4*n]
-	c1 := coeffs[4*n : 8*n]
-	c2 := coeffs[8*n : 12*n]
+	z0 := slab[zBase : zBase+stride]
+	z1 := slab[zBase+stride : zBase+2*stride]
+	z2 := slab[zBase+2*stride : zBase+3*stride]
+	z3 := slab[zBase+3*stride : zBase+4*stride]
+	z4 := slab[zBase+4*stride : zBase+5*stride]
+	z5 := slab[zBase+5*stride : zBase+6*stride]
+	z6 := slab[zBase+6*stride : zBase+7*stride]
+	z7 := slab[zBase+7*stride : zBase+8*stride]
+	z8 := slab[zBase+8*stride : zBase+9*stride]
+	z9 := slab[zBase+9*stride : zBase+10*stride]
+	z10 := slab[zBase+10*stride : zBase+11*stride]
+	z11 := slab[zBase+11*stride : zBase+12*stride]
+	coeffBuf := slab[scratchOff : scratchOff+hybridH*hybridTile]
 
+	// Fuse copying each L1-sized strip of sources into slab with accumulating all
+	// 12 pre-code rows Z = P*X while those source rows remain hot in L1D cache.
 	st := sm64(salt ^ hybridPConst)
-	for i := 0; i < n; i++ {
-		w0 := st.next()
-		w1 := st.next()
-		off := 4 * i
-		binary.LittleEndian.PutUint32(c0[off:], uint32(w0))
-		binary.LittleEndian.PutUint32(c1[off:], uint32(w0>>32))
-		binary.LittleEndian.PutUint32(c2[off:], uint32(w1))
+	for base := 0; base < n; base += hybridTile {
+		cnt := min(hybridTile, n-base)
+		c0 := coeffBuf[0 : 4*cnt]
+		c1 := coeffBuf[4*cnt : 8*cnt]
+		c2 := coeffBuf[8*cnt : 12*cnt]
+		for j := 0; j < cnt; j++ {
+			s := src[base+j]
+			row := slab[(base+j)*stride : (base+j+1)*stride]
+			binary.BigEndian.PutUint16(row, uint16(len(s)))
+			copy(row[symLenHdr:], s)
+			clear(row[symLenHdr+len(s):])
+
+			w0 := st.next()
+			w1 := st.next()
+			off := 4 * j
+			binary.LittleEndian.PutUint32(c0[off:], uint32(w0))
+			binary.LittleEndian.PutUint32(c1[off:], uint32(w0>>32))
+			binary.LittleEndian.PutUint32(c2[off:], uint32(w1))
+		}
+		strip := slab[base*stride:]
+		addMul4Batch(z0, z1, z2, z3, strip, stride, cnt, stride, c0)
+		addMul4Batch(z4, z5, z6, z7, strip, stride, cnt, stride, c1)
+		addMul4Batch(z8, z9, z10, z11, strip, stride, cnt, stride, c2)
 	}
 
-	addMul4Batch(
-		slab[zBase:zBase+stride],
-		slab[zBase+stride:zBase+2*stride],
-		slab[zBase+2*stride:zBase+3*stride],
-		slab[zBase+3*stride:zBase+4*stride],
-		slab, stride, n, stride, c0,
-	)
-	addMul4Batch(
-		slab[zBase+4*stride:zBase+5*stride],
-		slab[zBase+5*stride:zBase+6*stride],
-		slab[zBase+6*stride:zBase+7*stride],
-		slab[zBase+7*stride:zBase+8*stride],
-		slab, stride, n, stride, c1,
-	)
-	addMul4Batch(
-		slab[zBase+8*stride:zBase+9*stride],
-		slab[zBase+9*stride:zBase+10*stride],
-		slab[zBase+10*stride:zBase+11*stride],
-		slab[zBase+11*stride:zBase+12*stride],
-		slab, stride, n, stride, c2,
-	)
-	putSlab(coeffsRef)
-
 	return &Hybrid12{
-		n:       n,
-		e:       e,
-		stride:  stride,
+		n:       int32(n),
+		e:       int32(e),
+		stride:  int32(stride),
+		idxOff:  int32(idxOff),
 		salt:    salt,
 		slab:    slab,
 		slabRef: slabRef,
@@ -175,25 +178,25 @@ func NewHybrid12(src [][]byte, salt uint64) (*Hybrid12, error) {
 }
 
 // E returns the wire size of each coded repair symbol (longest source + 2 bytes).
-func (h *Hybrid12) E() int { return h.e }
+func (h *Hybrid12) E() int { return int(h.e) }
 
 // RepairInto writes the E-byte coded repair symbol for row into dst[:E()].
 // dst does not need to be pre-zeroed; bytes beyond E() are never written.
+// Safe for single-writer use per Hybrid12 instance.
 func (h *Hybrid12) RepairInto(dst []byte, row uint32) error {
 	if h == nil || h.slab == nil {
 		return errHybridReleased
 	}
-	e := h.e
+	e := int(h.e)
 	if len(dst) < e {
 		return errHybridShortDst
 	}
 	out := dst[:e]
 
-	n := h.n
-	stride := h.stride
+	n := int(h.n)
+	stride := int(h.stride)
 	slab := h.slab
-
-	var idxStack [MaxGenK + hybridH]int32
+	idxBuf := unsafe.Slice((*int32)(unsafe.Pointer(&slab[h.idxOff])), n+hybridH)
 	cnt := 0
 
 	st := sm64(h.salt ^ (uint64(row) << 16) ^ hybridRConst)
@@ -212,7 +215,7 @@ func (h *Hybrid12) RepairInto(dst []byte, row uint32) error {
 		for mask != 0 {
 			bit := bits.TrailingZeros64(mask)
 			mask &= mask - 1
-			idxStack[cnt] = int32(base + bit)
+			idxBuf[cnt] = int32(base + bit)
 			cnt++
 		}
 	}
@@ -221,7 +224,7 @@ func (h *Hybrid12) RepairInto(dst []byte, row uint32) error {
 	for jMask != 0 {
 		j := bits.TrailingZeros64(jMask)
 		jMask &= jMask - 1
-		idxStack[cnt] = int32(n + j)
+		idxBuf[cnt] = int32(n + j)
 		cnt++
 	}
 
@@ -229,24 +232,24 @@ func (h *Hybrid12) RepairInto(dst []byte, row uint32) error {
 		clear(out)
 		return nil
 	}
-	off0 := int(idxStack[0]) * stride
+	off0 := int(idxBuf[0]) * stride
 	if cnt == 1 {
 		copy(out, slab[off0:off0+e])
 		return nil
 	}
-	// When e is not a 64B multiple (e.g. E=1240, stride=1280) and fits in a
-	// stack buffer, accumulate across the full 64B-padded stride so xorMany
-	// executes pure 256B AVX / 64B NEON tiles with zero tail overhead.
-	var tmp [2048]byte
-	if e != stride && stride <= len(tmp) {
-		s := tmp[:stride]
+	// When e is not a 64B multiple (e.g. E=1240, stride=1280), accumulate into
+	// the pre-allocated stride-aligned scratch row so xorMany runs pure
+	// 256B AVX / 64B NEON tiles with zero tail and zero stack zeroing.
+	if e != stride {
+		sOff := (n + hybridH) * stride
+		s := slab[sOff : sOff+stride]
 		copy(s, slab[off0:off0+stride])
-		xorMany(s, slab, stride, idxStack[1:cnt])
+		xorMany(s, slab, stride, idxBuf[1:cnt])
 		copy(out, s[:e])
 		return nil
 	}
 	copy(out, slab[off0:off0+e])
-	xorMany(out, slab, stride, idxStack[1:cnt])
+	xorMany(out, slab, stride, idxBuf[1:cnt])
 	return nil
 }
 
@@ -773,21 +776,60 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 	// ---- Phase 2: Solvable! Execute payload elimination & back-substitution ----
 	stride := rowStride(e)
 
-	// Pack known sources into contiguous stride-padded rows once for both B_known and P_known.
+	var rhsLower []byte
+	var rl0, rl1, rl2, rl3, rl4, rl5, rl6, rl7, rl8, rl9, rl10, rl11 []byte
+	if u > 0 {
+		w.rhsLower = growBytes(w.rhsLower, hybridH*stride)
+		rhsLower = w.rhsLower
+		clear(rhsLower)
+		rl0 = rhsLower[0*stride : 1*stride]
+		rl1 = rhsLower[1*stride : 2*stride]
+		rl2 = rhsLower[2*stride : 3*stride]
+		rl3 = rhsLower[3*stride : 4*stride]
+		rl4 = rhsLower[4*stride : 5*stride]
+		rl5 = rhsLower[5*stride : 6*stride]
+		rl6 = rhsLower[6*stride : 7*stride]
+		rl7 = rhsLower[7*stride : 8*stride]
+		rl8 = rhsLower[8*stride : 9*stride]
+		rl9 = rhsLower[9*stride : 10*stride]
+		rl10 = rhsLower[10*stride : 11*stride]
+		rl11 = rhsLower[11*stride : 12*stride]
+	}
+
+	// Pack known sources into contiguous stride-padded rows in L1-sized strips,
+	// fusing P_known * X_known accumulation while each strip is hot in L1D cache.
 	if nKnown > 0 {
 		w.knownSlab = growBytes(w.knownSlab, nKnown*stride)
 		knownSlab := w.knownSlab
-		for ki, srcIdx := range w.known {
-			s := have[srcIdx]
-			row := knownSlab[ki*stride : (ki+1)*stride]
-			binary.BigEndian.PutUint16(row, uint16(len(s)))
-			copy(row[symLenHdr:], s)
-			clear(row[symLenHdr+len(s):])
+		if u > 0 {
+			for base := 0; base < nKnown; base += hybridTile {
+				cnt := min(hybridTile, nKnown-base)
+				for j := 0; j < cnt; j++ {
+					s := have[w.known[base+j]]
+					row := knownSlab[(base+j)*stride : (base+j+1)*stride]
+					binary.BigEndian.PutUint16(row, uint16(len(s)))
+					copy(row[symLenHdr:], s)
+					clear(row[symLenHdr+len(s):])
+				}
+				strip := knownSlab[base*stride:]
+				co := 4 * base
+				addMul4Batch(rl0, rl1, rl2, rl3, strip, stride, cnt, stride, w.pKnown[0][co:])
+				addMul4Batch(rl4, rl5, rl6, rl7, strip, stride, cnt, stride, w.pKnown[1][co:])
+				addMul4Batch(rl8, rl9, rl10, rl11, strip, stride, cnt, stride, w.pKnown[2][co:])
+			}
+		} else {
+			for ki, srcIdx := range w.known {
+				s := have[srcIdx]
+				row := knownSlab[ki*stride : (ki+1)*stride]
+				binary.BigEndian.PutUint16(row, uint16(len(s)))
+				copy(row[symLenHdr:], s)
+				clear(row[symLenHdr+len(s):])
+			}
 		}
 	}
 
-	// Build RHS_upper for the t independent basis rows: Y_r ^ B_known * X_known,
-	// then replay binary forward elimination via xorMany across full stride bytes.
+	// Build RHS_upper (Y_r ^ B_known*X_known + forward elim), then accumulate
+	// C * RHS_upper in three addMul4Batch passes (rhsUpper fits in L2).
 	w.rhsUpper = growBytes(w.rhsUpper, t*stride)
 	rhsUpper := w.rhsUpper
 	knownSlab := w.knownSlab
@@ -801,11 +843,11 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			sm := w.basisSrcMask[b*srcWords : (b+1)*srcWords]
 			for sw := 0; sw < srcWords; sw++ {
 				mask := sm[sw]
-				base := sw * 64
+				wBase := sw * 64
 				for mask != 0 {
 					bit := bits.TrailingZeros64(mask)
 					mask &= mask - 1
-					w.idxBuf = append(w.idxBuf, int32(knownIdxOf[base+bit]))
+					w.idxBuf = append(w.idxBuf, int32(knownIdxOf[wBase+bit]))
 				}
 			}
 			if len(w.idxBuf) > 0 {
@@ -816,6 +858,11 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			xorMany(dst, rhsUpper, stride, w.elimOps[start:end])
 		}
 	}
+	if u > 0 {
+		addMul4Batch(rl0, rl1, rl2, rl3, rhsUpper, stride, t, stride, w.cUpper[0])
+		addMul4Batch(rl4, rl5, rl6, rl7, rhsUpper, stride, t, stride, w.cUpper[1])
+		addMul4Batch(rl8, rl9, rl10, rl11, rhsUpper, stride, t, stride, w.cUpper[2])
+	}
 
 	// Pooled output slab owned independently by SolveResult (holds V[0..totalCols-1]).
 	sbuf := getSolveBuf(m)
@@ -823,45 +870,6 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 	valSlab := sbuf.slab.buf
 
 	if u > 0 {
-		// Compute RHS_lower = P_known * X_known ^ C * RHS_upper in 3+3 addMul4Batch calls.
-		w.rhsLower = growBytes(w.rhsLower, hybridH*stride)
-		rhsLower := w.rhsLower
-		clear(rhsLower)
-
-		if nKnown > 0 {
-			addMul4Batch(
-				rhsLower[0*stride:1*stride], rhsLower[1*stride:2*stride],
-				rhsLower[2*stride:3*stride], rhsLower[3*stride:4*stride],
-				knownSlab, stride, nKnown, stride, w.pKnown[0],
-			)
-			addMul4Batch(
-				rhsLower[4*stride:5*stride], rhsLower[5*stride:6*stride],
-				rhsLower[6*stride:7*stride], rhsLower[7*stride:8*stride],
-				knownSlab, stride, nKnown, stride, w.pKnown[1],
-			)
-			addMul4Batch(
-				rhsLower[8*stride:9*stride], rhsLower[9*stride:10*stride],
-				rhsLower[10*stride:11*stride], rhsLower[11*stride:12*stride],
-				knownSlab, stride, nKnown, stride, w.pKnown[2],
-			)
-		}
-
-		addMul4Batch(
-			rhsLower[0*stride:1*stride], rhsLower[1*stride:2*stride],
-			rhsLower[2*stride:3*stride], rhsLower[3*stride:4*stride],
-			rhsUpper, stride, t, stride, w.cUpper[0],
-		)
-		addMul4Batch(
-			rhsLower[4*stride:5*stride], rhsLower[5*stride:6*stride],
-			rhsLower[6*stride:7*stride], rhsLower[7*stride:8*stride],
-			rhsUpper, stride, t, stride, w.cUpper[1],
-		)
-		addMul4Batch(
-			rhsLower[8*stride:9*stride], rhsLower[9*stride:10*stride],
-			rhsLower[10*stride:11*stride], rhsLower[11*stride:12*stride],
-			rhsUpper, stride, t, stride, w.cUpper[2],
-		)
-
 		// Solve free variables: V[freeCols[j]] = sum_{h=0..11} aug[j][h] * rhsLower[h].
 		// Clear free-column rows explicitly since valSlab comes from the pool.
 		w.dummyRow = growBytes(w.dummyRow, stride)
