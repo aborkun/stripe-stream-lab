@@ -36,7 +36,7 @@ func mulAdd4BatchNEON(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int,
 // in one instruction, EOR3, where the sum of the two halves' products and
 // what was there takes NEON two.
 var kernels = []kernel{
-	{name: "neon-eor3", block: 16, block4: 16, block4Batch: 64, usable: cpu.ARM64.HasSHA3, why: "no SHA-3 instructions",
+	{name: "neon-eor3", block: 16, block4: 16, block4Batch: 16, usable: cpu.ARM64.HasSHA3, why: "no SHA-3 instructions",
 		mulAdd: func(dst, src []byte, c byte) {
 			mulAddEOR3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 		},
@@ -49,7 +49,7 @@ var kernels = []kernel{
 		mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
 			mulAdd4BatchEOR3(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 		}},
-	{name: "neon", block: 16, block4: 16, block4Batch: 64, usable: true,
+	{name: "neon", block: 16, block4: 16, block4Batch: 16, usable: true,
 		mulAdd: func(dst, src []byte, c byte) {
 			mulAddNEON(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 		},

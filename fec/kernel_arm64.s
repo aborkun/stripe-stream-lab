@@ -250,35 +250,39 @@ loop4eor3:
 	BNE    loop4eor3
 	RET
 
-// ---- Register-blocked GF(256) GEMM kernels (64B tile = 16 NEON accumulators) --
+// ---- Register-blocked GF(256) GEMM kernels (2-source x 4-dest NEON/EOR3) ---
 //
-// Keeps V16..V31 (4x64B = 256B of dst0..3) live in vector registers across all
-// k sources. Double-buffers nibbles[c] between [V9,V10] and [V14,V15] while
-// rotating scratch [V11,V12,V13] so in-order cores see zero load/VTBL stalls.
+// Keeps all 16 nibble lookup tables for two sources (V0..V7 for src[i] and
+// V8..V15 for src[i+1]) resident across the entire rowBytes pass while
+// accumulating both sources into V21..V24 (dst0..3) per 16B load/store.
+// This keeps source streams 100% sequential for in-order prefetchers, avoids
+// per-tile table reloads, and halves destination memory traffic.
 
-#define ARM64_LOAD_NIBBLES(cOff, lo, hi) \
-	MOVBU cOff(R12), R13;         \
-	ADD   R13<<5, R9, R14;        \
-	VLD1  (R14), [lo.B16, hi.B16]
+#define ARM64_LOAD_TBL(cOff, lo, hi) \
+	MOVBU cOff(R8), R10;          \
+	ADD   R10<<5, R9, R11;        \
+	VLD1  (R11), [lo.B16, hi.B16]
 
-#define NEON_BATCH64_DST(lo, hi, acc0, acc1, acc2, acc3) \
-	VTBL V1.B16, [lo.B16], V11.B16;   \
-	VTBL V2.B16, [lo.B16], V12.B16;   \
-	VTBL V3.B16, [lo.B16], V13.B16;   \
-	VEOR V11.B16, acc0.B16, acc0.B16; \
-	VTBL V4.B16, [lo.B16], V11.B16;   \
-	VEOR V12.B16, acc1.B16, acc1.B16; \
-	VTBL V5.B16, [hi.B16], V12.B16;   \
-	VEOR V13.B16, acc2.B16, acc2.B16; \
-	VTBL V6.B16, [hi.B16], V13.B16;   \
-	VEOR V11.B16, acc3.B16, acc3.B16; \
-	VTBL V7.B16, [hi.B16], V11.B16;   \
-	VEOR V12.B16, acc0.B16, acc0.B16; \
-	VTBL V8.B16, [hi.B16], V12.B16;   \
-	VEOR V13.B16, acc1.B16, acc1.B16
+#define NEON_ACC4(srcLo, srcHi, t0, t1, t2, t3, t4, t5, t6, t7) \
+	VTBL srcLo.B16, [t0.B16], V25.B16; \
+	VTBL srcHi.B16, [t1.B16], V26.B16; \
+	VTBL srcLo.B16, [t2.B16], V27.B16; \
+	VTBL srcHi.B16, [t3.B16], V28.B16; \
+	VEOR V25.B16, V21.B16, V21.B16;    \
+	VTBL srcLo.B16, [t4.B16], V29.B16; \
+	VEOR V27.B16, V22.B16, V22.B16;    \
+	VTBL srcHi.B16, [t5.B16], V30.B16; \
+	VEOR V26.B16, V21.B16, V21.B16;    \
+	VTBL srcLo.B16, [t6.B16], V31.B16; \
+	VEOR V28.B16, V22.B16, V22.B16;    \
+	VTBL srcHi.B16, [t7.B16], V25.B16; \
+	VEOR V29.B16, V23.B16, V23.B16;    \
+	VEOR V31.B16, V24.B16, V24.B16;    \
+	VEOR V30.B16, V23.B16, V23.B16;    \
+	VEOR V25.B16, V24.B16, V24.B16
 
 // func mulAdd4BatchNEON(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
-// rowBytes is a positive multiple of 64, k > 0.
+// rowBytes is a positive multiple of 16, k > 0.
 TEXT ·mulAdd4BatchNEON(SB), NOSPLIT, $0-72
 	MOVD  d0+0(FP), R0
 	MOVD  d1+8(FP), R1
@@ -290,77 +294,101 @@ TEXT ·mulAdd4BatchNEON(SB), NOSPLIT, $0-72
 	MOVD  rowBytes+56(FP), R7
 	MOVD  coeffs+64(FP), R8
 	MOVD  $·nibbles(SB), R9
-	VMOVI $15, V0.B16
+	VMOVI $15, V16.B16
+	CMP   $2, R6
+	BLT   nb1_check
 
-nb_outer:
-	VLD1 (R0), [V16.B16, V17.B16, V18.B16, V19.B16]
-	VLD1 (R1), [V20.B16, V21.B16, V22.B16, V23.B16]
-	VLD1 (R2), [V24.B16, V25.B16, V26.B16, V27.B16]
-	VLD1 (R3), [V28.B16, V29.B16, V30.B16, V31.B16]
-	MOVD R4, R11
-	MOVD R8, R12
-	MOVD R6, R10
+nb2_outer:
+	ARM64_LOAD_TBL(0, V0, V1)
+	ARM64_LOAD_TBL(1, V2, V3)
+	ARM64_LOAD_TBL(2, V4, V5)
+	ARM64_LOAD_TBL(3, V6, V7)
+	ARM64_LOAD_TBL(4, V8, V9)
+	ARM64_LOAD_TBL(5, V10, V11)
+	ARM64_LOAD_TBL(6, V12, V13)
+	ARM64_LOAD_TBL(7, V14, V15)
+	MOVD R0, R10
+	MOVD R1, R11
+	MOVD R2, R12
+	MOVD R3, R13
+	MOVD R4, R14
+	ADD  R5, R4, R15
+	MOVD R7, R16
 
-nb_inner:
-	VLD1  (R11), [V1.B16, V2.B16, V3.B16, V4.B16]
-	ARM64_LOAD_NIBBLES(0, V9, V10)
-	ARM64_LOAD_NIBBLES(1, V14, V15)
-	VUSHR $4, V1.B16, V5.B16
-	VUSHR $4, V2.B16, V6.B16
-	VUSHR $4, V3.B16, V7.B16
-	VUSHR $4, V4.B16, V8.B16
-	VAND  V0.B16, V1.B16, V1.B16
-	VAND  V0.B16, V2.B16, V2.B16
-	VAND  V0.B16, V3.B16, V3.B16
-	VAND  V0.B16, V4.B16, V4.B16
+nb2_inner:
+	VLD1.P 16(R14), [V17.B16]
+	VLD1.P 16(R15), [V19.B16]
+	VLD1   (R10), [V21.B16]
+	VLD1   (R11), [V22.B16]
+	VLD1   (R12), [V23.B16]
+	VLD1   (R13), [V24.B16]
+	VUSHR  $4, V17.B16, V18.B16
+	VUSHR  $4, V19.B16, V20.B16
+	VAND   V16.B16, V17.B16, V17.B16
+	VAND   V16.B16, V19.B16, V19.B16
+	NEON_ACC4(V17, V18, V0, V1, V2, V3, V4, V5, V6, V7)
+	NEON_ACC4(V19, V20, V8, V9, V10, V11, V12, V13, V14, V15)
+	VST1.P [V21.B16], 16(R10)
+	VST1.P [V22.B16], 16(R11)
+	VST1.P [V23.B16], 16(R12)
+	VST1.P [V24.B16], 16(R13)
+	SUBS   $16, R16
+	BNE    nb2_inner
 
-	NEON_BATCH64_DST(V9, V10, V16, V17, V18, V19)
-	ARM64_LOAD_NIBBLES(2, V9, V10)
-	VEOR V11.B16, V18.B16, V18.B16
-	VEOR V12.B16, V19.B16, V19.B16
+	ADD R5<<1, R4, R4
+	ADD $8, R8
+	SUB $2, R6
+	CMP $2, R6
+	BGE nb2_outer
 
-	NEON_BATCH64_DST(V14, V15, V20, V21, V22, V23)
-	ARM64_LOAD_NIBBLES(3, V14, V15)
-	VEOR V11.B16, V22.B16, V22.B16
-	VEOR V12.B16, V23.B16, V23.B16
+nb1_check:
+	CBZ R6, nb_done
+	ARM64_LOAD_TBL(0, V0, V1)
+	ARM64_LOAD_TBL(1, V2, V3)
+	ARM64_LOAD_TBL(2, V4, V5)
+	ARM64_LOAD_TBL(3, V6, V7)
+	MOVD R0, R10
+	MOVD R1, R11
+	MOVD R2, R12
+	MOVD R3, R13
+	MOVD R4, R14
+	MOVD R7, R16
 
-	NEON_BATCH64_DST(V9, V10, V24, V25, V26, V27)
-	VEOR V11.B16, V26.B16, V26.B16
-	VEOR V12.B16, V27.B16, V27.B16
+nb1_inner:
+	VLD1.P 16(R14), [V17.B16]
+	VLD1   (R10), [V21.B16]
+	VLD1   (R11), [V22.B16]
+	VLD1   (R12), [V23.B16]
+	VLD1   (R13), [V24.B16]
+	VUSHR  $4, V17.B16, V18.B16
+	VAND   V16.B16, V17.B16, V17.B16
+	NEON_ACC4(V17, V18, V0, V1, V2, V3, V4, V5, V6, V7)
+	VST1.P [V21.B16], 16(R10)
+	VST1.P [V22.B16], 16(R11)
+	VST1.P [V23.B16], 16(R12)
+	VST1.P [V24.B16], 16(R13)
+	SUBS   $16, R16
+	BNE    nb1_inner
 
-	NEON_BATCH64_DST(V14, V15, V28, V29, V30, V31)
-	VEOR V11.B16, V30.B16, V30.B16
-	VEOR V12.B16, V31.B16, V31.B16
-
-	ADD  R5, R11
-	ADD  $4, R12
-	SUBS $1, R10
-	BNE  nb_inner
-
-	VST1.P [V16.B16, V17.B16, V18.B16, V19.B16], 64(R0)
-	VST1.P [V20.B16, V21.B16, V22.B16, V23.B16], 64(R1)
-	VST1.P [V24.B16, V25.B16, V26.B16, V27.B16], 64(R2)
-	VST1.P [V28.B16, V29.B16, V30.B16, V31.B16], 64(R3)
-	ADD    $64, R4
-	SUBS   $64, R7
-	BNE    nb_outer
+nb_done:
 	RET
 
-#define EOR3_BATCH64_DST(lo, hi, acc0, acc1, acc2, acc3) \
-	VTBL  V1.B16, [lo.B16], V11.B16;          \
-	VTBL  V5.B16, [hi.B16], V12.B16;          \
-	VTBL  V2.B16, [lo.B16], V13.B16;          \
-	VEOR3 V11.B16, V12.B16, acc0.B16, acc0.B16; \
-	VTBL  V6.B16, [hi.B16], V11.B16;          \
-	VTBL  V3.B16, [lo.B16], V12.B16;          \
-	VEOR3 V13.B16, V11.B16, acc1.B16, acc1.B16; \
-	VTBL  V7.B16, [hi.B16], V13.B16;          \
-	VTBL  V4.B16, [lo.B16], V11.B16;          \
-	VEOR3 V12.B16, V13.B16, acc2.B16, acc2.B16; \
-	VTBL  V8.B16, [hi.B16], V12.B16
+#define EOR3_ACC4(srcLo, srcHi, t0, t1, t2, t3, t4, t5, t6, t7) \
+	VTBL  srcLo.B16, [t0.B16], V25.B16;         \
+	VTBL  srcHi.B16, [t1.B16], V26.B16;         \
+	VTBL  srcLo.B16, [t2.B16], V27.B16;         \
+	VTBL  srcHi.B16, [t3.B16], V28.B16;         \
+	VEOR3 V25.B16, V26.B16, V21.B16, V21.B16;   \
+	VTBL  srcLo.B16, [t4.B16], V29.B16;         \
+	VTBL  srcHi.B16, [t5.B16], V30.B16;         \
+	VEOR3 V27.B16, V28.B16, V22.B16, V22.B16;   \
+	VTBL  srcLo.B16, [t6.B16], V31.B16;         \
+	VTBL  srcHi.B16, [t7.B16], V25.B16;         \
+	VEOR3 V29.B16, V30.B16, V23.B16, V23.B16;   \
+	VEOR3 V31.B16, V25.B16, V24.B16, V24.B16
 
 // func mulAdd4BatchEOR3(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
-// rowBytes is a positive multiple of 64, k > 0.
+// rowBytes is a positive multiple of 16, k > 0.
 TEXT ·mulAdd4BatchEOR3(SB), NOSPLIT, $0-72
 	MOVD  d0+0(FP), R0
 	MOVD  d1+8(FP), R1
@@ -372,54 +400,81 @@ TEXT ·mulAdd4BatchEOR3(SB), NOSPLIT, $0-72
 	MOVD  rowBytes+56(FP), R7
 	MOVD  coeffs+64(FP), R8
 	MOVD  $·nibbles(SB), R9
-	VMOVI $15, V0.B16
+	VMOVI $15, V16.B16
+	CMP   $2, R6
+	BLT   eb1_check
 
-eb_outer:
-	VLD1 (R0), [V16.B16, V17.B16, V18.B16, V19.B16]
-	VLD1 (R1), [V20.B16, V21.B16, V22.B16, V23.B16]
-	VLD1 (R2), [V24.B16, V25.B16, V26.B16, V27.B16]
-	VLD1 (R3), [V28.B16, V29.B16, V30.B16, V31.B16]
-	MOVD R4, R11
-	MOVD R8, R12
-	MOVD R6, R10
+eb2_outer:
+	ARM64_LOAD_TBL(0, V0, V1)
+	ARM64_LOAD_TBL(1, V2, V3)
+	ARM64_LOAD_TBL(2, V4, V5)
+	ARM64_LOAD_TBL(3, V6, V7)
+	ARM64_LOAD_TBL(4, V8, V9)
+	ARM64_LOAD_TBL(5, V10, V11)
+	ARM64_LOAD_TBL(6, V12, V13)
+	ARM64_LOAD_TBL(7, V14, V15)
+	MOVD R0, R10
+	MOVD R1, R11
+	MOVD R2, R12
+	MOVD R3, R13
+	MOVD R4, R14
+	ADD  R5, R4, R15
+	MOVD R7, R16
 
-eb_inner:
-	VLD1  (R11), [V1.B16, V2.B16, V3.B16, V4.B16]
-	ARM64_LOAD_NIBBLES(0, V9, V10)
-	ARM64_LOAD_NIBBLES(1, V14, V15)
-	VUSHR $4, V1.B16, V5.B16
-	VUSHR $4, V2.B16, V6.B16
-	VUSHR $4, V3.B16, V7.B16
-	VUSHR $4, V4.B16, V8.B16
-	VAND  V0.B16, V1.B16, V1.B16
-	VAND  V0.B16, V2.B16, V2.B16
-	VAND  V0.B16, V3.B16, V3.B16
-	VAND  V0.B16, V4.B16, V4.B16
+eb2_inner:
+	VLD1.P 16(R14), [V17.B16]
+	VLD1.P 16(R15), [V19.B16]
+	VLD1   (R10), [V21.B16]
+	VLD1   (R11), [V22.B16]
+	VLD1   (R12), [V23.B16]
+	VLD1   (R13), [V24.B16]
+	VUSHR  $4, V17.B16, V18.B16
+	VUSHR  $4, V19.B16, V20.B16
+	VAND   V16.B16, V17.B16, V17.B16
+	VAND   V16.B16, V19.B16, V19.B16
+	EOR3_ACC4(V17, V18, V0, V1, V2, V3, V4, V5, V6, V7)
+	EOR3_ACC4(V19, V20, V8, V9, V10, V11, V12, V13, V14, V15)
+	VST1.P [V21.B16], 16(R10)
+	VST1.P [V22.B16], 16(R11)
+	VST1.P [V23.B16], 16(R12)
+	VST1.P [V24.B16], 16(R13)
+	SUBS   $16, R16
+	BNE    eb2_inner
 
-	EOR3_BATCH64_DST(V9, V10, V16, V17, V18, V19)
-	ARM64_LOAD_NIBBLES(2, V9, V10)
-	VEOR3 V11.B16, V12.B16, V19.B16, V19.B16
+	ADD R5<<1, R4, R4
+	ADD $8, R8
+	SUB $2, R6
+	CMP $2, R6
+	BGE eb2_outer
 
-	EOR3_BATCH64_DST(V14, V15, V20, V21, V22, V23)
-	ARM64_LOAD_NIBBLES(3, V14, V15)
-	VEOR3 V11.B16, V12.B16, V23.B16, V23.B16
+eb1_check:
+	CBZ R6, eb_done
+	ARM64_LOAD_TBL(0, V0, V1)
+	ARM64_LOAD_TBL(1, V2, V3)
+	ARM64_LOAD_TBL(2, V4, V5)
+	ARM64_LOAD_TBL(3, V6, V7)
+	MOVD R0, R10
+	MOVD R1, R11
+	MOVD R2, R12
+	MOVD R3, R13
+	MOVD R4, R14
+	MOVD R7, R16
 
-	EOR3_BATCH64_DST(V9, V10, V24, V25, V26, V27)
-	VEOR3 V11.B16, V12.B16, V27.B16, V27.B16
+eb1_inner:
+	VLD1.P 16(R14), [V17.B16]
+	VLD1   (R10), [V21.B16]
+	VLD1   (R11), [V22.B16]
+	VLD1   (R12), [V23.B16]
+	VLD1   (R13), [V24.B16]
+	VUSHR  $4, V17.B16, V18.B16
+	VAND   V16.B16, V17.B16, V17.B16
+	EOR3_ACC4(V17, V18, V0, V1, V2, V3, V4, V5, V6, V7)
+	VST1.P [V21.B16], 16(R10)
+	VST1.P [V22.B16], 16(R11)
+	VST1.P [V23.B16], 16(R12)
+	VST1.P [V24.B16], 16(R13)
+	SUBS   $16, R16
+	BNE    eb1_inner
 
-	EOR3_BATCH64_DST(V14, V15, V28, V29, V30, V31)
-	VEOR3 V11.B16, V12.B16, V31.B16, V31.B16
-
-	ADD  R5, R11
-	ADD  $4, R12
-	SUBS $1, R10
-	BNE  eb_inner
-
-	VST1.P [V16.B16, V17.B16, V18.B16, V19.B16], 64(R0)
-	VST1.P [V20.B16, V21.B16, V22.B16, V23.B16], 64(R1)
-	VST1.P [V24.B16, V25.B16, V26.B16, V27.B16], 64(R2)
-	VST1.P [V28.B16, V29.B16, V30.B16, V31.B16], 64(R3)
-	ADD    $64, R4
-	SUBS   $64, R7
-	BNE    eb_outer
+eb_done:
 	RET
