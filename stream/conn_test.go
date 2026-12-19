@@ -911,7 +911,7 @@ func TestALonePacketIsFollowedByItsRepairs(t *testing.T) {
 		{0.30, 60, false, 0},
 	} {
 		var out [][]byte
-		conn := newConn(Config{Client: true, TailRepair: c.ahead, Send: func(p []byte) error { out = append(out, p); return nil }})
+		conn := newConn(Config{Client: true, TailRepair: c.ahead, FECMode: FECHalf, Send: func(p []byte) error { out = append(out, p); return nil }})
 		conn.loss.share, conn.loss.seen = c.loss, lossSpan
 		s, _ := conn.Open("x:1")
 		s.sendQ.push(randomBytes(c.bytes))
@@ -1449,7 +1449,7 @@ func TestNothingIsSentTwice(t *testing.T) {
 			return false
 		}
 		for _, f := range fs {
-			if f.typ == fRepair && target != 0 && repairsLost < 5 {
+			if isRepairFrame(f.typ) && target != 0 && repairsLost < 5 {
 				repairsLost++ // the first round of repairs, whole, and most of the second
 				return true
 			}

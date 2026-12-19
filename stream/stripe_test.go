@@ -222,11 +222,11 @@ func TestAListenersNextRequestIsSizedByWhatTheFarEndCounted(t *testing.T) {
 	h.turn(h.a)
 	repairs := 0
 	for _, p := range h.ab {
-		if has(p, fRepair) {
+		if hasRepair(p) {
 			repairs++
 		}
 	}
-	if repairs < 3 {
+	if repairs < 2 {
 		t.Errorf("a request of 300 bytes on a path that loses %.0f %% of this end's packets went with %d repairs", 100*lostShare, repairs)
 	}
 	t.Logf("%d of the listener's %d packets lost (%.3f); it was told %.3f over %d; its request went with %d repairs",
@@ -293,7 +293,7 @@ func TestAFirstResponseIsSizedByWhatTheTunnelCounted(t *testing.T) {
 		h.wait(stripeQuiet)
 		h.turn(h.b)
 		for _, p := range h.ba {
-			if has(p, fRepair) {
+			if hasRepair(p) {
 				n++
 			}
 		}
@@ -306,8 +306,8 @@ func TestAFirstResponseIsSizedByWhatTheTunnelCounted(t *testing.T) {
 	if told.seen != 400 || told.share < 0.19 || told.share > 0.21 {
 		t.Fatalf("the answering end was told %v over %d, the tunnel counted 80 lost of 400", told.share, told.seen)
 	}
-	// 64 kB is some 55 packets, a fifth of them 11, two repairs to a packet.
-	if n < 22 {
+	// 64 kB is some 55 packets, a fifth of them ~11 full-packet repairs (or ~22 half).
+	if n < 11 {
 		t.Errorf("a first response of 64 kB on a path losing a fifth went with %d repairs", n)
 	}
 	t.Logf("a first response of 64 kB, the far end having been told of a fifth lost: %d repairs behind it", n)
@@ -327,7 +327,7 @@ func TestAFirstRequestIsSizedByTheWayBackUntilItsOwnWayIsCounted(t *testing.T) {
 		h.wait(stripeQuiet)
 		h.turn(h.a)
 		for _, p := range h.ab {
-			if has(p, fRepair) {
+			if hasRepair(p) {
 				n++
 			}
 		}
@@ -558,7 +558,7 @@ func TestALostPacketIsRebuiltFromRepairs(t *testing.T) {
 	}
 	repairs := 0
 	h.trip(func(i int, p []byte) bool { // a's repairs go: the first of them is lost
-		if !has(p, fRepair) {
+		if !hasRepair(p) {
 			t.Fatalf("a sent something other than repairs: %v", describePacket(p))
 		}
 		repairs++
@@ -568,7 +568,7 @@ func TestALostPacketIsRebuiltFromRepairs(t *testing.T) {
 	if string(got) != string(data) {
 		t.Fatalf("after %d repairs, one of them lost: %d of %d bytes", repairs, len(got), len(data))
 	}
-	if repairs < 5 || h.b.rebuilt != 2 {
+	if repairs < 3 || h.b.rebuilt != 2 {
 		t.Fatalf("%d repairs for two lost packets and a lost repair to allow for, %d packets rebuilt", repairs, h.b.rebuilt)
 	}
 	h.trip(nil, nil) // whatever acknowledgement is left
@@ -592,7 +592,7 @@ func TestRepairsAheadRebuildOnArrival(t *testing.T) {
 	h.wait(stripeQuiet)
 	h.turn(h.a) // the sender has been silent: the repairs follow
 	repairs := len(h.ab) - before
-	if before < 24 || repairs < 16 {
+	if before < 24 || repairs < 10 {
 		t.Fatalf("%d packets, then %d repairs: want the data and repairs to make sure of it at a fifth lost", before, repairs)
 	}
 	n, r := 0, 0
@@ -698,14 +698,14 @@ func TestAProbeTimeoutSendsRepairs(t *testing.T) {
 	h.wait(h.a.pto())
 	probes := 0
 	h.trip(func(i int, p []byte) bool {
-		if !has(p, fRepair) {
+		if !hasRepair(p) {
 			t.Fatalf("the probe timeout sent %v, want repairs", describePacket(p))
 		}
 		probes++
 		return probes == 2
 	}, nil)
-	if h.a.ptoTotal != 1 || probes < 4 {
-		t.Fatalf("%d probe timeouts, %d repairs: want one timeout and four repairs at least", h.a.ptoTotal, probes)
+	if h.a.ptoTotal != 1 || probes < 2 {
+		t.Fatalf("%d probe timeouts, %d repairs: want one timeout and two repairs at least", h.a.ptoTotal, probes)
 	}
 	peer := h.peer()
 	if got := taken(peer); string(got) != "a request" {
@@ -898,6 +898,19 @@ func TestStripesUnderRandomLoss(t *testing.T) {
 	}
 }
 
+func hasRepair(p []byte) bool {
+	_, _, fs, err := parsePacket(p)
+	if err != nil {
+		return false
+	}
+	for _, f := range fs {
+		if isRepairFrame(f.typ) {
+			return true
+		}
+	}
+	return false
+}
+
 // describePacket names a packet's frames, for a failure's message.
 func describePacket(p []byte) string {
 	pn, below, fs, err := parsePacket(p)
@@ -907,7 +920,7 @@ func describePacket(p []byte) string {
 	s := "packet " + strconv.FormatUint(pn, 10) + " (watermark " + strconv.FormatUint(pn-below, 10) + "):"
 	for _, f := range fs {
 		s += " " + map[byte]string{fStream: "stream", fMaxData: "maxdata", fReset: "reset", fOpen: "open", fPing: "ping",
-			fRepair: "repair", fTally: "tally", fAckFreq: "ackfreq", fDatagram: "datagram"}[f.typ]
+			fRepair: "repair", fRepairFull: "repair-full", fRepairH12: "repair-h12", fTally: "tally", fAckFreq: "ackfreq", fDatagram: "datagram"}[f.typ]
 	}
 	return s
 }
@@ -1008,7 +1021,7 @@ func TestAnAckInARebuiltPacketIsNotRead(t *testing.T) {
 	h.turn(h.b)
 	h.wait(stripeQuiet)
 	h.turn(h.b) // its repairs
-	if len(h.ba) < 3 || !has(h.ba[0], fTally) || !has(h.ba[0], fStream) || !has(h.ba[1], fRepair) {
+	if len(h.ba) < 2 || !has(h.ba[0], fTally) || !has(h.ba[0], fStream) || !hasRepair(h.ba[1]) {
 		t.Fatalf("the far end sent %d packets, the first %s: want data with the report, then repairs", len(h.ba), describePacket(h.ba[0]))
 	}
 	h.wait(700 * time.Millisecond) // the path is slow to bring the repairs, and loses the packet
@@ -1081,12 +1094,12 @@ func TestAStripeIsARoundTripsPackets(t *testing.T) {
 	h.turn(h.a)
 	for _, p := range h.ab {
 		_, _, fs, _ := parsePacket(p)
-		if len(fs) != 1 || fs[0].typ != fRepair || fs[0].off != h.a.stripes[0].first || fs[0].id != stripeMax || fs[0].max != h.a.stripes[0].span {
+		if len(fs) != 1 || !isRepairFrame(fs[0].typ) || fs[0].off != h.a.stripes[0].first || fs[0].id != stripeMax || fs[0].max != h.a.stripes[0].span {
 			t.Fatalf("after thirty packets of the first stripe were lost a sent %s", describePacket(p))
 		}
 	}
-	if len(h.ab) < 60 {
-		t.Fatalf("%d repairs for thirty lost packets, two symbols each", len(h.ab))
+	if len(h.ab) < 30 {
+		t.Fatalf("%d repairs for thirty lost packets", len(h.ab))
 	}
 	h.wait(20 * time.Millisecond)
 	h.deliver(h.b, nil)

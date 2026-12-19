@@ -315,8 +315,11 @@ type stripe struct {
 	done    bool          // whole at the far end, or nothing more to be done for it
 	touched bool          // something about it changed since it was last reviewed
 
-	block *fec.Block // its packets laid out for coding, once a repair is wanted
-	nextR int        // the next repair's index
+	profile       stripeProfile // wire/FEC coding profile, frozen before first repair
+	symPerPkt     int           // F: symbols per packet (1 for full-packet, 2 for legacy half-packet)
+	profileFrozen bool          // true once profile cannot change
+	enc           stripeEncoder // its packets laid out for coding, once a repair is wanted
+	nextR         int           // the next repair's index
 
 	fly    int // packets of it on their way: numbered at or above the settled mark of the report that last spoke of it
 	must   int // packets of it with something that has to arrive
@@ -341,9 +344,10 @@ type stripe struct {
 	queued bool // in the connection's queue of stripes to supply
 	tail   bool // supplied when the sender stopped: its repairs are not held to the window
 
-	// Cached coveredTarget(wantP, wantNeed, wantSrcs, wantAim, wantLimit) so
-	// stripeWants does not recompute binomial PMFs on every repair sent.
+	// Cached coveredTargetF(wantP, wantF, wantNeed, wantSrcs, wantAim, wantLimit)
+	// so stripeWants does not recompute binomial PMFs on every repair sent.
 	wantValid bool
+	wantF     int
 	wantP     float64
 	wantNeed  int
 	wantSrcs  int
@@ -352,6 +356,14 @@ type stripe struct {
 	wantReps  int
 
 	burstRate float64 // the rate of the short burst it went in, if it did: its repairs go as fast
+}
+
+// F is how many FEC symbols each source packet in this stripe produces (1 or 2).
+func (s *stripe) F() int {
+	if s.symPerPkt > 0 {
+		return s.symPerPkt
+	}
+	return 2
 }
 
 // settled says nothing more is to be done for a stripe: all that has to
@@ -372,9 +384,25 @@ func (s *stripe) settled() bool {
 func (s *stripe) missing() int { return max(s.k-s.fly-s.got, 0) }
 
 // need is how many symbols a stripe is short of, if what is on its way of
-// its packets arrives: two for each packet missing, less the repairs there.
+// its packets arrives: F for each packet missing, less the repairs there.
+// Signed so surplus repairs can offset subsequent in-flight source losses.
 func (s *stripe) need() int {
-	return 2*s.missing() - s.repGot
+	return s.F()*s.missing() - s.repGot
+}
+
+// repFlyLimit returns the maximum number of repairs allowed in flight at once
+// for s, enforcing both a packet cap (2*F*k+8) and a byte cap (~2*s.size) so
+// switching from F=2 to F=1 never doubles in-flight repair bytes while still
+// allowing high-loss (e.g. 65%) first batches without choking.
+func (s *stripe) repFlyLimit() int {
+	f := s.F()
+	pktLimit := 2*f*len(s.members) + 8
+	if s.maxOwn <= 0 || s.size <= 0 {
+		return pktLimit
+	}
+	repBytes := max(s.repairSymLen(), 1)
+	byteLimit := max(2*s.size+8*repBytes, 16*repBytes)
+	return min(pktLimit, byteLimit/repBytes)
 }
 
 // watermark is the number of the first packet of the oldest stripe still to
@@ -439,11 +467,70 @@ func member(frames []sentFrame) (is, must bool) {
 	return is, must
 }
 
+// initialStripeProfile returns the initial coding profile for a newly opened
+// stripe and whether that profile is already frozen (before first repair).
+func (c *Conn) initialStripeProfile(forceHalf bool) (stripeProfile, bool) {
+	if forceHalf {
+		return profileHalfDense, true
+	}
+	switch c.cfg.FECMode {
+	case FECHalf:
+		return profileHalfDense, true
+	case FECFull:
+		return profileFullDense, true
+	case FECH12:
+		if c.codecs[profileH12] != nil {
+			return profileH12, true
+		}
+		return profileFullDense, true
+	default: // FECAuto
+		if c.codecs[profileH12] != nil {
+			// Phase 3B dynamic selection: F=1 is frozen now; exact dense vs H12
+			// profile freezes on the first repair based on k and wantReps.
+			return profileFullDense, false
+		}
+		return profileFullDense, true
+	}
+}
+
+// freezeStripeProfile locks s.profile before the first repair symbol is built.
+func (c *Conn) freezeStripeProfile(s *stripe) {
+	if s.profileFrozen {
+		return
+	}
+	s.profileFrozen = true
+	if s.F() == 2 {
+		s.profile = profileHalfDense
+		return
+	}
+	if c.cfg.FECMode == FECAuto && c.codecs[profileH12] != nil {
+		// Short stripes, small initial repair targets, or PTO-only probes stay
+		// on dense F=1; larger stripes with substantial repair demand use H12.
+		want := s.wantReps
+		if s.poke == 0 && s.k >= 64 && want >= 24 {
+			s.profile = profileH12
+			return
+		}
+	}
+	s.profile = profileFullDense
+}
+
+func (c *Conn) codecFor(p stripeProfile) stripeCodec {
+	if int(p) < len(c.codecs) && c.codecs[p] != nil {
+		return c.codecs[p]
+	}
+	if p == profileHalfDense {
+		return halfDenseCodec{}
+	}
+	return fullDenseCodec{}
+}
+
 // stripeAdd puts a packet just built, b, in the stripe stripeFor gave for
 // it, opening one if there was none.
-func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must bool) {
+func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, must, forceHalf bool) {
 	if s == nil {
-		s = &stripe{first: p.pn}
+		prof, frozen := c.initialStripeProfile(forceHalf)
+		s = &stripe{first: p.pn, profile: prof, symPerPkt: prof.symPerPkt(), profileFrozen: frozen}
 		c.stripes = append(c.stripes, s)
 		c.open = s
 		c.live++
@@ -549,8 +636,7 @@ func (c *Conn) stripeQueue(s *stripe) {
 }
 
 // stripeWants says whether a stripe is to be sent a repair now: by the loss
-// as it is measured now, never more on their way than four to each of its
-// packets, twice what rebuilds all of them.
+// as it is measured now, bounded by both packet and byte in-flight limits.
 func (c *Conn) stripeWants(s *stripe) bool {
 	if s.done {
 		return false
@@ -558,7 +644,8 @@ func (c *Conn) stripeWants(s *stripe) bool {
 	if s.poke > 0 {
 		return true
 	}
-	limit := 4*len(s.members) + 8
+	f := s.F()
+	limit := s.repFlyLimit()
 	if s.aim > 0 && s.repFly < limit {
 		srcs := 0
 		if s.ahead {
@@ -575,9 +662,9 @@ func (c *Conn) stripeWants(s *stripe) bool {
 			p = min(p, c.cc.lossDown)
 		}
 		need := s.need()
-		if !s.wantValid || s.wantP != p || s.wantNeed != need || s.wantSrcs != srcs || s.wantAim != s.aim || s.wantLimit != limit {
-			s.wantReps = c.coveredTarget(p, need, srcs, s.aim, limit)
-			s.wantValid, s.wantP, s.wantNeed, s.wantSrcs, s.wantAim, s.wantLimit = true, p, need, srcs, s.aim, limit
+		if !s.wantValid || s.wantF != f || s.wantP != p || s.wantNeed != need || s.wantSrcs != srcs || s.wantAim != s.aim || s.wantLimit != limit {
+			s.wantReps = c.coveredTargetF(p, f, need, srcs, s.aim, limit)
+			s.wantValid, s.wantF, s.wantP, s.wantNeed, s.wantSrcs, s.wantAim, s.wantLimit = true, f, p, need, srcs, s.aim, limit
 		}
 		if s.repFly < s.wantReps {
 			return true
@@ -634,7 +721,7 @@ func (c *Conn) stripeReview(s *stripe, now time.Time) {
 		}
 		return
 	}
-	if conf := s.sure(); s.aim < conf && c.covered(c.sizing().sized(false), need, 0, s.repFly) < 1-conf {
+	if conf := s.sure(); s.aim < conf && c.coveredF(c.sizing().sized(false), s.F(), need, 0, s.repFly) < 1-conf {
 		c.stripeAim(s, conf, false)
 	}
 }
@@ -681,7 +768,11 @@ func (c *Conn) stripeDone(s *stripe) {
 	for _, p := range s.members {
 		p.b = nil
 	}
-	s.members, s.reps, s.block = nil, nil, nil
+	if s.enc != nil {
+		s.enc.Release()
+		s.enc = nil
+	}
+	s.members, s.reps = nil, nil
 	c.updateInflight()
 }
 
@@ -721,8 +812,10 @@ func (c *Conn) stripeProbe(now time.Time) *stripe {
 			c.stripeClose(s, now, 0)
 		}
 		if s.poke == 0 {
-			s.poke = 4
-			for p := c.sizing().sized(true); s.poke < 16 && c.covered(p, 2, 0, s.poke) < s.sure(); {
+			f := s.F()
+			s.poke = 2 * f
+			maxPoke := 8 * f
+			for p := c.sizing().sized(true); s.poke < maxPoke && c.coveredF(p, f, f, 0, s.poke) < s.sure(); {
 				s.poke++
 			}
 		}
@@ -733,31 +826,45 @@ func (c *Conn) stripeProbe(now time.Time) *stripe {
 }
 
 // repairSymLen returns the exact wire length E of one coded repair symbol for
-// s without building the FEC block or advancing s.nextR.
+// s without building the FEC encoder or advancing s.nextR.
 func (s *stripe) repairSymLen() int {
-	if s.block != nil {
-		return s.block.E()
+	if s.enc != nil {
+		return s.enc.E()
+	}
+	if s.F() == 1 {
+		return s.maxOwn + fec.SymOverhead
 	}
 	return (s.maxOwn+1)/2 + fec.SymOverhead
 }
 
-// stripeRepair makes the next repair of a stripe.
-func (c *Conn) stripeRepair(s *stripe) (seed uint32, sym []byte) {
-	if s.block == nil {
-		src := make([][]byte, 0, 2*len(s.members))
-		for _, p := range s.members {
-			h := (len(p.b) + 1) / 2
-			src = append(src, p.b[:h], p.b[h:])
+// stripeRepair makes the next repair of a stripe and returns its wire frame
+// type, identifier (seed or rowID), and coded symbol bytes.
+func (c *Conn) stripeRepair(s *stripe) (typ byte, id uint32, sym []byte) {
+	if s.enc == nil {
+		c.freezeStripeProfile(s)
+		src := make([][]byte, len(s.members))
+		for i, p := range s.members {
+			src[i] = p.b
 		}
-		s.block = fec.NewBlock(src)
+		enc, err := c.codecFor(s.profile).NewEncoder(s.first, src)
+		if err != nil {
+			if s.F() == 2 {
+				s.profile = profileHalfDense
+				enc, _ = halfDenseCodec{}.NewEncoder(s.first, src)
+			} else {
+				s.profile = profileFullDense
+				enc, _ = fullDenseCodec{}.NewEncoder(s.first, src)
+			}
+		}
+		s.enc = enc
 		for _, p := range s.members {
-			p.b = nil // the block holds them now
+			p.b = nil // the encoder holds its own copy now
 		}
 		c.repaired++
 	}
-	seed, sym = s.block.Repair(s.nextR)
+	id, sym = s.enc.Repair(s.nextR)
 	s.nextR++
-	return seed, sym
+	return s.profile.frameType(), id, sym
 }
 
 // quiet notes that the sender has stopped: it has nothing more to send for
@@ -816,33 +923,58 @@ func (c *Conn) quietTimer(now time.Time) {
 
 const binomTailCutoff = 1e-18
 
-// covered is the chance that a stripe short of need symbols gets them from
-// what is on its way: reps repairs, a symbol each, and srcs of its own
-// packets, each of which leaves it two symbols shorter if it is lost. Each is
-// lost with chance p.
+// covered is the chance that a two-half (F=2) stripe short of need symbols gets
+// them from what is on its way.
 func covered(p float64, need, srcs, reps int) float64 {
+	return coveredF(p, 2, need, srcs, reps)
+}
+
+// coveredF is the chance that a stripe with f symbols per packet (f=1 or f=2),
+// short of need symbols, gets them from reps in-flight repairs and srcs
+// in-flight source packets, each lost independently with probability p.
+func coveredF(p float64, f, need, srcs, reps int) float64 {
 	var atStack [128]float64
 	var srcStack [128]float64
-	return coveredWithBuf(p, need, srcs, reps, atStack[:], srcStack[:])
+	return coveredWithBufF(p, f, need, srcs, reps, atStack[:], srcStack[:])
 }
 
 func (c *Conn) covered(p float64, need, srcs, reps int) float64 {
+	return c.coveredF(p, 2, need, srcs, reps)
+}
+
+func (c *Conn) coveredF(p float64, f, need, srcs, reps int) float64 {
+	if f == 1 {
+		total := srcs + reps
+		if cap(c.covAt) <= total {
+			c.covAt = make([]float64, total+1)
+		}
+		return coveredWithBufF(p, 1, need, srcs, reps, c.covAt[:total+1], nil)
+	}
 	if cap(c.covAt) <= reps {
 		c.covAt = make([]float64, reps+1)
 	}
 	if srcs > 0 && cap(c.covSrc) <= srcs {
 		c.covSrc = make([]float64, srcs+1)
 	}
-	return coveredWithBuf(p, need, srcs, reps, c.covAt[:reps+1], c.covSrc[:cap(c.covSrc)])
+	return coveredWithBufF(p, f, need, srcs, reps, c.covAt[:reps+1], c.covSrc[:cap(c.covSrc)])
 }
 
 // coveredTarget returns the smallest r in [0, limit] such that
 // covered(p, need, srcs, r) >= aim, or limit if none below limit suffices.
 func (c *Conn) coveredTarget(p float64, need, srcs int, aim float64, limit int) int {
+	return c.coveredTargetF(p, 2, need, srcs, aim, limit)
+}
+
+// coveredTargetF returns the smallest r in [0, limit] such that
+// coveredF(p, f, need, srcs, r) >= aim, or limit if none below limit suffices.
+func (c *Conn) coveredTargetF(p float64, f, need, srcs int, aim float64, limit int) int {
 	if limit <= 0 {
 		return 0
 	}
 	if need <= 0 && srcs == 0 {
+		return 0
+	}
+	if f*srcs+need <= 0 {
 		return 0
 	}
 	if p <= 0 {
@@ -855,7 +987,7 @@ func (c *Conn) coveredTarget(p float64, need, srcs int, aim float64, limit int) 
 	hi := limit
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if c.covered(p, need, srcs, mid) >= aim {
+		if c.coveredF(p, f, need, srcs, mid) >= aim {
 			hi = mid
 		} else {
 			lo = mid + 1
@@ -864,8 +996,11 @@ func (c *Conn) coveredTarget(p float64, need, srcs int, aim float64, limit int) 
 	return lo
 }
 
-func coveredWithBuf(p float64, need, srcs, reps int, atBuf, srcBuf []float64) float64 {
+func coveredWithBufF(p float64, f, need, srcs, reps int, atBuf, srcBuf []float64) float64 {
 	if need <= 0 && srcs == 0 {
+		return 1
+	}
+	if f*srcs+need <= 0 {
 		return 1
 	}
 	if p <= 0 {
@@ -879,6 +1014,31 @@ func coveredWithBuf(p float64, need, srcs, reps int, atBuf, srcBuf []float64) fl
 	}
 	if reps < need {
 		return 0
+	}
+	if f == 1 {
+		// Exact single binomial tail: Pr[Bin(srcs+reps, 1-p) >= srcs+need].
+		total := srcs + reps
+		target := srcs + need
+		if target <= 0 {
+			return 1
+		}
+		if target > total {
+			return 0
+		}
+		row := atBuf
+		if len(row) <= total {
+			row = make([]float64, total+1)
+		}
+		lo, hi := binomRowRange(row, total, 1-p)
+		if target > hi {
+			return 0
+		}
+		sum := 0.0
+		start := max(target, lo)
+		for m := hi; m >= start; m-- {
+			sum += row[m]
+		}
+		return min(sum, 1.0)
 	}
 	atLeast := atBuf
 	if len(atLeast) <= reps {
@@ -912,7 +1072,7 @@ func coveredWithBuf(p float64, need, srcs, reps int, atBuf, srcBuf []float64) fl
 	slo, shi := binomRowRange(srcRow, srcs, p)
 	chance := 0.0
 	for y := slo; y <= shi; y++ {
-		m := need + 2*y
+		m := need + f*y
 		if m > ahi {
 			break
 		}
@@ -1103,31 +1263,42 @@ func (r *recvStore) slot(pn uint64) *recvSlot {
 type recvSet struct {
 	first, span uint64
 	k, e        int
+	profile     stripeProfile
+	hasMeta     bool // true once span/k/e/profile are set from the first repair
 	got         int  // packets of it that arrived
 	whole       bool // every packet of it is here: arrived or rebuilt
-	rebuilding  bool // async fec.Rebuild in flight for this stripe
+	rebuilding  bool // async decode in flight for this stripe
 	repairs     []recvRepair
 }
 
+func (s *recvSet) F() int {
+	if !s.hasMeta {
+		return 2
+	}
+	return s.profile.symPerPkt()
+}
+
 type rebuildJob struct {
-	first      uint64
-	missing    int
-	usedRep    int
-	e          int
-	missingIdx []int
-	halves     [][]byte
-	reps       []fec.Repair
+	first   uint64
+	k, e    int
+	profile stripeProfile
+	missing int
+	usedRep int
+	have    [][]byte
+	eqs     []stripeEquation
 }
 
 type rebuildResult struct {
 	first   uint64
+	profile stripeProfile
 	missing int
 	usedRep int
-	rebuilt [][]byte
+	res     *stripeDecodeResult
+	err     error
 }
 
 type recvRepair struct {
-	seed  uint32
+	id    uint32 // seed (dense) or rowID (H12)
 	coded []byte
 }
 
@@ -1211,6 +1382,10 @@ func (c *Conn) findSet(first uint64) (int, bool) {
 
 // onRepair takes a repair symbol and rebuilds what it can.
 func (c *Conn) onRepair(f *frame, now time.Time) {
+	prof, ok := profileForFrame(f.typ)
+	if !ok {
+		return
+	}
 	first, span, k := f.off, f.max, int(f.id)
 	c.repairsIn++
 	if first != 0 && first < c.store.base {
@@ -1227,13 +1402,23 @@ func (c *Conn) onRepair(f *frame, now time.Time) {
 		return
 	}
 	set := c.setOf(first)
-	if set.k == 0 {
-		set.span, set.k, set.e = span, k, len(f.data)
+	if !set.hasMeta {
+		set.span, set.k, set.e, set.profile, set.hasMeta = span, k, len(f.data), prof, true
 	}
-	if set.span != span || set.k != k || len(f.data) != set.e || len(set.repairs) >= 2*k+8 {
+	if set.span != span || set.k != k || len(f.data) != set.e || set.profile != prof {
 		return
 	}
-	set.repairs = append(set.repairs, recvRepair{f.seed, append([]byte(nil), f.data...)})
+	// Deduplicate by (first, profile, id) before checking storage caps so
+	// repeated rows cannot fill the buffer and crowd out fresh equations.
+	for _, r := range set.repairs {
+		if r.id == f.seed {
+			return
+		}
+	}
+	if len(set.repairs) >= set.F()*k+16 {
+		return
+	}
+	set.repairs = append(set.repairs, recvRepair{id: f.seed, coded: append([]byte(nil), f.data...)})
 	c.setTry(set, now)
 }
 
@@ -1272,11 +1457,47 @@ func (c *Conn) setsOnData(first uint64, now time.Time) {
 	}
 }
 
+// validateRebuilt checks every recovered packet in res against set's bounds,
+// wire framing, stripe first/index alignment, PN uniqueness/order, and
+// recvStore span before committing setWhole + onRebuilt.
+func (c *Conn) validateRebuilt(set *recvSet, missingIdx []int, packets [][]byte) bool {
+	if len(packets) == 0 || len(missingIdx) != len(packets) {
+		return false
+	}
+	var frameBuf [8]frame
+	var prevPN uint64
+	for j, pkt := range packets {
+		if len(pkt) == 0 {
+			return false
+		}
+		pn, _, frames, err := parsePacketInto(pkt, frameBuf[:0], nil)
+		if err != nil || pn == 0 {
+			return false
+		}
+		if pn < set.first || pn > set.first+set.span {
+			return false
+		}
+		if pn >= c.store.base && pn-c.store.base >= maxRecvSpan {
+			return false
+		}
+		of, idx := memberOf(pn, frames)
+		if of != set.first || idx != missingIdx[j] {
+			return false
+		}
+		if j > 0 && pn <= prevPN {
+			return false
+		}
+		prevPN = pn
+	}
+	return true
+}
+
 // setTry rebuilds a set's missing packets if its repairs suffice.
 func (c *Conn) setTry(set *recvSet, now time.Time) {
-	if set.k == 0 || set.whole {
+	if !set.hasMeta || set.k == 0 || set.whole {
 		return // no repair of it has come, or none is needed
 	}
+	f := set.F()
 	// set.got >= set.k - trueMissing, so estMissing <= trueMissing. Skip the
 	// O(span) gather scan until enough repairs have arrived or all originals
 	// are here.
@@ -1284,7 +1505,7 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	if set.rebuilding && estMissing > 0 {
 		return
 	}
-	if estMissing > 0 && len(set.repairs) < 2*estMissing {
+	if estMissing > 0 && len(set.repairs) < f*estMissing {
 		return // wait for more
 	}
 	have, missing := c.gather(set)
@@ -1300,73 +1521,58 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	if set.rebuilding {
 		return
 	}
-	if len(set.repairs) < 2*missing {
+	needSyms := f * missing
+	if len(set.repairs) < needSyms {
 		return // wait for more
 	}
 	if c.cfg.AsyncRebuild {
-		halves := make([][]byte, 2*set.k)
-		missingIdx := make([]int, 0, missing)
-		for i, b := range have {
-			if b != nil {
-				h := (len(b) + 1) / 2
-				halves[2*i], halves[2*i+1] = b[:h], b[h:]
-			} else {
-				missingIdx = append(missingIdx, i)
-			}
-		}
-		reps := make([]fec.Repair, len(set.repairs))
+		haveSnap := make([][]byte, set.k)
+		copy(haveSnap, have)
+		eqs := make([]stripeEquation, len(set.repairs))
 		for i, r := range set.repairs {
-			reps[i] = fec.Repair{Seed: r.seed, Coded: r.coded}
+			eqs[i] = stripeEquation{ID: r.id, Coded: r.coded}
 		}
 		set.rebuilding = true
 		c.enqueueRebuild(rebuildJob{
-			first:      set.first,
-			missing:    missing,
-			usedRep:    len(reps),
-			e:          set.e,
-			missingIdx: missingIdx,
-			halves:     halves,
-			reps:       reps,
+			first:   set.first,
+			k:       set.k,
+			e:       set.e,
+			profile: set.profile,
+			missing: missing,
+			usedRep: len(eqs),
+			have:    haveSnap,
+			eqs:     eqs,
 		})
 		return
 	}
-	if cap(c.syncHalves) < 2*set.k {
-		c.syncHalves = make([][]byte, 2*set.k)
+	dec := c.syncDecoders[set.profile]
+	if dec == nil {
+		dec = c.codecFor(set.profile).NewDecoder()
+		c.syncDecoders[set.profile] = dec
 	}
-	halves := c.syncHalves[:2*set.k]
-	clear(halves)
-	for i, b := range have {
-		if b != nil {
-			h := (len(b) + 1) / 2
-			halves[2*i], halves[2*i+1] = b[:h], b[h:]
-		}
+	if cap(c.syncEqs) < len(set.repairs) {
+		c.syncEqs = make([]stripeEquation, len(set.repairs))
 	}
-	if cap(c.syncReps) < len(set.repairs) {
-		c.syncReps = make([]fec.Repair, len(set.repairs))
-	}
-	reps := c.syncReps[:len(set.repairs)]
+	eqs := c.syncEqs[:len(set.repairs)]
 	for i, r := range set.repairs {
-		reps[i] = fec.Repair{Seed: r.seed, Coded: r.coded}
+		eqs[i] = stripeEquation{ID: r.id, Coded: r.coded}
 	}
-	got := fec.Rebuild(halves, reps, set.e)
-	clear(halves)
-	clear(reps)
-	if got == nil {
-		return // the repairs so far were not all independent: the next may complete them
+	res, err := dec.Decode(set.first, set.k, set.e, have, eqs)
+	clear(eqs)
+	if res != nil {
+		defer res.Release()
 	}
-	rebuilt := make([][]byte, 0, missing)
-	for i, b := range have {
-		if b == nil {
-			h0, h1 := got[2*i], got[2*i+1]
-			pkt := make([]byte, len(h0)+len(h1))
-			copy(pkt, h0)
-			copy(pkt[len(h0):], h1)
-			rebuilt = append(rebuilt, pkt)
-		}
+	if err != nil || res == nil || res.Deficit > 0 || len(res.Packets) != missing {
+		return // rank-deficient or error: keep set.whole false so next repair/original retries
 	}
-	c.repairsOver += uint64(len(set.repairs) - 2*missing)
+	if !c.validateRebuilt(set, res.Missing, res.Packets) {
+		return
+	}
+	if extra := len(set.repairs) - needSyms; extra > 0 {
+		c.repairsOver += uint64(extra)
+	}
 	c.setWhole(set)
-	for _, b := range rebuilt {
+	for _, b := range res.Packets {
 		c.onRebuilt(b, now)
 	}
 }
@@ -1380,35 +1586,34 @@ func (c *Conn) startRebuildWorker() {
 	c.rebuildRes = make(chan rebuildResult, workers)
 	for w := 0; w < workers; w++ {
 		go func() {
+			var decoders [numStripeProfiles]stripeDecoder
 			for {
 				select {
 				case job := <-c.rebuildReq:
-					got := fec.Rebuild(job.halves, job.reps, job.e)
-					var rebuilt [][]byte
-					if got != nil {
-						rebuilt = make([][]byte, 0, len(job.missingIdx))
-						for _, idx := range job.missingIdx {
-							h0, h1 := got[2*idx], got[2*idx+1]
-							pkt := make([]byte, len(h0)+len(h1))
-							copy(pkt, h0)
-							copy(pkt[len(h0):], h1)
-							rebuilt = append(rebuilt, pkt)
-						}
+					dec := decoders[job.profile]
+					if dec == nil {
+						dec = c.codecFor(job.profile).NewDecoder()
+						decoders[job.profile] = dec
 					}
+					decRes, err := dec.Decode(job.first, job.k, job.e, job.have, job.eqs)
 					res := rebuildResult{
 						first:   job.first,
+						profile: job.profile,
 						missing: job.missing,
 						usedRep: job.usedRep,
-						rebuilt: rebuilt,
+						res:     decRes,
+						err:     err,
 					}
 					select {
 					case <-c.done:
+						decRes.Release()
 						return
 					default:
 					}
 					select {
 					case c.rebuildRes <- res:
 					case <-c.done:
+						decRes.Release()
 						return
 					}
 				case <-c.done:
@@ -1447,6 +1652,7 @@ func (c *Conn) dispatchRebuild() {
 }
 
 func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
+	defer res.res.Release()
 	if c.rebuildInflight > 0 {
 		c.rebuildInflight--
 	}
@@ -1459,12 +1665,12 @@ func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
 		return
 	}
 	set := c.sets[i]
-	if set.whole {
+	if set.whole || set.profile != res.profile {
 		set.rebuilding = false
 		return
 	}
 	set.rebuilding = false
-	if res.rebuilt == nil {
+	if res.err != nil || res.res == nil || res.res.Deficit > 0 || len(res.res.Packets) != res.missing {
 		// Repairs submitted were not linearly independent; retry if more
 		// repairs or originals arrived while decoding.
 		if len(set.repairs) > res.usedRep || set.got > set.k-res.missing {
@@ -1472,11 +1678,14 @@ func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
 		}
 		return
 	}
-	if extra := len(set.repairs) - 2*res.missing; extra > 0 {
+	if !c.validateRebuilt(set, res.res.Missing, res.res.Packets) {
+		return
+	}
+	if extra := len(set.repairs) - set.F()*res.missing; extra > 0 {
 		c.repairsOver += uint64(extra)
 	}
 	c.setWhole(set)
-	for _, b := range res.rebuilt {
+	for _, b := range res.res.Packets {
 		c.onRebuilt(b, now)
 	}
 }

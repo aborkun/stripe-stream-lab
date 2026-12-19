@@ -81,13 +81,13 @@ func TestAckNowDoesNotWasteRepairRow(t *testing.T) {
 	}
 	c.ackNow = true
 
-	// Turn 1: ackNow must emit report-only WITHOUT building s.block or bumping s.nextR.
+	// Turn 1: ackNow must emit report-only WITHOUT building s.enc or bumping s.nextR.
 	ok, eliciting := c.sendPacket(now, mtu, true)
 	if !ok || eliciting {
 		t.Fatalf("turn 1: ok=%v eliciting=%v, want true/false (report-only)", ok, eliciting)
 	}
-	if s.nextR != 0 || s.block != nil {
-		t.Fatalf("ackNow preemption wasted repair work: nextR=%d block=%v", s.nextR, s.block)
+	if s.nextR != 0 || s.enc != nil {
+		t.Fatalf("ackNow preemption wasted repair work: nextR=%d enc=%v", s.nextR, s.enc)
 	}
 	if len(sent) != 1 || len(sent[0]) > mtu {
 		t.Fatalf("turn 1 sent=%d len=%d", len(sent), len(sent[0]))
@@ -101,13 +101,13 @@ func TestAckNowDoesNotWasteRepairRow(t *testing.T) {
 	if !ok || !eliciting {
 		t.Fatalf("turn 2: ok=%v eliciting=%v, want true/true (repair)", ok, eliciting)
 	}
-	if s.nextR != 1 || s.block == nil {
-		t.Fatalf("turn 2 repair did not commit: nextR=%d block=%v", s.nextR, s.block)
+	if s.nextR != 1 || s.enc == nil {
+		t.Fatalf("turn 2 repair did not commit: nextR=%d enc=%v", s.nextR, s.enc)
 	}
 	if len(sent) != 2 || len(sent[1]) > mtu {
 		t.Fatalf("turn 2 sent=%d len=%d", len(sent), len(sent[1]))
 	}
-	if _, _, fs, err := parsePacket(sent[1]); err != nil || len(fs) != 1 || fs[0].typ != fRepair {
+	if _, _, fs, err := parsePacket(sent[1]); err != nil || len(fs) != 1 || !isRepairFrame(fs[0].typ) {
 		t.Fatalf("turn 2 packet not repair: fs=%+v err=%v", fs, err)
 	}
 }

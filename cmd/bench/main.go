@@ -46,6 +46,7 @@ type benchOpts struct {
 	asyncRebuild   bool
 	rebuildWorkers int
 	stripeMax      int
+	codec          string
 	tailRepair     bool
 	streamWinMB    int
 	connWinMB      int
@@ -61,6 +62,7 @@ type benchResult struct {
 	Mode           string  `json:"mode"`
 	RateMode       string  `json:"rate_mode"`
 	DropFirst      bool    `json:"drop_first"`
+	Codec          string  `json:"codec"`
 	RateMbps       float64 `json:"rate_mbps"`
 	RTTMs          float64 `json:"rtt_ms"`
 	LossPct        float64 `json:"loss_pct"`
@@ -74,14 +76,23 @@ type benchResult struct {
 	TailRepair     bool    `json:"tail_repair"`
 	DurationSec    float64 `json:"duration_sec"`
 
-	GoodputMbps float64 `json:"goodput_mbps"`
-	GoodputMiB  float64 `json:"goodput_mib"`
-	WireRatio   float64 `json:"wire_ratio"`
-	CPUPct      float64 `json:"cpu_pct"`
-	CPUMsPerMiB float64 `json:"cpu_ms_per_mib"`
+	GoodputMbps  float64 `json:"goodput_mbps"`
+	GoodputMiB   float64 `json:"goodput_mib"`
+	WireRatio    float64 `json:"wire_ratio"`
+	FwdIPRatio   float64 `json:"fwd_ip_ratio"`
+	BidirIPRatio float64 `json:"bidir_ip_ratio"`
+	FwdIPBytes   uint64  `json:"fwd_ip_bytes"`
+	RevIPBytes   uint64  `json:"rev_ip_bytes"`
+	FwdPackets   uint64  `json:"fwd_packets"`
+	RevPackets   uint64  `json:"rev_packets"`
+	CPUPct       float64 `json:"cpu_pct"`
+	CPUMsPerMiB  float64 `json:"cpu_ms_per_mib"`
 
 	Rebuilt     uint64 `json:"rebuilt"`
 	RepairsSent uint64 `json:"repairs_sent"`
+	RepairsIn   uint64 `json:"repairs_in"`
+	RepairsLate uint64 `json:"repairs_late"`
+	RepairsOver uint64 `json:"repairs_over"`
 	PTOs        uint64 `json:"ptos"`
 
 	RPCCount int     `json:"rpc_count,omitempty"`
@@ -112,6 +123,7 @@ func main() {
 		asyncRebuild   = flag.Bool("async-rebuild", false, "enable stream.Config.AsyncRebuild")
 		rebuildWorkers = flag.Int("rebuild-workers", 0, "number of concurrent background FEC decode workers (0 = default; >0 implies -async-rebuild)")
 		stripeMax      = flag.Int("stripe-max", 0, "override stream.Config.MaxStripe (0 = 256)")
+		codec          = flag.String("codec", "full", "FEC stripe codec: half|full|h12|auto")
 		tailRepair     = flag.Bool("tail-repair", true, "enable stream.Config.TailRepair")
 		streamWinMB    = flag.Int("stream-win", 0, "per-stream receive window in MiB (0 = auto max(8, 3*BDP))")
 		connWinMB      = flag.Int("conn-win", 0, "connection receive window in MiB (0 = 4 * stream-win)")
@@ -151,6 +163,7 @@ func main() {
 		asyncRebuild:   async,
 		rebuildWorkers: workers,
 		stripeMax:      *stripeMax,
+		codec:          strings.ToLower(strings.TrimSpace(*codec)),
 		tailRepair:     *tailRepair,
 		streamWinMB:    swMB,
 		connWinMB:      *connWinMB,
@@ -166,6 +179,11 @@ func main() {
 	}
 	if opts.rateMode != "fifo" && opts.rateMode != "policer" {
 		fatalf("unknown -rate-mode %q (want fifo or policer)", opts.rateMode)
+	}
+	switch opts.codec {
+	case "half", "full", "h12", "auto":
+	default:
+		fatalf("unknown -codec %q (want half, full, h12, or auto)", opts.codec)
 	}
 	if opts.streams < 0 || (opts.streams == 0 && !opts.rpc) {
 		fatalf("need -streams > 0 or -rpc")
@@ -416,13 +434,21 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	wall := t1.Sub(t0)
 	cpuDelta := cpu1 - cpu0
 	rxDelta := max(rx1-rx0, int64(0))
-	sentDelta := cl1.SentBytes - cl0.SentBytes
+	const ipUDPHdr = 28
+	fwdBytes := cl1.SentBytes - cl0.SentBytes
+	fwdPkts := cl1.SentPackets - cl0.SentPackets
+	revBytes := sv1.SentBytes - sv0.SentBytes
+	revPkts := sv1.SentPackets - sv0.SentPackets
+	fwdIPBytes := fwdBytes + ipUDPHdr*fwdPkts
+	revIPBytes := revBytes + ipUDPHdr*revPkts
 
 	goodputMbps := float64(rxDelta*8) / (wall.Seconds() * 1e6)
 	goodputMiB := float64(rxDelta) / (1 << 20)
-	wireRatio := 0.0
+	wireRatio, fwdIPRatio, bidirIPRatio := 0.0, 0.0, 0.0
 	if rxDelta > 0 {
-		wireRatio = float64(sentDelta) / float64(rxDelta)
+		wireRatio = float64(fwdBytes) / float64(rxDelta)
+		fwdIPRatio = float64(fwdIPBytes) / float64(rxDelta)
+		bidirIPRatio = float64(fwdIPBytes+revIPBytes) / float64(rxDelta)
 	}
 	cpuPct := (cpuDelta.Seconds() / wall.Seconds()) * 100
 	cpuMsPerMiB := 0.0
@@ -435,6 +461,7 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 		Mode:           opts.mode,
 		RateMode:       opts.rateMode,
 		DropFirst:      opts.dropFirst,
+		Codec:          opts.codec,
 		RateMbps:       rateMbps,
 		RTTMs:          float64(opts.rtt) / float64(time.Millisecond),
 		LossPct:        loss * 100,
@@ -450,10 +477,19 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 		GoodputMbps:    goodputMbps,
 		GoodputMiB:     goodputMiB,
 		WireRatio:      wireRatio,
+		FwdIPRatio:     fwdIPRatio,
+		BidirIPRatio:   bidirIPRatio,
+		FwdIPBytes:     fwdIPBytes,
+		RevIPBytes:     revIPBytes,
+		FwdPackets:     fwdPkts,
+		RevPackets:     revPkts,
 		CPUPct:         cpuPct,
 		CPUMsPerMiB:    cpuMsPerMiB,
 		Rebuilt:        sv1.Rebuilt - sv0.Rebuilt,
 		RepairsSent:    cl1.Repairs - cl0.Repairs,
+		RepairsIn:      sv1.RepairsIn - sv0.RepairsIn,
+		RepairsLate:    sv1.RepairsLate - sv0.RepairsLate,
+		RepairsOver:    sv1.RepairsOver - sv0.RepairsOver,
 		PTOs:           cl1.PTOs - cl0.PTOs,
 	}
 	if opts.rpc {
@@ -501,6 +537,7 @@ func makeStreamConfig(client bool, opts benchOpts, rateMbps float64, send func([
 		AsyncRebuild:   opts.asyncRebuild,
 		RebuildWorkers: opts.rebuildWorkers,
 		MaxStripe:      opts.stripeMax,
+		FECMode:        stream.FECMode(opts.codec),
 	}
 }
 
@@ -850,22 +887,22 @@ func percentile(sorted []time.Duration, q float64) time.Duration {
 
 func printMarkdownTable(results []benchResult, showRPC bool) {
 	if showRPC {
-		fmt.Println("| Mode | RateMode | DropFirst | Rate (Mbps) | RTT (ms) | Loss (%) | Workers | Stripe | Win (MiB) | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Rebuilt | PTOs | RPC n | RPC P50/P95/P99 (ms) |")
-		fmt.Println("|------|----------|-----------|------------:|---------:|---------:|--------:|-------:|----------:|---------------:|-----------:|--------:|-----------:|--------:|-----:|------:|---------------------:|")
+		fmt.Println("| Mode | RateMode | DropFirst | Codec | Rate (Mbps) | RTT (ms) | Loss (%) | Workers | Stripe | Win (MiB) | Goodput (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | Rebuilt | PTOs | RPC n | RPC P50/P95/P99 (ms) |")
+		fmt.Println("|------|----------|-----------|-------|------------:|---------:|---------:|--------:|-------:|----------:|---------------:|-----------:|---------:|--------:|-----------:|--------:|-----:|------:|---------------------:|")
 	} else {
-		fmt.Println("| Mode | RateMode | DropFirst | Rate (Mbps) | RTT (ms) | Loss (%) | Workers | Stripe | Win (MiB) | Goodput (Mbps) | Wire Ratio | CPU (%) | ms CPU/MiB | Rebuilt | PTOs |")
-		fmt.Println("|------|----------|-----------|------------:|---------:|---------:|--------:|-------:|----------:|---------------:|-----------:|--------:|-----------:|--------:|-----:|")
+		fmt.Println("| Mode | RateMode | DropFirst | Codec | Rate (Mbps) | RTT (ms) | Loss (%) | Workers | Stripe | Win (MiB) | Goodput (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | Rebuilt | PTOs |")
+		fmt.Println("|------|----------|-----------|-------|------------:|---------:|---------:|--------:|-------:|----------:|---------------:|-----------:|---------:|--------:|-----------:|--------:|-----:|")
 	}
 	for _, r := range results {
 		if showRPC {
-			fmt.Printf("| %s | %s | %v | %.0f | %.0f | %.1f | %d | %d | %d/%d | %.2f | %.3f | %.1f | %.3f | %d | %d | %d | %.1f / %.1f / %.1f |\n",
-				r.Mode, r.RateMode, r.DropFirst, r.RateMbps, r.RTTMs, r.LossPct, r.RebuildWorkers, r.StripeMax, r.StreamWinMB, r.ConnWinMB,
-				r.GoodputMbps, r.WireRatio, r.CPUPct, r.CPUMsPerMiB, r.Rebuilt, r.PTOs,
+			fmt.Printf("| %s | %s | %v | %s | %.0f | %.0f | %.1f | %d | %d | %d/%d | %.2f | %.3f | %.3f | %.1f | %.3f | %d | %d | %d | %.1f / %.1f / %.1f |\n",
+				r.Mode, r.RateMode, r.DropFirst, r.Codec, r.RateMbps, r.RTTMs, r.LossPct, r.RebuildWorkers, r.StripeMax, r.StreamWinMB, r.ConnWinMB,
+				r.GoodputMbps, r.WireRatio, r.BidirIPRatio, r.CPUPct, r.CPUMsPerMiB, r.Rebuilt, r.PTOs,
 				r.RPCCount, r.RPCP50Ms, r.RPCP95Ms, r.RPCP99Ms)
 		} else {
-			fmt.Printf("| %s | %s | %v | %.0f | %.0f | %.1f | %d | %d | %d/%d | %.2f | %.3f | %.1f | %.3f | %d | %d |\n",
-				r.Mode, r.RateMode, r.DropFirst, r.RateMbps, r.RTTMs, r.LossPct, r.RebuildWorkers, r.StripeMax, r.StreamWinMB, r.ConnWinMB,
-				r.GoodputMbps, r.WireRatio, r.CPUPct, r.CPUMsPerMiB, r.Rebuilt, r.PTOs)
+			fmt.Printf("| %s | %s | %v | %s | %.0f | %.0f | %.1f | %d | %d | %d/%d | %.2f | %.3f | %.3f | %.1f | %.3f | %d | %d |\n",
+				r.Mode, r.RateMode, r.DropFirst, r.Codec, r.RateMbps, r.RTTMs, r.LossPct, r.RebuildWorkers, r.StripeMax, r.StreamWinMB, r.ConnWinMB,
+				r.GoodputMbps, r.WireRatio, r.BidirIPRatio, r.CPUPct, r.CPUMsPerMiB, r.Rebuilt, r.PTOs)
 		}
 	}
 }

@@ -24,8 +24,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/aborkun/stripe-stream-lab/fec"
 )
 
 // Config sets up one end of a connection.
@@ -96,7 +94,11 @@ type Config struct {
 	RebuildWorkers int
 	// MaxStripe caps the number of packets in one FEC stripe (1..256; 0 = 256).
 	MaxStripe int
-	Logf      func(string, ...any)
+	// FECMode selects the FEC stripe coding mode: "" / FECAuto / FECFull use
+	// full-packet dense GF(256) (F=1); FECHalf uses legacy two-half dense
+	// GF(256) (F=2); FECH12 selects H12 when registered.
+	FECMode FECMode
+	Logf    func(string, ...any)
 }
 
 func (c *Config) defaults() {
@@ -121,6 +123,7 @@ func (c *Config) defaults() {
 	if c.MaxStripe <= 0 || c.MaxStripe > stripeMax {
 		c.MaxStripe = stripeMax
 	}
+	c.FECMode = normalizeFECMode(c.FECMode)
 	if c.RebuildWorkers > 0 {
 		c.AsyncRebuild = true
 	} else if c.AsyncRebuild {
@@ -312,13 +315,14 @@ type Conn struct {
 	doneRepAbove int           // subset of doneRepBytes with p.pn > c.far.largest
 	doneAbove    []*sentPacket // unacked done-stripe repairs with p.pn > c.far.largest
 
-	lastSetIdx     int          // O(1) hint for findSet
-	lastPeerStream *Stream      // O(1) hint for peerStream (under c.mu)
-	gatherHave     [][]byte     // reusable scratch buffer for gather()
-	syncHalves     [][]byte     // reusable scratch buffer for sync fec.Rebuild
-	syncReps       []fec.Repair // reusable scratch buffer for sync fec.Rebuild
-	rxTally        tally        // reusable scratch tally for onPacket
-	reportBuf      []byte       // reusable scratch buffer for outgoing reports
+	lastSetIdx     int                              // O(1) hint for findSet
+	lastPeerStream *Stream                          // O(1) hint for peerStream (under c.mu)
+	gatherHave     [][]byte                         // reusable scratch buffer for gather()
+	codecs         [numStripeProfiles]stripeCodec   // codec registry per stripeProfile
+	syncDecoders   [numStripeProfiles]stripeDecoder // Conn.run-owned decoders for sync rebuild
+	syncEqs        []stripeEquation                 // reusable scratch slice for sync Decode
+	rxTally        tally                            // reusable scratch tally for onPacket
+	reportBuf      []byte                           // reusable scratch buffer for outgoing reports
 }
 
 // goneStream is a stream forgotten lately: a peer's is not opened again by a
@@ -396,6 +400,7 @@ func newConn(cfg Config) *Conn {
 		pingReq:     make(chan struct{}, 1),
 		dumpReq:     make(chan chan string),
 		lastRecv:    time.Now(),
+		codecs:      defaultCodecs,
 	}
 	if cfg.Client {
 		c.nextID = 1
@@ -738,7 +743,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	for i := range frames {
 		switch frames[i].typ {
 		case fTally, fMember, fSeen:
-		case fRepair:
+		case fRepair, fRepairFull, fRepairH12:
 			eliciting, repair = true, &frames[i]
 		default:
 			eliciting = true
@@ -837,7 +842,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 			if f.max > 0 {
 				c.told = lossShare{share: float64(f.off) / float64(f.max), seen: int(min(f.max, lossSpan))}
 			}
-		case fRepair:
+		case fRepair, fRepairFull, fRepairH12:
 			c.onRepair(f, now)
 		case fDatagram:
 			if s := c.peerStream(f.id); s != nil {
@@ -1462,9 +1467,9 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	if rep != nil {
 		// Single commit point: generate the repair symbol and advance nextR
 		// only after the repair packet is committed to be emitted.
-		seed, sym := c.stripeRepair(rep)
-		b = appendRepair(b, rep.first, rep.span, rep.k, seed, sym)
-		frames = append(frames, sentFrame{typ: fRepair})
+		typ, id, sym := c.stripeRepair(rep)
+		b = appendRepairFrame(b, typ, rep.first, rep.span, rep.k, id, sym)
+		frames = append(frames, sentFrame{typ: typ})
 	} else if withData {
 		sourceLimit := min(maxPacket, own+maxOwn) - memberRoom
 		ownLimit := maxOwn - memberRoom
@@ -1544,7 +1549,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		rep.repFly++
 		c.repairsSent++
 	} else if isMember {
-		c.stripeAdd(of, p, b[own:], must)
+		c.stripeAdd(of, p, b[own:], must, soloHalf)
 		if soloHalf && c.open != nil {
 			c.stripeClose(c.open, now, c.aheadConf())
 		}

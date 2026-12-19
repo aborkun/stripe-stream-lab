@@ -152,20 +152,27 @@ func TestAsyncRebuildHeavyLoss(t *testing.T) {
 		c := newConn(Config{TailRepair: true, AsyncRebuild: true, Send: func([]byte) error { return nil }})
 		now := time.Now()
 		set1 := c.setOf(10)
-		set1.k, set1.span, set1.e = 4, 3, 16
+		set1.k, set1.span, set1.e, set1.hasMeta = 4, 3, 16, true
 		set1.whole = true
 		set1.rebuilding = true
 		c.rebuildInflight = 1
-		c.onAsyncRebuilt(rebuildResult{first: 10, missing: 1, usedRep: 2, rebuilt: [][]byte{{1, 2, 3}}}, now)
-		if c.rebuildInflight != 0 || set1.rebuilding || c.rebuilt != 0 {
-			t.Fatalf("stale result mishandled: inflight=%d rebuilding=%v rebuilt=%d", c.rebuildInflight, set1.rebuilding, c.rebuilt)
+		released := false
+		c.onAsyncRebuilt(rebuildResult{
+			first:   10,
+			profile: set1.profile,
+			missing: 1,
+			usedRep: 2,
+			res:     &stripeDecodeResult{Missing: []int{0}, Packets: [][]byte{{1, 2, 3}}, release: func() { released = true }},
+		}, now)
+		if c.rebuildInflight != 0 || set1.rebuilding || c.rebuilt != 0 || !released {
+			t.Fatalf("stale result mishandled: inflight=%d rebuilding=%v rebuilt=%d released=%v", c.rebuildInflight, set1.rebuilding, c.rebuilt, released)
 		}
 
 		set2 := c.setOf(20)
-		set2.k, set2.span, set2.e = 4, 3, 16
+		set2.k, set2.span, set2.e, set2.hasMeta = 4, 3, 16, true
 		set2.rebuilding = true
 		c.rebuildInflight = 1
-		c.onAsyncRebuilt(rebuildResult{first: 20, missing: 1, usedRep: 2, rebuilt: nil}, now)
+		c.onAsyncRebuilt(rebuildResult{first: 20, profile: set2.profile, missing: 1, usedRep: 2, res: &stripeDecodeResult{Deficit: 1}}, now)
 		if c.rebuildInflight != 0 || set2.rebuilding {
 			t.Fatalf("nil result did not clear rebuilding: inflight=%d rebuilding=%v", c.rebuildInflight, set2.rebuilding)
 		}

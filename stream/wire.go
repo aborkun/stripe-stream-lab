@@ -34,22 +34,28 @@ import (
 // (uv: an unsigned varint.) below is how far under pn the sender's watermark
 // is: the first packet of the oldest stripe it still keeps (stripe.go).
 const (
-	fStream   = 0x01
-	fMaxData  = 0x03
-	fReset    = 0x04
-	fOpen     = 0x05
-	fPing     = 0x06
-	fRepair   = 0x07 // a repair symbol of the stripe that begins at packet first, spans span packet numbers beyond it and has k packets, each coded as two halves (stripe.go)
-	fAckFreq  = 0x09 // how often the sender of it wants its packets acknowledged: sequence, every so many packets, at most so many microseconds late
-	fDatagram = 0x0A // a datagram on a stream, sent once (datagram.go): stream, length, data
-	fMember   = 0x0B // the packet is of a stripe: its index there, and how far below its number the stripe's first packet is; the last frame of the packet
-	fSeen     = 0x0C // of the last so many packet numbers the sender of this has judged, how many never arrived (stripe.go, inbound)
-	fTally    = 0x0D // the state of the account of what has arrived at the sender of this, and what it holds of each stripe (tally.go)
-	fWindows  = 0x0E // how far ahead of its reader the sender of this lets a stream be sent, and all streams together: said once
-	fGone     = 0x0F // the receiver has been talking to another connection: its report named a packet the sender never sent
+	fStream     = 0x01
+	fMaxData    = 0x03
+	fReset      = 0x04
+	fOpen       = 0x05
+	fPing       = 0x06
+	fRepair     = 0x07 // half-packet dense GF(256) repair (F=2): first, span, k, seed:u32, len, coded
+	fRepairFull = 0x08 // full-packet dense GF(256) repair (F=1): first, span, k, seed:u32, len, coded
+	fAckFreq    = 0x09 // how often the sender of it wants its packets acknowledged: sequence, every so many packets, at most so many microseconds late
+	fDatagram   = 0x0A // a datagram on a stream, sent once (datagram.go): stream, length, data
+	fMember     = 0x0B // the packet is of a stripe: its index there, and how far below its number the stripe's first packet is; the last frame of the packet
+	fSeen       = 0x0C // of the last so many packet numbers the sender of this has judged, how many never arrived (stripe.go, inbound)
+	fTally      = 0x0D // the state of the account of what has arrived at the sender of this, and what it holds of each stripe (tally.go)
+	fWindows    = 0x0E // how far ahead of its reader the sender of this lets a stream be sent, and all streams together: said once
+	fGone       = 0x0F // the receiver has been talking to another connection: its report named a packet the sender never sent
+	fRepairH12  = 0x10 // full-packet H12 hybrid repair (F=1, reserved for Phase 3B): first, span, k, rowID:u32, len, coded
 
 	flagFIN = 0x01
 )
+
+func isRepairFrame(typ byte) bool {
+	return typ == fRepair || typ == fRepairFull || typ == fRepairH12
+}
 
 var errShort = errors.New("stream: frame truncated")
 
@@ -161,14 +167,26 @@ func appendStreamHeader(b []byte, id, off, n uint64, fin bool) []byte {
 	return putUv(b, n)
 }
 
-func appendRepair(b []byte, first, span uint64, k int, seed uint32, coded []byte) []byte {
-	b = append(b, fRepair)
+func appendRepairFrame(b []byte, typ byte, first, span uint64, k int, seedOrRow uint32, coded []byte) []byte {
+	b = append(b, typ)
 	b = putUv(b, first)
 	b = putUv(b, span)
 	b = putUv(b, uint64(k))
-	b = binary.BigEndian.AppendUint32(b, seed)
+	b = binary.BigEndian.AppendUint32(b, seedOrRow)
 	b = putUv(b, uint64(len(coded)))
 	return append(b, coded...)
+}
+
+func appendRepair(b []byte, first, span uint64, k int, seed uint32, coded []byte) []byte {
+	return appendRepairFrame(b, fRepair, first, span, k, seed, coded)
+}
+
+func appendRepairFull(b []byte, first, span uint64, k int, seed uint32, coded []byte) []byte {
+	return appendRepairFrame(b, fRepairFull, first, span, k, seed, coded)
+}
+
+func appendRepairH12(b []byte, first, span uint64, k int, rowID uint32, coded []byte) []byte {
+	return appendRepairFrame(b, fRepairH12, first, span, k, rowID, coded)
 }
 
 func appendSeen(b []byte, lost, of uint64) []byte {
@@ -332,7 +350,7 @@ func parseFrames(r *reader, out []frame, reports bool, tbuf *tally) ([]frame, er
 		case fMember:
 			f.id = r.uv()
 			f.off = r.uv()
-		case fRepair:
+		case fRepair, fRepairFull, fRepairH12:
 			f.off = r.uv()
 			f.max = r.uv()
 			f.id = r.uv()
