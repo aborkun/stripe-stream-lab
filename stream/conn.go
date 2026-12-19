@@ -24,6 +24,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/aborkun/stripe-stream-lab/fec"
 )
 
 // Config sets up one end of a connection.
@@ -302,9 +304,13 @@ type Conn struct {
 	doneRepAbove int           // subset of doneRepBytes with p.pn > c.far.largest
 	doneAbove    []*sentPacket // unacked done-stripe repairs with p.pn > c.far.largest
 
-	lastSetIdx     int      // O(1) hint for findSet
-	lastPeerStream *Stream  // O(1) hint for peerStream (under c.mu)
-	gatherHave     [][]byte // reusable scratch buffer for gather()
+	lastSetIdx     int          // O(1) hint for findSet
+	lastPeerStream *Stream      // O(1) hint for peerStream (under c.mu)
+	gatherHave     [][]byte     // reusable scratch buffer for gather()
+	syncHalves     [][]byte     // reusable scratch buffer for sync fec.Rebuild
+	syncReps       []fec.Repair // reusable scratch buffer for sync fec.Rebuild
+	rxTally        tally        // reusable scratch tally for onPacket
+	reportBuf      []byte       // reusable scratch buffer for outgoing reports
 }
 
 // goneStream is a stream forgotten lately: a peer's is not opened again by a
@@ -325,11 +331,12 @@ type ctrlFrame struct {
 // sentPacket is a packet that asks for an acknowledgement, and what became
 // of it.
 type sentPacket struct {
-	pn          uint64
-	at          time.Time
-	size        int
-	frames      []sentFrame
-	delivered   uint64
+	pn           uint64
+	at           time.Time
+	size         int
+	frames       []sentFrame
+	inlineFrames [2]sentFrame
+	delivered    uint64
 	deliveredAt time.Time
 	firstSentAt time.Time
 	appLimited  bool
@@ -474,7 +481,7 @@ func (c *Conn) dump(now time.Time) string {
 		c.pn, c.inflight, c.cc.cwnd(), len(c.unacked), c.srtt, c.minRTT, c.ptoCount, c.probesDue, c.pingDue, c.cc.mode, c.cc.bw.get(),
 		c.nextSend.Sub(now), now.Sub(c.lastRecv), !c.arr.settleDue().IsZero(), !c.ackDue.IsZero(), len(c.ctrl), c.connSent, c.connPeerMax, c.connRecvd, c.connRecvMax)
 	fmt.Fprintf(&b, "\nstripes %d not whole, %d being sent repairs, loss %.3f | receiving from %d: %d packets tracked, %d bytes kept, %d stripes known",
-		len(c.stripes), len(c.supply), c.loss.share, c.store.base, len(c.store.slots), c.store.held, len(c.sets))
+		len(c.stripes), len(c.supply), c.loss.share, c.store.base, c.store.tracked(), c.store.held, len(c.sets))
 	for i, s := range c.stripes {
 		if i >= 6 {
 			fmt.Fprintf(&b, "\n  ...")
@@ -680,7 +687,8 @@ func (c *Conn) run() {
 // ---- receiving ----
 
 func (c *Conn) onPacket(p []byte, now time.Time) {
-	pn, below, frames, err := parsePacket(p)
+	var frameBuf [8]frame
+	pn, below, frames, err := parsePacketInto(p, frameBuf[:0], &c.rxTally)
 	if err != nil || below > pn {
 		return
 	}
@@ -781,7 +789,8 @@ func memberOf(pn uint64, frames []frame) (first uint64, index int) {
 // onRebuilt takes a packet rebuilt from repairs. It has reached this end,
 // but the path lost it: it is not acknowledged as one that arrived.
 func (c *Conn) onRebuilt(b []byte, now time.Time) {
-	pn, _, frames, err := parsePacket(b)
+	var frameBuf [8]frame
+	pn, _, frames, err := parsePacketInto(b, frameBuf[:0], nil)
 	if err != nil || c.store.got(pn) || !c.store.put(pn, nil, 0, 0, false) { // its stripe is whole: where it was in it no longer matters
 		return
 	}
@@ -1366,7 +1375,8 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	// else goes; it does not go alone before then.
 	hasAck, ackRides := false, !c.ackNow
 	if (c.ackNow || (!c.ackDue.IsZero() && withData)) && !c.arr.topAt.IsZero() {
-		ack := c.appendSeen(c.appendReport(nil, now))
+		ack := c.appendSeen(c.appendReport(c.reportBuf[:0], now))
+		c.reportBuf = ack
 		if n := before(len(ack)); (rep != nil && n+repairHeader+len(sym) > maxPacket) || (need > 0 && n+need > maxPacket-memberRoom) {
 			if c.ackNow {
 				// No room for both: the report goes first, alone, and the
@@ -1383,13 +1393,21 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	saw := hasAck
 	if n := before(seenRoom); !hasAck && (c.seenSaid >= seenEvery || !c.seenOnce) && (rep == nil || n+repairHeader+len(sym) <= maxPacket) &&
 		(need == 0 || n+need <= maxPacket-memberRoom) {
-		reports = c.appendSeen(nil)
+		reports = c.appendSeen(c.reportBuf[:0])
+		c.reportBuf = reports
 		saw = len(reports) > 0
 	}
-	b := reportPart(make([]byte, 0, maxPacket), reports)
+	pktCap := maxPacket
+	if !withData {
+		pktCap = len(reports) + 8 + c.headLen
+	} else if rep != nil {
+		pktCap = min(maxPacket, len(reports)+8+c.headLen+repairHeader+len(sym))
+	}
+	b := reportPart(make([]byte, 0, pktCap), reports)
 	own := len(b) // where the packet's own content begins
 	b = binary.AppendUvarint(binary.AppendUvarint(b, pn), pn-mark)
-	var frames []sentFrame
+	var frameBuf [8]sentFrame
+	frames := frameBuf[:0]
 	var of *stripe // the stripe this packet is of, if it turns out to carry something
 	isMember, must := false, false
 	if rep != nil {
@@ -1449,9 +1467,15 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		}
 	}
 	limited := c.appLimitedUntil > 0 || !carries || c.cc.mode == bbrProbeRTT
-	p := &sentPacket{pn: pn, at: now, size: len(b), frames: frames, delivered: c.delivered,
+	p := &sentPacket{pn: pn, at: now, size: len(b), delivered: c.delivered,
 		deliveredAt: c.deliveredAt, firstSentAt: c.firstSentAt, appLimited: limited,
 		phase: c.crPhaseNow(limited), cycle: c.cc.cycleID(limited), mark: mark}
+	if len(frames) <= len(p.inlineFrames) {
+		copy(p.inlineFrames[:], frames)
+		p.frames = p.inlineFrames[:len(frames)]
+	} else {
+		p.frames = append([]sentFrame(nil), frames...)
+	}
 	if rep != nil {
 		p.st, p.repair = rep, true
 		rep.reps = append(rep.reps, p)

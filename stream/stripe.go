@@ -952,11 +952,13 @@ func binomRow(n int, q float64) []float64 {
 
 // recvStore is what a receiver knows of the packets at and above the
 // watermark: which have reached it, and the bytes of those a stripe may yet
-// be rebuilt with.
+// be rebuilt with. Backed by a power-of-2 ring buffer indexed by pn & mask so
+// watermark advances never drift or reallocate in steady state.
 type recvStore struct {
-	base  uint64 // the watermark
-	slots []recvSlot
-	held  int // bytes kept
+	base  uint64     // the watermark
+	top   uint64     // highest tracked pn+1 (>= base)
+	slots []recvSlot // power-of-2 circular buffer
+	held  int        // bytes kept
 }
 
 type recvSlot struct {
@@ -967,30 +969,77 @@ type recvSlot struct {
 	index   int    // and its index there
 }
 
+func (r *recvStore) tracked() int {
+	if r.top <= r.base {
+		return 0
+	}
+	return int(r.top - r.base)
+}
+
 // advance moves the watermark to w and forgets what is below it.
 func (r *recvStore) advance(w uint64) {
 	if w <= r.base {
 		return
 	}
-	n := min(w-r.base, uint64(len(r.slots)))
-	for i := range r.slots[:n] {
-		r.held -= len(r.slots[i].b)
-		r.slots[i] = recvSlot{}
+	if len(r.slots) > 0 && r.top > r.base {
+		mask := uint64(len(r.slots) - 1)
+		end := min(w, r.top)
+		for pn := r.base; pn < end; pn++ {
+			sl := &r.slots[pn&mask]
+			r.held -= len(sl.b)
+			*sl = recvSlot{}
+		}
 	}
-	r.slots = r.slots[n:]
 	r.base = w
+	if r.top < w {
+		r.top = w
+	}
 }
 
 // got says whether packet pn has reached the receiver, arrived or rebuilt.
 // Below the watermark every packet that mattered has.
 func (r *recvStore) got(pn uint64) bool {
-	return pn < r.base || (pn-r.base < uint64(len(r.slots)) && r.slots[pn-r.base].got)
+	if pn < r.base {
+		return true
+	}
+	if pn >= r.top || len(r.slots) == 0 {
+		return false
+	}
+	return r.slots[pn&uint64(len(r.slots)-1)].got
 }
 
 // arrived says whether packet pn has arrived on the wire.
 // Below the watermark every packet that mattered has.
 func (r *recvStore) arrived(pn uint64) bool {
-	return pn < r.base || (pn-r.base < uint64(len(r.slots)) && r.slots[pn-r.base].arrived)
+	if pn < r.base {
+		return true
+	}
+	if pn >= r.top || len(r.slots) == 0 {
+		return false
+	}
+	return r.slots[pn&uint64(len(r.slots)-1)].arrived
+}
+
+func (r *recvStore) grow(need uint64) {
+	n := uint64(len(r.slots))
+	if n == 0 {
+		n = 256
+	}
+	for n <= need {
+		n <<= 1
+	}
+	if n > maxRecvSpan {
+		n = maxRecvSpan
+	}
+	next := make([]recvSlot, n)
+	newMask := n - 1
+	if len(r.slots) > 0 && r.top > r.base {
+		oldMask := uint64(len(r.slots) - 1)
+		for pn := r.base; pn < r.top; pn++ {
+			next[pn&newMask] = r.slots[pn&oldMask]
+		}
+	}
+	r.slots = next
 }
 
 // put records packet pn: with first not zero, as packet index of the stripe
@@ -1005,11 +1054,15 @@ func (r *recvStore) put(pn uint64, b []byte, first uint64, index int, wire bool)
 	if i >= maxRecvSpan {
 		return false
 	}
-	for uint64(len(r.slots)) <= i {
-		r.slots = append(r.slots, recvSlot{})
+	if i >= uint64(len(r.slots)) {
+		r.grow(i)
 	}
-	if !r.slots[i].got {
-		r.slots[i] = recvSlot{true, wire, b, first, index}
+	sl := &r.slots[pn&uint64(len(r.slots)-1)]
+	if pn+1 > r.top {
+		r.top = pn + 1
+	}
+	if !sl.got {
+		*sl = recvSlot{true, wire, b, first, index}
 		r.held += len(b)
 	}
 	return true
@@ -1018,10 +1071,10 @@ func (r *recvStore) put(pn uint64, b []byte, first uint64, index int, wire bool)
 // slot is what is known of packet pn, or nil: below the watermark, or not
 // heard of.
 func (r *recvStore) slot(pn uint64) *recvSlot {
-	if pn < r.base || pn-r.base >= uint64(len(r.slots)) {
+	if pn < r.base || pn >= r.top || len(r.slots) == 0 {
 		return nil
 	}
-	return &r.slots[pn-r.base]
+	return &r.slots[pn&uint64(len(r.slots)-1)]
 }
 
 // recvSet is the repairs a receiver holds of a stripe not yet whole.
@@ -1232,23 +1285,20 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	if len(set.repairs) < 2*missing {
 		return // wait for more
 	}
-	halves := make([][]byte, 2*set.k)
-	for i, b := range have {
-		if b != nil {
-			h := (len(b) + 1) / 2
-			halves[2*i], halves[2*i+1] = b[:h], b[h:]
-		}
-	}
-	reps := make([]fec.Repair, len(set.repairs))
-	for i, r := range set.repairs {
-		reps[i] = fec.Repair{Seed: r.seed, Coded: r.coded}
-	}
 	if c.cfg.AsyncRebuild {
+		halves := make([][]byte, 2*set.k)
 		missingIdx := make([]int, 0, missing)
 		for i, b := range have {
-			if b == nil {
+			if b != nil {
+				h := (len(b) + 1) / 2
+				halves[2*i], halves[2*i+1] = b[:h], b[h:]
+			} else {
 				missingIdx = append(missingIdx, i)
 			}
+		}
+		reps := make([]fec.Repair, len(set.repairs))
+		for i, r := range set.repairs {
+			reps[i] = fec.Repair{Seed: r.seed, Coded: r.coded}
 		}
 		set.rebuilding = true
 		c.enqueueRebuild(rebuildJob{
@@ -1262,14 +1312,38 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 		})
 		return
 	}
+	if cap(c.syncHalves) < 2*set.k {
+		c.syncHalves = make([][]byte, 2*set.k)
+	}
+	halves := c.syncHalves[:2*set.k]
+	clear(halves)
+	for i, b := range have {
+		if b != nil {
+			h := (len(b) + 1) / 2
+			halves[2*i], halves[2*i+1] = b[:h], b[h:]
+		}
+	}
+	if cap(c.syncReps) < len(set.repairs) {
+		c.syncReps = make([]fec.Repair, len(set.repairs))
+	}
+	reps := c.syncReps[:len(set.repairs)]
+	for i, r := range set.repairs {
+		reps[i] = fec.Repair{Seed: r.seed, Coded: r.coded}
+	}
 	got := fec.Rebuild(halves, reps, set.e)
+	clear(halves)
+	clear(reps)
 	if got == nil {
 		return // the repairs so far were not all independent: the next may complete them
 	}
-	var rebuilt [][]byte
+	rebuilt := make([][]byte, 0, missing)
 	for i, b := range have {
 		if b == nil {
-			rebuilt = append(rebuilt, append(append([]byte(nil), got[2*i]...), got[2*i+1]...))
+			h0, h1 := got[2*i], got[2*i+1]
+			pkt := make([]byte, len(h0)+len(h1))
+			copy(pkt, h0)
+			copy(pkt[len(h0):], h1)
+			rebuilt = append(rebuilt, pkt)
 		}
 	}
 	c.repairsOver += uint64(len(set.repairs) - 2*missing)
@@ -1294,7 +1368,11 @@ func (c *Conn) startRebuildWorker() {
 				if got != nil {
 					rebuilt = make([][]byte, 0, len(job.missingIdx))
 					for _, idx := range job.missingIdx {
-						rebuilt = append(rebuilt, append(append([]byte(nil), got[2*idx]...), got[2*idx+1]...))
+						h0, h1 := got[2*idx], got[2*idx+1]
+						pkt := make([]byte, len(h0)+len(h1))
+						copy(pkt, h0)
+						copy(pkt[len(h0):], h1)
+						rebuilt = append(rebuilt, pkt)
 					}
 				}
 				res := rebuildResult{

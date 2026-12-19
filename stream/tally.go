@@ -93,16 +93,30 @@ func appendTally(b []byte, t *tally) []byte {
 
 // readTally reads what appendTally wrote, or nil.
 func readTally(r *reader) *tally {
-	t := &tally{largest: r.uv(), delay: r.uv()}
+	return readTallyInto(r, nil)
+}
+
+func readTallyInto(r *reader, dst *tally) *tally {
+	t := dst
+	if t == nil {
+		t = &tally{}
+	} else {
+		*t = tally{stripes: t.stripes[:0]}
+	}
+	t.largest, t.delay = r.uv(), r.uv()
 	settled, next := r.uv(), r.uv()
 	t.missing, t.bytes, t.ahead = r.uv(), r.uv(), r.uv()
 	n := r.uv()
-	if r.err != nil || settled > t.largest+1 || next > t.largest+1 || n>>1 > maxStripesNamed {
+	count := int(n >> 1)
+	if r.err != nil || settled > t.largest+1 || next > t.largest+1 || count > maxStripesNamed {
 		return nil
 	}
 	t.settled, t.next, t.more = t.largest+1-settled, t.largest+1-next, n&1 != 0
+	if count > 0 && cap(t.stripes) < count {
+		t.stripes = make([]heldStripe, 0, count)
+	}
 	prev := t.largest
-	for i := uint64(0); i < n>>1; i++ {
+	for i := 0; i < count; i++ {
 		gap := r.uv()
 		s := heldStripe{}
 		switch {
@@ -173,9 +187,18 @@ func (a *arrivals) add(pn uint64, size int, now time.Time, fresh bool) {
 			a.settleTo(pn - arrivalSpan) // too far ahead of what is open to keep it all open
 		}
 		i := pn - a.settled
-		for uint64(len(a.sizes)) <= i {
-			a.sizes = append(a.sizes, 0)
-			a.open++
+		if want := int(i) + 1; len(a.sizes) < want {
+			add := want - len(a.sizes)
+			if cap(a.sizes) >= want {
+				prevLen := len(a.sizes)
+				a.sizes = a.sizes[:want]
+				clear(a.sizes[prevLen:])
+			} else {
+				next := make([]uint16, want, max(want, cap(a.sizes)*2))
+				copy(next, a.sizes)
+				a.sizes = next
+			}
+			a.open += add
 		}
 		if a.sizes[i] != 0 {
 			return // here already
@@ -249,9 +272,11 @@ func (a *arrivals) settleTo(w uint64) (lost bool) {
 			lost = true
 		}
 	}
-	if n > uint64(len(a.sizes)) {
-		a.missing += n - uint64(len(a.sizes))
-		lost = true
+	if n >= uint64(len(a.sizes)) {
+		if n > uint64(len(a.sizes)) {
+			a.missing += n - uint64(len(a.sizes))
+			lost = true
+		}
 		a.sizes = a.sizes[:0]
 	} else {
 		a.sizes = a.sizes[n:]
