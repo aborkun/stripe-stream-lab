@@ -480,13 +480,15 @@ func (c *Conn) initialStripeProfile(forceHalf bool) (stripeProfile, bool) {
 		return profileFullDense, true
 	case FECH12:
 		if c.codecs[profileH12] != nil {
-			return profileH12, true
+			// Freeze on first repair so single-packet (k == 1) stripes stay on
+			// fullDense while k >= 2 stripes use profileH12.
+			return profileFullDense, false
 		}
 		return profileFullDense, true
 	default: // FECAuto
 		if c.codecs[profileH12] != nil {
-			// Phase 3B dynamic selection: F=1 is frozen now; exact dense vs H12
-			// profile freezes on the first repair based on k and wantReps.
+			// F=1 is frozen now; exact dense vs H12 profile freezes on the
+			// first repair based on final stripe size k, wantReps, and poke.
 			return profileFullDense, false
 		}
 		return profileFullDense, true
@@ -503,11 +505,21 @@ func (c *Conn) freezeStripeProfile(s *stripe) {
 		s.profile = profileHalfDense
 		return
 	}
-	if c.cfg.FECMode == FECAuto && c.codecs[profileH12] != nil {
-		// Short stripes, small initial repair targets, or PTO-only probes stay
-		// on dense F=1; larger stripes with substantial repair demand use H12.
-		want := s.wantReps
-		if s.poke == 0 && s.k >= 64 && want >= 24 {
+	if c.codecs[profileH12] == nil {
+		s.profile = profileFullDense
+		return
+	}
+	switch c.cfg.FECMode {
+	case FECH12:
+		if s.k >= 2 {
+			s.profile = profileH12
+			return
+		}
+	case FECAuto:
+		// Short stripes, low initial repair demand, or PTO-only probes stay on
+		// full-packet dense F=1 (zero pre-coding overhead); large stripes with
+		// substantial repair demand use Hybrid12.
+		if s.poke == 0 && s.k >= 64 && s.wantReps >= 24 {
 			s.profile = profileH12
 			return
 		}
@@ -837,34 +849,99 @@ func (s *stripe) repairSymLen() int {
 	return (s.maxOwn+1)/2 + fec.SymOverhead
 }
 
-// stripeRepair makes the next repair of a stripe and returns its wire frame
-// type, identifier (seed or rowID), and coded symbol bytes.
-func (c *Conn) stripeRepair(s *stripe) (typ byte, id uint32, sym []byte) {
-	if s.enc == nil {
-		c.freezeStripeProfile(s)
-		src := make([][]byte, len(s.members))
-		for i, p := range s.members {
-			src[i] = p.b
-		}
-		enc, err := c.codecFor(s.profile).NewEncoder(s.first, src)
-		if err != nil {
-			if s.F() == 2 {
-				s.profile = profileHalfDense
-				enc, _ = halfDenseCodec{}.NewEncoder(s.first, src)
-			} else {
-				s.profile = profileFullDense
-				enc, _ = fullDenseCodec{}.NewEncoder(s.first, src)
-			}
-		}
-		s.enc = enc
-		for _, p := range s.members {
-			p.b = nil // the encoder holds its own copy now
-		}
-		c.repaired++
+func (c *Conn) ensureStripeEncoder(s *stripe) {
+	if s.enc != nil {
+		return
 	}
+	c.freezeStripeProfile(s)
+	src := make([][]byte, len(s.members))
+	for i, p := range s.members {
+		src[i] = p.b
+	}
+	enc, err := c.codecFor(s.profile).NewEncoder(s.first, src)
+	if err != nil {
+		if s.F() == 2 {
+			s.profile = profileHalfDense
+			enc, _ = halfDenseCodec{}.NewEncoder(s.first, src)
+		} else {
+			s.profile = profileFullDense
+			enc, _ = fullDenseCodec{}.NewEncoder(s.first, src)
+		}
+	}
+	s.enc = enc
+	for _, p := range s.members {
+		p.b = nil // the encoder holds its own copy now
+	}
+	c.repaired++
+}
+
+// stripeRepair makes the next repair of a stripe and returns its wire frame
+// type, identifier (seed or rowID), and a fresh coded symbol slice.
+func (c *Conn) stripeRepair(s *stripe) (typ byte, id uint32, sym []byte) {
+	c.ensureStripeEncoder(s)
 	id, sym = s.enc.Repair(s.nextR)
 	s.nextR++
 	return s.profile.frameType(), id, sym
+}
+
+// appendStripeRepair encodes the next repair of s directly into packet buffer b
+// via RepairInto, avoiding an intermediate symbol allocation and copy.
+func (c *Conn) appendStripeRepair(b []byte, s *stripe) ([]byte, byte) {
+	c.ensureStripeEncoder(s)
+	typ := s.profile.frameType()
+	e := s.enc.E()
+	r := s.nextR
+	s.nextR++
+
+	b = append(b, typ)
+	b = putUv(b, s.first)
+	b = putUv(b, s.span)
+	b = putUv(b, uint64(s.k))
+	idPos := len(b)
+	b = append(b, 0, 0, 0, 0)
+	b = putUv(b, uint64(e))
+	off := len(b)
+	if cap(b)-off < e {
+		nb := make([]byte, off+e)
+		copy(nb, b)
+		b = nb
+	} else {
+		b = b[:off+e]
+	}
+	id, err := s.enc.RepairInto(b[off:off+e], r)
+	if err != nil {
+		var sym []byte
+		id, sym = s.enc.Repair(r)
+		copy(b[off:off+e], sym)
+	}
+	b[idPos] = byte(id >> 24)
+	b[idPos+1] = byte(id >> 16)
+	b[idPos+2] = byte(id >> 8)
+	b[idPos+3] = byte(id)
+	return b, typ
+}
+
+// releaseStripeResources frees pooled encoder slabs and any unread async
+// decode results when Conn.run exits.
+func (c *Conn) releaseStripeResources() {
+	for i, s := range c.stripes {
+		if s != nil && s.enc != nil {
+			s.enc.Release()
+			s.enc = nil
+		}
+		c.stripes[i] = nil
+	}
+	c.stripes = nil
+	if c.rebuildRes != nil {
+		for {
+			select {
+			case res := <-c.rebuildRes:
+				res.res.Release()
+			default:
+				return
+			}
+		}
+	}
 }
 
 // quiet notes that the sender has stopped: it has nothing more to send for

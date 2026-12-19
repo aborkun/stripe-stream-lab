@@ -55,6 +55,7 @@ type benchOpts struct {
 	warmup         time.Duration
 	seed           int64
 	cpuProfile     string
+	memProfile     string
 	jsonOut        bool
 }
 
@@ -123,7 +124,7 @@ func main() {
 		asyncRebuild   = flag.Bool("async-rebuild", false, "enable stream.Config.AsyncRebuild")
 		rebuildWorkers = flag.Int("rebuild-workers", 0, "number of concurrent background FEC decode workers (0 = default; >0 implies -async-rebuild)")
 		stripeMax      = flag.Int("stripe-max", 0, "override stream.Config.MaxStripe (0 = 256)")
-		codec          = flag.String("codec", "full", "FEC stripe codec: half|full|h12|auto")
+		codec          = flag.String("codec", "auto", "FEC stripe codec: half|full|h12|auto")
 		tailRepair     = flag.Bool("tail-repair", true, "enable stream.Config.TailRepair")
 		streamWinMB    = flag.Int("stream-win", 0, "per-stream receive window in MiB (0 = auto max(8, 3*BDP))")
 		connWinMB      = flag.Int("conn-win", 0, "connection receive window in MiB (0 = 4 * stream-win)")
@@ -133,6 +134,7 @@ func main() {
 		warmup         = flag.Duration("warmup", 2*time.Second, "warmup duration before measurement")
 		seed           = flag.Int64("seed", 42, "deterministic RNG seed")
 		cpuProfile     = flag.String("cpuprofile", "", "write CPU profile to file")
+		memProfile     = flag.String("memprofile", "", "write heap/alloc profile to file")
 		jsonOut        = flag.Bool("json", false, "emit JSON instead of Markdown table")
 	)
 	flag.Parse()
@@ -172,6 +174,7 @@ func main() {
 		warmup:         *warmup,
 		seed:           *seed,
 		cpuProfile:     *cpuProfile,
+		memProfile:     *memProfile,
 		jsonOut:        *jsonOut,
 	}
 	if opts.mode != "sim" && opts.mode != "udp" {
@@ -222,6 +225,17 @@ func main() {
 		}
 		defer func() {
 			pprof.StopCPUProfile()
+			_ = f.Close()
+		}()
+	}
+	if opts.memProfile != "" {
+		defer func() {
+			f, err := os.Create(opts.memProfile)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bench: create memprofile: %v\n", err)
+				return
+			}
+			_ = pprof.WriteHeapProfile(f)
 			_ = f.Close()
 		}()
 	}

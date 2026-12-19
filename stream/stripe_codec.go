@@ -83,6 +83,12 @@ func profileForFrame(typ byte) (stripeProfile, bool) {
 	}
 }
 
+const (
+	// defaultH12ConnSalt is the fixed v1 connection salt constant for deriving
+	// deterministic per-stripe Hybrid12 salts on both ends.
+	defaultH12ConnSalt uint64 = 0x7374726970653132
+)
+
 // stripeSalt derives a deterministic per-stripe salt for H12 coding from the
 // connection constant and stripe first packet number using SplitMix64.
 func stripeSalt(connConst, first uint64) uint64 {
@@ -97,8 +103,11 @@ func stripeSalt(connConst, first uint64) uint64 {
 type stripeEncoder interface {
 	E() int
 	// Repair generates repair index r, returning its wire identifier (seed for
-	// dense profiles, rowID for H12) and coded bytes of exact length E().
+	// dense profiles, rowID for H12) and a fresh coded slice of exact length E().
 	Repair(r int) (id uint32, coded []byte)
+	// RepairInto writes the E-byte coded repair symbol for r directly into
+	// dst[:E()] and returns its wire identifier.
+	RepairInto(dst []byte, r int) (id uint32, err error)
 	Release()
 }
 
@@ -146,7 +155,7 @@ var errNoStripeCodec = errors.New("stream: no codec registered for stripe profil
 var defaultCodecs = [numStripeProfiles]stripeCodec{
 	profileHalfDense: halfDenseCodec{},
 	profileFullDense: fullDenseCodec{},
-	profileH12:       nil, // Phase 3B plugs in fec.Hybrid12 / Workspace.Solve12 here.
+	profileH12:       h12StripeCodec{},
 }
 
 // ---- F=2 legacy half-packet dense GF(256) codec ----
@@ -157,9 +166,14 @@ type blockEncoder struct {
 	block *fec.Block
 }
 
-func (e *blockEncoder) E() int                           { return e.block.E() }
-func (e *blockEncoder) Repair(r int) (uint32, []byte)    { return e.block.Repair(r) }
-func (e *blockEncoder) Release()                         { e.block = nil }
+func (e *blockEncoder) E() int                        { return e.block.E() }
+func (e *blockEncoder) Repair(r int) (uint32, []byte) { return e.block.Repair(r) }
+func (e *blockEncoder) RepairInto(dst []byte, r int) (uint32, error) {
+	seed, coded := e.block.Repair(r)
+	copy(dst, coded)
+	return seed, nil
+}
+func (e *blockEncoder) Release() { e.block = nil }
 
 func (halfDenseCodec) NewEncoder(_ uint64, members [][]byte) (stripeEncoder, error) {
 	src := make([][]byte, 0, 2*len(members))
@@ -269,5 +283,74 @@ func (d *fullDenseDecoder) Decode(_ uint64, _ int, e int, have [][]byte, eqs []s
 		Packets: pkts,
 		Deficit: 0,
 		Exact:   true,
+	}, nil
+}
+
+// ---- F=1 Hybrid12 pre-coded sparse-XOR + GF(256) codec ----
+
+type h12StripeCodec struct{}
+
+type h12Encoder struct {
+	h *fec.Hybrid12
+}
+
+func (e *h12Encoder) E() int { return e.h.E() }
+
+func (e *h12Encoder) Repair(r int) (uint32, []byte) {
+	buf := make([]byte, e.h.E())
+	_ = e.h.RepairInto(buf, uint32(r))
+	return uint32(r), buf
+}
+
+func (e *h12Encoder) RepairInto(dst []byte, r int) (uint32, error) {
+	if err := e.h.RepairInto(dst, uint32(r)); err != nil {
+		return 0, err
+	}
+	return uint32(r), nil
+}
+
+func (e *h12Encoder) Release() {
+	if e.h != nil {
+		e.h.Release()
+		e.h = nil
+	}
+}
+
+func (h12StripeCodec) NewEncoder(first uint64, members [][]byte) (stripeEncoder, error) {
+	h, err := fec.NewHybrid12(members, stripeSalt(defaultH12ConnSalt, first))
+	if err != nil {
+		return nil, err
+	}
+	return &h12Encoder{h: h}, nil
+}
+
+func (h12StripeCodec) NewDecoder() stripeDecoder {
+	return &h12Decoder{}
+}
+
+type h12Decoder struct {
+	ws  fec.Workspace
+	eqs []fec.Equation
+}
+
+func (d *h12Decoder) Decode(first uint64, _ int, e int, have [][]byte, eqs []stripeEquation) (*stripeDecodeResult, error) {
+	if cap(d.eqs) < len(eqs) {
+		d.eqs = make([]fec.Equation, len(eqs))
+	}
+	feqs := d.eqs[:len(eqs)]
+	for i, eq := range eqs {
+		feqs[i] = fec.Equation{Row: eq.ID, Data: eq.Coded}
+	}
+	sr, err := d.ws.Solve12(stripeSalt(defaultH12ConnSalt, first), have, feqs, e)
+	clear(feqs)
+	if err != nil || sr == nil {
+		return nil, err
+	}
+	return &stripeDecodeResult{
+		Missing: sr.Missing,
+		Packets: sr.Packets,
+		Deficit: sr.Deficit,
+		Exact:   sr.Exact,
+		release: sr.Release,
 	}, nil
 }

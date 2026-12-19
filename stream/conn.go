@@ -663,6 +663,7 @@ func (c *Conn) signal() {
 func (c *Conn) run() {
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
+	defer c.releaseStripeResources()
 	for {
 		select {
 		case p := <-c.in:
@@ -1465,10 +1466,10 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	var of *stripe // the stripe this packet is of, if it turns out to carry something
 	isMember, must := false, false
 	if rep != nil {
-		// Single commit point: generate the repair symbol and advance nextR
-		// only after the repair packet is committed to be emitted.
-		typ, id, sym := c.stripeRepair(rep)
-		b = appendRepairFrame(b, typ, rep.first, rep.span, rep.k, id, sym)
+		// Single commit point: generate the repair symbol directly into b and
+		// advance nextR only after the repair packet is committed to emit.
+		var typ byte
+		b, typ = c.appendStripeRepair(b, rep)
 		frames = append(frames, sentFrame{typ: typ})
 	} else if withData {
 		sourceLimit := min(maxPacket, own+maxOwn) - memberRoom

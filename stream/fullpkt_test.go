@@ -167,7 +167,9 @@ func TestFullPacketAndHalfPacketEndToEnd(t *testing.T) {
 		{"half_async2", FECHalf, 2, fRepair},
 		{"full_sync", FECFull, 0, fRepairFull},
 		{"full_async2", FECFull, 2, fRepairFull},
-		{"auto_sync", FECAuto, 0, fRepairFull},
+		{"h12_sync", FECH12, 0, fRepairH12},
+		{"h12_async2", FECH12, 2, fRepairH12},
+		{"auto_sync", FECAuto, 0, 0}, // either fRepairFull or fRepairH12 depending on stripe size
 	}
 	payload := randomBytes(256 << 10)
 	for _, tc := range modes {
@@ -227,8 +229,10 @@ func TestFullPacketAndHalfPacketEndToEnd(t *testing.T) {
 			if overMTU.Load() != 0 {
 				t.Fatalf("%d packets exceeded MTU %d", overMTU.Load(), mtu)
 			}
-			if typ := byte(sawRepairTyp.Load()); typ != tc.wantTyp {
+			if typ := byte(sawRepairTyp.Load()); tc.wantTyp != 0 && typ != tc.wantTyp {
 				t.Fatalf("saw repair frame type 0x%02x, want 0x%02x", typ, tc.wantTyp)
+			} else if tc.wantTyp == 0 && typ != fRepairFull && typ != fRepairH12 {
+				t.Fatalf("auto mode saw repair frame type 0x%02x, want fRepairFull or fRepairH12", typ)
 			}
 			if sv.Stats().Rebuilt == 0 {
 				t.Fatal("expected rebuilt packets > 0 on 25% loss")
@@ -306,6 +310,11 @@ func (e *mockH12SeedEnc) Repair(r int) (uint32, []byte) {
 		e.m.seedRecorded[r].Store(true)
 	}
 	return uint32(r), coded
+}
+func (e *mockH12SeedEnc) RepairInto(dst []byte, r int) (uint32, error) {
+	id, coded := e.Repair(r)
+	copy(dst, coded)
+	return id, nil
 }
 func (e *mockH12SeedEnc) Release() { e.inner.Release() }
 
