@@ -28,8 +28,11 @@ All end-to-end runs use **110 ms base RTT**, **1300 B MTU**, `TailRepair=true`, 
 | **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 20%` | 164.53 (`72.6`) | 360.09 (`19.8`) | 807.89 (`14.6`) | **883.67 (`6.61`)** | **5.4×** goodput, **11.0×** less CPU/MiB vs rc.3 |
 | **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 40%` | — | — | 665.90 (`22.3`) | **840.87 (`9.04`)** | **+26.3%** goodput, **2.5×** less CPU/MiB vs W2 |
 | **AMD EPYC 7K62** (2 vCPU, AVX2; real OS UDP `netem-udp`) | `500M / 20%` | — | — | 316.77 (`33.6`) | **372.17 (`27.5`)** | **93.0%** of 400M post-loss UDP ceiling, 0 PTO |
+| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx1`; 2 workers, q250) | `1000M / 20%` | — | — | — | **957.62 (`3.99`)** | Full 1 Gbps line rate @ 20% loss, 0 PTO |
+| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx1`; 2 workers, q250) | `1000M / 40%` | — | — | — | **977.43 (`4.55`)** | Full 1 Gbps line rate @ 40% loss, 0 PTO (`53.1%` CPU) |
+| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx1`; real OS UDP) | `500M / 20%` | — | — | — | **354.20 (`19.3`)** | **88.6%** of 400M post-loss UDP ceiling, 0 PTO |
 
-*\*3-seed medians (`42, 43, 44`, 0 PTOs across all seeds). Every optimization commit in Wave 3 carries its own standalone multi-hardware Before → After benchmark table directly in `git log`.*
+*\*3-seed medians (`42, 43, 44`, 0 PTOs across all seeds). Every optimization commit from Wave 3 onward carries its own standalone real-hardware Before → After benchmark table directly in `git log`.*
 
 ---
 
@@ -64,9 +67,13 @@ After Wave 2 drove dense GF(256) `PSHUFB` to 68%–93% of Port-5 silicon ceiling
    - Two-holder refcounted `SendBatch` wire-buffer pool (`Conn.txBufFree`), zero-copy immutable borrowing in `Stream.keepSegment` and `Conn.onRepair`, and single-threaded `sentPacket` recycling cut 5s `alloc_space` by **73.6%** (`1,528.6 → 403.0 MB`; `sendPacket` `-98.8%`) and `memclrNoHeapPointers` from `4.75% → 0.70%`.
    - Hardening commit `7346e64` resolved dynamic MTU shrink repair spin-loops (in-place `F=1 → F=2` pre-repair downgrade + bounded exponential backoff), `stripeDone` `memberIn` confirmation leaks when an earlier hole holds back `TALLY.next`, `gone()` nil-`Send` panics in `SendBatch`-only mode, unsendable `OPEN` reaping / `Open()` lock ordering / second-datagram `soloHalf`, and `sync.WaitGroup`-synchronized async worker shutdown.
 
+4. **Native 512-Bit `xorManyAVX512` & Zero-Alloc Linux `sendmmsg` (`dbcf088`, `0829aa9`)**:
+   - Added pure-EVEX 512-bit `xorManyAVX512` (`VMOVDQU64` + `VPXORQ`, 8 live `ZMM` accumulators on 512 B tiles, 0 legacy SSE, 1 `VZEROUPPER`), gated on `HasAVX512F && HasAVX512BW && HasAVX512GFNI && HasBMI2` (matching `gfni512` to avoid Skylake-X downclocking). L1d-aware 512 B tiling (`38 × 512 B = 19.5 KiB < 48 KiB L1d`) outperformed 1024 B and 1280 B tiles on real AMD EPYC (Zen 5) silicon, lifting `xorMany 1280B_k38` to **`290.1 GB/s`** (`1.53×`), `1280B_k20` to **`371.2 GB/s`** (`1.86×`), and `Hybrid12` `N256 40%` Enc+Dec to **`141.9 µs` (`0.47 ms/MiB`, `2.53×` faster than 512-bit `gfni512` `FullDense`)**.
+   - Replaced per-packet `Write`/`WriteToUDP` loops in `cmd/bench` UDP mode with zero-allocation Linux `unix.SYS_SENDMMSG` batching (64-message chunks, `EINTR`/`EAGAIN`/short-write safe, `-sendmmsg` toggleable): `+11.0%` goodput (`269.3 → 298.8 Mbps`) and `-12.5%` kernel `sys` CPU on 1-vCPU Ivy Bridge `500M/20%` UDP loopback; `+4.2%` goodput and `-2.6%` total CPU on standalone Cortex-A53 LAN TX (`47.4` pkts/syscall).
+
 ---
 
-## Atomic Commit Stack (`1681854` → `7346e64`)
+## Atomic Commit Stack (`1681854` → `0829aa9`)
 
 | Wave | Commit | Area | Summary |
 |---|---|---|---|
@@ -100,12 +107,14 @@ After Wave 2 drove dense GF(256) `PSHUFB` to 68%–93% of Port-5 silicon ceiling
 | W3 | `b4ebed2` | `stream` | Wire `fec.Hybrid12` with adaptive `FECAuto` & per-worker `Workspace` *(with 2-host bench)* |
 | W3 | `1220f6a` | `stream` | Refcounted `SendBatch` tx buffer pool, zero-copy `keepSegment`/`onRepair`, `pktFree` *(with 2-host bench + pprof)* |
 | W3 | `7346e64` | `stream` | Fix dynamic MTU shrink spin-loop, `stripeDone` `memberIn` leak, `SendBatch` `GONE` panic, & clean worker shutdown |
+| W3+ | `dbcf088` | `fec` | 512-bit EVEX `xorManyAVX512` (8-ZMM L1d-tiled, `290–371 GB/s` on Zen 5) *(with Zen 5 A/B bench)* |
+| W3+ | `0829aa9` | `bench` | Zero-alloc Linux `sendmmsg` UDP batch sender (`+11.0%` Ivy Bridge UDP / `+4.2%` Cortex-A53 TX) *(with 2-host A/B bench)* |
 
 ---
 
 ## Wave 3 Microbenchmarks (`fec/` — Full-Stripe Encode + Decode, `GOMAXPROCS=1`)
 
-Measured across all 4 real architectures (`N=256` = `316,928 B` stripe: `HalfDense` = `512 × 620 B`, `FullDense` & `Hybrid12` = `256 × 1240 B`; median of 3 runs, **µs/stripe**):
+Measured across all 5 real architectures (`N=256` = `316,928 B` stripe: `HalfDense` = `512 × 620 B`, `FullDense` & `Hybrid12` = `256 × 1240 B`; median of 3 runs, **µs/stripe**):
 
 | CPU (Active Kernels) | Loss | HalfDense (`W2`) | FullDense (`F=1`) | **Hybrid12 (`W3`)** | **H12 ms/MiB** | **Speedup vs Half / Full** | `xorMany` 1280B k=38 |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -119,10 +128,28 @@ Measured across all 4 real architectures (`N=256` = `316,928 B` stripe: `HalfDen
 | **Intel Core i3-9100T** (`avx2` + `avx1`) | 40% | 4,775 | 2,362 | **477** | **1.58** | **10.01× / 4.95×** | 89.8 GB/s |
 | **AMD EPYC 7K62** (`avx2` + `avx1`) | 20% | 1,678 | 817 | **263** | **0.87** | **6.38× / 3.11×** | 92.7 GB/s |
 | **AMD EPYC 7K62** (`avx2` + `avx1`) | 40% | 3,911 | 1,816 | **427** | **1.41** | **9.16× / 4.25×** | 92.7 GB/s |
+| **AMD EPYC (Zen 5)** (`gfni512` + `avx512`) | 10% | 178 | 93.0 | **50.9** | **0.17** | **3.49× / 1.83×** | **290.1 GB/s** |
+| **AMD EPYC (Zen 5)** (`gfni512` + `avx512`) | 20% | 372 | 169 | **72.0** | **0.24** | **5.16× / 2.35×** | **290.1 GB/s** |
+| **AMD EPYC (Zen 5)** (`gfni512` + `avx512`) | 40% | 861 | 362 | **142.8** | **0.47** | **6.02× / 2.53×** | **290.1 GB/s** |
 
 Steady-state heap allocations per stripe:
 - Encode (`N=256`, 20%/40%): `416–558 KB / 35–88 allocs` (`HalfDense`) → **`64 B / 1 alloc`** (`Hybrid12`)
 - Decode (`N=256`, 20%/40%): `442–548 KB / 22–23 allocs` (`HalfDense`) → **`80 B / 1 alloc`** (`Hybrid12`)
+
+### All-6-Kernel Single-Core Scaling on AMD EPYC (Zen 5, `GOMAXPROCS=1`)
+
+All 6 amd64 kernels (`gfni512`, `gfni`, `avx2`, `avx128`, `ssse3`, `table`) verified bit-exact on real AVX-512 + GFNI silicon (`mulAdd4Batch` GEMM at `K=512, stride=640 B`, 1.31 MB GF(256) MAC/op):
+
+| Kernel | `mulAdd4Batch` GEMM | vs `avx2` | `AddMul` 64 B | `AddMul` 1200 B | `Seal` K32R12 |
+|---|---:|---:|---:|---:|---:|
+| **`gfni512` (512-bit `VGF2P8AFFINEQB`)** | **3,007 ns (435.8 GB/s)** | **3.96×** | **3.87 ns (16.5 GB/s)** | **9.76 ns (122.9 GB/s)** | **5.80 µs (6.62 GB/s)** |
+| `gfni` (256-bit `VGF2P8AFFINEQB`) | 5,538 ns (236.7 GB/s) | 2.15× | 4.33 ns (14.8 GB/s) | 11.88 ns (101.0 GB/s) | 6.74 µs (5.70 GB/s) |
+| `avx2` (256-bit `VPSHUFB`) | 11,896 ns (110.2 GB/s) | 1.00× | 4.10 ns (15.6 GB/s) | 16.02 ns (74.9 GB/s) | 9.01 µs (4.26 GB/s) |
+| `avx128` (128-bit VEX `VPSHUFB`) | 23,788 ns (55.1 GB/s) | 0.50× | 4.42 ns (14.5 GB/s) | 35.55 ns (33.8 GB/s) | 13.21 µs (2.91 GB/s) |
+| `ssse3` (128-bit `PSHUFB`) | 25,281 ns (51.8 GB/s) | 0.47× | 4.67 ns (13.7 GB/s) | 42.83 ns (28.0 GB/s) | 13.83 µs (2.78 GB/s) |
+| `table` (scalar fallback) | — | — | 30.34 ns (2.11 GB/s) | 554.6 ns (2.16 GB/s) | 173.2 µs (0.22 GB/s) |
+
+Even against a **435.8 GB/s** 512-bit `gfni512` dense kernel, `Hybrid12` (`gfni512` 12-row precode + `xorManyAVX512` sparse XOR) still beats `FullDense` by **1.83×–2.53×** across `N=256` `10%–40%` loss while cutting heap churn by **3,000×–5,300×** (`144 B / 2 allocs` vs `427–761 KB / 27–66 allocs`).
 
 ---
 
@@ -176,6 +203,28 @@ Steady-state heap allocations per stripe:
 | **Intel Core i3-9100T** (1 vCPU, sync) | `sim 500M / 40%` | **453.53** | 1.822 | 1.867 | **29.7%** | **5.49** | 0 |
 | **Intel Core i3-9100T** (1 vCPU, sync, q250) | `sim 1000M / 10%` | **934.45** | 1.069 | 1.095 | 51.3% | **4.61** | 0 |
 | **Intel Core i3-9100T** (1 vCPU, w2, q250) | `sim 1000M / 40%` | **790.46** | 1.640 | 1.680 | **61.2%** | **6.50** | 0 |
+
+### 4. AMD EPYC (Zen 5, 4 vCPU, AVX-512 + GFNI — `gfni512`, 2 Workers)
+
+| Mode & Link | Goodput (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | PTOs |
+|---|---:|---:|---:|---:|---:|---:|
+| `sim 1000M / 0%` (`-queue 250ms`) | **962.70** | 0.996 | 1.018 | 28.2% | **2.46** | 0 |
+| `sim 1000M / 10%` (`-queue 250ms`) | **958.12** | 1.115 | 1.146 | 43.6% | **3.82** | 0 |
+| `sim 1000M / 20%` (`-queue 250ms`) | **957.62** | 1.244 | 1.278 | 45.5% | **3.99** | 0 |
+| `sim 1000M / 40%` (`-queue 250ms`) | **977.43** | 1.567 | 1.609 | **53.1%** | **4.55** | 0 |
+| `sim 2000M / 0%` (`-queue 250ms`) | **1,924.84** | 0.989 | 1.011 | 51.4% | **2.24** | 0 |
+| `udp 200M / 20%` (160M ceiling) | **148.33** (**92.7%**) | 1.332 | 1.373 | 44.7% | 25.26 | 0 |
+| `udp 500M / 20%` (400M ceiling) | **354.20** (**88.6%**) | 1.396 | 1.451 | 81.6% | 19.32 | 0 |
+
+*(Note: Both EPYC 7K62 and Zen 5 sustain `1,925 Mbps` at `sim 2000M / 0%`, while `2000M` with 10%–40% loss at 110 ms RTT stalls at `201–273 Mbps` with only `14%–27%` CPU — a non-CPU transport/BDP window ceiling around ~27.5 MB BDP left for future work.)*
+
+### 5. Linux `sendmmsg` UDP Batching A/B (`0829aa9`, 110 ms RTT, `-codec auto`, 0 PTOs)
+
+| Hardware & Setup | Link | Per-Packet (`-sendmmsg=false`) | **`sendmmsg` (`-sendmmsg=true`)** | `pkts/syscall` | Delta |
+|---|---|---:|---:|---:|---|
+| **Intel Xeon E5-2697 v2** (1 vCPU, single-proc UDP loopback, `n=3`) | `500M / 20%` | 269.30 Mbps (`28.50 ms/MiB`, sys `15.17`) | **298.81 Mbps (`26.00 ms/MiB`, sys `13.28`)** | 51.2 | **+11.0%** goodput, **-12.5%** sys CPU (3/3 pairs) |
+| **ARMv8 Cortex-A53** (2 cores, standalone TX over Wi-Fi LAN, `n=5`) | `200M / 20%` | 118.79 Mbps (`68.32 ms/MiB`, sys `39.46`) | **123.79 Mbps (`66.53 ms/MiB`, sys `40.29`)** | 47.4 | **+4.2%** goodput (4/5 pairs), user `-6.5%`, sys flat |
+| **ARMv8 Cortex-A53** (2 cores, standalone TX over Wi-Fi LAN, `n=3`) | `100M / 20%` | 73.60 Mbps (`91.17 ms/MiB`, link-capped) | **74.76 Mbps (`88.80 ms/MiB`, link-capped)** | 14.0 | **-2.6%** total CPU (3/3 pairs), user `-8.9%`, sys flat |
 
 ---
 
