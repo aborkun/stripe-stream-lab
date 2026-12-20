@@ -25,11 +25,13 @@ All end-to-end runs use **110 ms base RTT**, **1300 B MTU**, `TailRepair=true`, 
 | **Intel Core i3-9100T** (1 vCPU, AVX2; sync N=256) | `500M / 40%` | — | — | 385.40 (`21.2`, w2) | **453.53 (`5.49`)** | **29.7% CPU** on 1 vCPU (**3.9×** less CPU/MiB vs W2) |
 | **Intel Core i3-9100T** (1 vCPU, AVX2; 2 workers, q250) | `1000M / 40%` | — | — | — | **790.46 (`6.50`)** | **61.2% CPU** on 1 vCPU, 0 PTO |
 | **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers) | `500M / 40%` | 56.31 (`175.6`) | 309.78 (`34.4`) | 444.72 (`24.3`) | **439.51 (`6.88`)** | **7.8×** goodput, **25.5×** less CPU/MiB vs rc.3 |
-| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 20%` | 164.53 (`72.6`) | 360.09 (`19.8`) | 807.89 (`14.6`) | **883.67 (`6.61`)** | **5.4×** goodput, **11.0×** less CPU/MiB vs rc.3 |
-| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 40%` | — | — | 665.90 (`22.3`) | **840.87 (`9.04`)** | **+26.3%** goodput, **2.5×** less CPU/MiB vs W2 |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 20%` | 164.53 (`72.6`) | 360.09 (`19.8`) | 807.89 (`14.6`) | **956.06 (`5.45`)** | **5.8×** goodput, **13.3×** less CPU/MiB vs rc.3 |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 40%` | — | — | 665.90 (`22.3`) | **934.20 (`6.49`)** | **+40.3%** goodput, **3.4×** less CPU/MiB vs W2 |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `2000M / 40%` | — | — | — | **1,838.99 (`6.35`)** | 2 Gbps @ 40% loss on 2 vCPU (`ba47bb9`), 0 PTO |
 | **AMD EPYC 7K62** (2 vCPU, AVX2; real OS UDP `netem-udp`) | `500M / 20%` | — | — | 316.77 (`33.6`) | **372.17 (`27.5`)** | **93.0%** of 400M post-loss UDP ceiling, 0 PTO |
-| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx1`; 2 workers, q250) | `1000M / 20%` | — | — | — | **957.62 (`3.99`)** | Full 1 Gbps line rate @ 20% loss, 0 PTO |
-| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx1`; 2 workers, q250) | `1000M / 40%` | — | — | — | **977.43 (`4.55`)** | Full 1 Gbps line rate @ 40% loss, 0 PTO (`53.1%` CPU) |
+| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx512`; 2 workers, q250) | `1000M / 40%` | — | — | — | **964.82 (`3.85`)** | Full 1 Gbps line rate @ 40% loss, 0 PTO (`44.3%` CPU) |
+| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx512`; 2 workers, q250) | `2000M / 20%` | — | — | — | **1,888.80 (`2.98`)** | Full 2 Gbps @ 20% loss (`67.1%` CPU, `ba47bb9`), 0 PTO |
+| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx512`; 4 workers, q250) | `2000M / 40%` | — | — | — | **1,971.05 (`3.79`)** | **2 Gbps @ 40% loss on <1 core (`89.0%` CPU)**, 0 PTO |
 | **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx1`; real OS UDP) | `500M / 20%` | — | — | — | **354.20 (`19.3`)** | **88.6%** of 400M post-loss UDP ceiling, 0 PTO |
 
 *\*3-seed medians (`42, 43, 44`, 0 PTOs across all seeds). Every optimization commit from Wave 3 onward carries its own standalone real-hardware Before → After benchmark table directly in `git log`.*
@@ -67,13 +69,14 @@ After Wave 2 drove dense GF(256) `PSHUFB` to 68%–93% of Port-5 silicon ceiling
    - Two-holder refcounted `SendBatch` wire-buffer pool (`Conn.txBufFree`), zero-copy immutable borrowing in `Stream.keepSegment` and `Conn.onRepair`, and single-threaded `sentPacket` recycling cut 5s `alloc_space` by **73.6%** (`1,528.6 → 403.0 MB`; `sendPacket` `-98.8%`) and `memclrNoHeapPointers` from `4.75% → 0.70%`.
    - Hardening commit `7346e64` resolved dynamic MTU shrink repair spin-loops (in-place `F=1 → F=2` pre-repair downgrade + bounded exponential backoff), `stripeDone` `memberIn` confirmation leaks when an earlier hole holds back `TALLY.next`, `gone()` nil-`Send` panics in `SendBatch`-only mode, unsendable `OPEN` reaping / `Open()` lock ordering / second-datagram `soloHalf`, and `sync.WaitGroup`-synchronized async worker shutdown.
 
-4. **Native 512-Bit `xorManyAVX512` & Zero-Alloc Linux `sendmmsg` (`dbcf088`, `0829aa9`)**:
+4. **Native 512-Bit `xorManyAVX512`, Zero-Alloc Linux `sendmmsg`, & 2 Gbps High-BDP Deadlock Fix (`dbcf088`, `0829aa9`, `ba47bb9`)**:
    - Added pure-EVEX 512-bit `xorManyAVX512` (`VMOVDQU64` + `VPXORQ`, 8 live `ZMM` accumulators on 512 B tiles, 0 legacy SSE, 1 `VZEROUPPER`), gated on `HasAVX512F && HasAVX512BW && HasAVX512GFNI && HasBMI2` (matching `gfni512` to avoid Skylake-X downclocking). L1d-aware 512 B tiling (`38 × 512 B = 19.5 KiB < 48 KiB L1d`) outperformed 1024 B and 1280 B tiles on real AMD EPYC (Zen 5) silicon, lifting `xorMany 1280B_k38` to **`290.1 GB/s`** (`1.53×`), `1280B_k20` to **`371.2 GB/s`** (`1.86×`), and `Hybrid12` `N256 40%` Enc+Dec to **`141.9 µs` (`0.47 ms/MiB`, `2.53×` faster than 512-bit `gfni512` `FullDense`)**.
    - Replaced per-packet `Write`/`WriteToUDP` loops in `cmd/bench` UDP mode with zero-allocation Linux `unix.SYS_SENDMMSG` batching (64-message chunks, `EINTR`/`EAGAIN`/short-write safe, `-sendmmsg` toggleable): `+11.0%` goodput (`269.3 → 298.8 Mbps`) and `-12.5%` kernel `sys` CPU on 1-vCPU Ivy Bridge `500M/20%` UDP loopback; `+4.2%` goodput and `-2.6%` total CPU on standalone Cortex-A53 LAN TX (`47.4` pkts/syscall).
+   - Eliminated a high-BDP receiver deadlock at 2 Gbps / 110 ms RTT (`27.5 MB` BDP, `316 MiB` `ConnWindow`): out-of-span pure repair frames targeting an already-tracked pinned stripe now bypass `maxRecvSpan` rejection via idempotent `c.onRepair` + `c.ackNow = true`, paired with lazy `maxRecvSpan 1<<18 → 1<<20`, `maxStripesNamed 128 → 512`, and `inQueue 4096 → 16384`. This unlocked **1,839–1,971 Mbps across 10%–40% loss with 0 PTOs** (`7.1×–45.9×` vs before) on both EPYC 7K62 (2 vCPU) and Zen 5 (`1,971 Mbps` @ 40% loss on **89.0% total CPU**, `Wire Ratio 1.692` vs `1.667` theoretical floor).
 
 ---
 
-## Atomic Commit Stack (`1681854` → `0829aa9`)
+## Atomic Commit Stack (`1681854` → `ba47bb9`)
 
 | Wave | Commit | Area | Summary |
 |---|---|---|---|
@@ -109,6 +112,7 @@ After Wave 2 drove dense GF(256) `PSHUFB` to 68%–93% of Port-5 silicon ceiling
 | W3 | `7346e64` | `stream` | Fix dynamic MTU shrink spin-loop, `stripeDone` `memberIn` leak, `SendBatch` `GONE` panic, & clean worker shutdown |
 | W3+ | `dbcf088` | `fec` | 512-bit EVEX `xorManyAVX512` (8-ZMM L1d-tiled, `290–371 GB/s` on Zen 5) *(with Zen 5 A/B bench)* |
 | W3+ | `0829aa9` | `bench` | Zero-alloc Linux `sendmmsg` UDP batch sender (`+11.0%` Ivy Bridge UDP / `+4.2%` Cortex-A53 TX) *(with 2-host A/B bench)* |
+| W3+ | `ba47bb9` | `stream` | Eliminate `maxRecvSpan` rescue-repair deadlock & unlock 2 Gbps 10%–40% loss (`1,839–1,971 Mbps`, 0 PTO) *(with 2-host A/B bench)* |
 
 ---
 
@@ -196,27 +200,31 @@ Even against a **435.8 GB/s** 512-bit `gfni512` dense kernel, `Hybrid12` (`gfni5
 |---|---|---:|---:|---:|---:|---:|---:|
 | **AMD EPYC 7K62** (2 vCPU, w2) | `sim 500M / 20%` | **457.60** | 1.355 | 1.392 | 31.4% | **5.76** | 0 |
 | **AMD EPYC 7K62** (2 vCPU, w2) | `sim 500M / 40%` | **439.51** | 1.875 | 1.924 | 36.0% | **6.88** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 1000M / 20%` | **883.67** | 1.373 | 1.412 | 69.7% | **6.61** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 1000M / 40%` | **840.87** | 1.905 | 1.954 | 90.6% | **9.04** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 0%` | **1,925.36** | 0.999 | 1.022 | 66.4% | **2.89** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 1000M / 20%` (`ba47bb9`) | **956.06** | 1.281 | 1.317 | 62.1% | **5.45** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 1000M / 40%` (`ba47bb9`) | **934.20** | 1.666 | 1.711 | 72.2% | **6.49** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 0%` (`ba47bb9`) | **1,924.83** | 0.996 | 1.019 | 62.1% | **2.70** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 10%` (`ba47bb9`) | **1,887.04** | 1.158 | 1.191 | 123.2% | **5.48** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 20%` (`ba47bb9`) | **1,863.81** | 1.217 | 1.252 | 113.1% | **5.09** | 0 |
+| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 40%` (`ba47bb9`) | **1,838.99** | 1.710 | 1.758 | 139.2% | **6.35** | 0 |
 | **AMD EPYC 7K62** (2 vCPU, w2) | `udp 500M / 20%` (400M cap) | **372.17** (**93.0%**) | 1.349 | 1.400 | 122.0% | 27.49 | 0 |
 | **Intel Core i3-9100T** (1 vCPU, sync) | `sim 500M / 40%` | **453.53** | 1.822 | 1.867 | **29.7%** | **5.49** | 0 |
 | **Intel Core i3-9100T** (1 vCPU, sync, q250) | `sim 1000M / 10%` | **934.45** | 1.069 | 1.095 | 51.3% | **4.61** | 0 |
 | **Intel Core i3-9100T** (1 vCPU, w2, q250) | `sim 1000M / 40%` | **790.46** | 1.640 | 1.680 | **61.2%** | **6.50** | 0 |
 
-### 4. AMD EPYC (Zen 5, 4 vCPU, AVX-512 + GFNI — `gfni512`, 2 Workers)
+### 4. AMD EPYC (Zen 5, 4 vCPU, AVX-512 + GFNI — `gfni512` + `xorManyAVX512`, `ba47bb9`)
 
 | Mode & Link | Goodput (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | PTOs |
 |---|---:|---:|---:|---:|---:|---:|
-| `sim 1000M / 0%` (`-queue 250ms`) | **962.70** | 0.996 | 1.018 | 28.2% | **2.46** | 0 |
-| `sim 1000M / 10%` (`-queue 250ms`) | **958.12** | 1.115 | 1.146 | 43.6% | **3.82** | 0 |
-| `sim 1000M / 20%` (`-queue 250ms`) | **957.62** | 1.244 | 1.278 | 45.5% | **3.99** | 0 |
-| `sim 1000M / 40%` (`-queue 250ms`) | **977.43** | 1.567 | 1.609 | **53.1%** | **4.55** | 0 |
-| `sim 2000M / 0%` (`-queue 250ms`) | **1,924.84** | 0.989 | 1.011 | 51.4% | **2.24** | 0 |
-| `udp 200M / 20%` (160M ceiling) | **148.33** (**92.7%**) | 1.332 | 1.373 | 44.7% | 25.26 | 0 |
-| `udp 500M / 20%` (400M ceiling) | **354.20** (**88.6%**) | 1.396 | 1.451 | 81.6% | 19.32 | 0 |
-
-*(Note: Both EPYC 7K62 and Zen 5 sustain `1,925 Mbps` at `sim 2000M / 0%`, while `2000M` with 10%–40% loss at 110 ms RTT stalls at `201–273 Mbps` with only `14%–27%` CPU — a non-CPU transport/BDP window ceiling around ~27.5 MB BDP left for future work.)*
+| `sim 1000M / 0%` (`w=2`, `-queue 250ms`) | **962.70** | 0.996 | 1.018 | 28.2% | **2.46** | 0 |
+| `sim 1000M / 20%` (`w=2`, `-queue 250ms`) | **957.62** | 1.244 | 1.278 | 45.5% | **3.99** | 0 |
+| `sim 1000M / 40%` (`w=2`, `-queue 250ms`) | **964.82** | 1.663 | 1.708 | **44.3%** | **3.85** | 0 |
+| `sim 2000M / 0%` (`w=2`, `-queue 250ms`) | **1,924.45** | 0.984 | 1.006 | 43.3% | **1.89** | 0 |
+| `sim 2000M / 10%` (`w=2`, `-queue 250ms`) | **1,888.42** | 1.126 | 1.161 | 64.2% | **2.85** | 0 |
+| `sim 2000M / 20%` (`w=2`, `-queue 250ms`) | **1,888.80** | 1.274 | 1.314 | 67.1% | **2.98** | 0 |
+| `sim 2000M / 40%` (`w=2`, `-queue 250ms`) | **1,809.23** | 1.836 | 1.890 | 95.2% | **4.41** | 0 |
+| **`sim 2000M / 40%` (`w=4`, `-queue 250ms`)** | **1,971.05** | **1.692** | **1.741** | **89.0%** | **3.79** | **0** |
+| `udp 200M / 20%` (160M ceiling, `b4a78a3`) | **148.33** (**92.7%**) | 1.332 | 1.373 | 44.7% | 25.26 | 0 |
+| `udp 500M / 20%` (400M ceiling, `b4a78a3`) | **354.20** (**88.6%**) | 1.396 | 1.451 | 81.6% | 19.32 | 0 |
 
 ### 5. Linux `sendmmsg` UDP Batching A/B (`0829aa9`, 110 ms RTT, `-codec auto`, 0 PTOs)
 
