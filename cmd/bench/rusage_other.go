@@ -9,3 +9,7 @@ import "time"
 func processCPUTime() (time.Duration, error) {
 	return 0, nil
 }
+
+func processCPUTimeSplit() (time.Duration, time.Duration, error) {
+	return 0, 0, nil
+}

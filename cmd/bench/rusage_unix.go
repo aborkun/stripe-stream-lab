@@ -11,11 +11,16 @@ import (
 )
 
 func processCPUTime() (time.Duration, error) {
+	u, s, err := processCPUTimeSplit()
+	return u + s, err
+}
+
+func processCPUTimeSplit() (user, sys time.Duration, err error) {
 	var ru unix.Rusage
 	if err := unix.Getrusage(unix.RUSAGE_SELF, &ru); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	user := time.Duration(ru.Utime.Sec)*time.Second + time.Duration(ru.Utime.Usec)*time.Microsecond
-	sys := time.Duration(ru.Stime.Sec)*time.Second + time.Duration(ru.Stime.Usec)*time.Microsecond
-	return user + sys, nil
+	user = time.Duration(ru.Utime.Sec)*time.Second + time.Duration(ru.Utime.Usec)*time.Microsecond
+	sys = time.Duration(ru.Stime.Sec)*time.Second + time.Duration(ru.Stime.Usec)*time.Microsecond
+	return user, sys, nil
 }

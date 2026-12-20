@@ -9,7 +9,6 @@ import (
 	"net"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -26,32 +25,6 @@ type mmsghdr struct {
 	Hdr unix.Msghdr
 	Len uint32
 	_   uint32
-}
-
-type batchCounters struct {
-	BatchCalls    atomic.Int64
-	BatchSyscalls atomic.Int64
-	BatchPkts     atomic.Int64
-	ShortWrites   atomic.Int64
-}
-
-type batchStats struct {
-	BatchCalls    int64
-	BatchSyscalls int64
-	BatchPkts     int64
-	ShortWrites   int64
-}
-
-func (b *batchCounters) snap() batchStats {
-	if b == nil {
-		return batchStats{}
-	}
-	return batchStats{
-		BatchCalls:    b.BatchCalls.Load(),
-		BatchSyscalls: b.BatchSyscalls.Load(),
-		BatchPkts:     b.BatchPkts.Load(),
-		ShortWrites:   b.ShortWrites.Load(),
-	}
 }
 
 type mmsgSender struct {
@@ -129,6 +102,17 @@ func (s *mmsgSender) sendBatch(ps [][]byte, peer *net.UDPAddr) error {
 	if len(ps) == 0 {
 		return nil
 	}
+	if s.counts != nil {
+		s.counts.BatchCalls.Add(1)
+		s.counts.BatchPkts.Add(int64(len(ps)))
+	}
+	return s.sendChunks(ps, peer)
+}
+
+func (s *mmsgSender) sendChunks(ps [][]byte, peer *net.UDPAddr) error {
+	if len(ps) == 0 {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -144,11 +128,6 @@ func (s *mmsgSender) sendBatch(ps [][]byte, peer *net.UDPAddr) error {
 		copy(s.sa.Addr[:], ip4)
 		namePtr = (*byte)(unsafe.Pointer(&s.sa))
 		nameLen = unix.SizeofSockaddrInet4
-	}
-
-	if s.counts != nil {
-		s.counts.BatchCalls.Add(1)
-		s.counts.BatchPkts.Add(int64(len(ps)))
 	}
 
 	for len(ps) > 0 {

@@ -8,17 +8,23 @@ import "net"
 
 const defaultSendMmsg = false
 
-type batchCounters struct{}
-
 type mmsgSender struct {
-	sk *net.UDPConn
+	sk     *net.UDPConn
+	counts *batchCounters
 }
 
-func newMMSGSender(sk *net.UDPConn, _ *batchCounters) (*mmsgSender, error) {
-	return &mmsgSender{sk: sk}, nil
+func newMMSGSender(sk *net.UDPConn, counts *batchCounters) (*mmsgSender, error) {
+	return &mmsgSender{sk: sk, counts: counts}, nil
 }
 
 func (s *mmsgSender) sendBatch(ps [][]byte, peer *net.UDPAddr) error {
+	if len(ps) == 0 {
+		return nil
+	}
+	if s.counts != nil {
+		s.counts.BatchCalls.Add(1)
+		s.counts.BatchPkts.Add(int64(len(ps)))
+	}
 	for _, p := range ps {
 		var err error
 		if peer == nil {
@@ -28,6 +34,9 @@ func (s *mmsgSender) sendBatch(ps [][]byte, peer *net.UDPAddr) error {
 		}
 		if err != nil {
 			return err
+		}
+		if s.counts != nil {
+			s.counts.BatchSyscalls.Add(1)
 		}
 	}
 	return nil

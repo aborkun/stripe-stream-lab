@@ -49,6 +49,7 @@ type benchOpts struct {
 	codec          string
 	tailRepair     bool
 	sendmmsg       bool
+	gso            bool
 	streamWinMB    int
 	connWinMB      int
 	mtu            int
@@ -79,29 +80,41 @@ type benchResult struct {
 	TailRepair     bool    `json:"tail_repair"`
 	DurationSec    float64 `json:"duration_sec"`
 
-	GoodputMbps  float64 `json:"goodput_mbps"`
-	GoodputMiB   float64 `json:"goodput_mib"`
-	WireRatio    float64 `json:"wire_ratio"`
-	FwdIPRatio   float64 `json:"fwd_ip_ratio"`
-	BidirIPRatio float64 `json:"bidir_ip_ratio"`
-	FwdIPBytes   uint64  `json:"fwd_ip_bytes"`
-	RevIPBytes   uint64  `json:"rev_ip_bytes"`
-	FwdPackets   uint64  `json:"fwd_packets"`
-	RevPackets   uint64  `json:"rev_packets"`
-	CPUPct       float64 `json:"cpu_pct"`
-	CPUMsPerMiB  float64 `json:"cpu_ms_per_mib"`
+	GoodputMbps     float64 `json:"goodput_mbps"`
+	GoodputMiB      float64 `json:"goodput_mib"`
+	WireRatio       float64 `json:"wire_ratio"`
+	FwdIPRatio      float64 `json:"fwd_ip_ratio"`
+	BidirIPRatio    float64 `json:"bidir_ip_ratio"`
+	FwdIPBytes      uint64  `json:"fwd_ip_bytes"`
+	RevIPBytes      uint64  `json:"rev_ip_bytes"`
+	FwdPackets      uint64  `json:"fwd_packets"`
+	RevPackets      uint64  `json:"rev_packets"`
+	CPUPct          float64 `json:"cpu_pct"`
+	CPUMsPerMiB     float64 `json:"cpu_ms_per_mib"`
+	UserCPUMsPerMiB float64 `json:"user_cpu_ms_per_mib,omitempty"`
+	SysCPUMsPerMiB  float64 `json:"sys_cpu_ms_per_mib,omitempty"`
 
-	Rebuilt            uint64 `json:"rebuilt"`
-	RepairsSent        uint64 `json:"repairs_sent"`
-	RepairsIn          uint64 `json:"repairs_in"`
-	RepairsLate        uint64 `json:"repairs_late"`
-	RepairsOver        uint64 `json:"repairs_over"`
-	PTOs               uint64 `json:"ptos"`
-	StripesRebuilt     uint64 `json:"stripes_rebuilt,omitempty"`
-	StripesH12         uint64 `json:"stripes_h12,omitempty"`
-	StripesRankRetried uint64 `json:"stripes_rank_retried,omitempty"`
-	RankDeficient      uint64 `json:"rank_deficient,omitempty"`
-	StripesExtraRepair uint64 `json:"stripes_extra_repair,omitempty"`
+	SendMmsg       bool    `json:"sendmmsg,omitempty"`
+	GSO            bool    `json:"gso,omitempty"`
+	BatchCalls     int64   `json:"batch_calls,omitempty"`
+	BatchSyscalls  int64   `json:"batch_syscalls,omitempty"`
+	BatchPkts      int64   `json:"batch_pkts,omitempty"`
+	PktsPerSyscall float64 `json:"pkts_per_syscall"`
+	GSOBatches     int64   `json:"gso_batches"`
+	GSOPkts        int64   `json:"gso_pkts"`
+	GSOFallbacks   int64   `json:"gso_fallbacks"`
+
+	Rebuilt            uint64  `json:"rebuilt"`
+	RepairsSent        uint64  `json:"repairs_sent"`
+	RepairsIn          uint64  `json:"repairs_in"`
+	RepairsLate        uint64  `json:"repairs_late"`
+	RepairsOver        uint64  `json:"repairs_over"`
+	PTOs               uint64  `json:"ptos"`
+	StripesRebuilt     uint64  `json:"stripes_rebuilt,omitempty"`
+	StripesH12         uint64  `json:"stripes_h12,omitempty"`
+	StripesRankRetried uint64  `json:"stripes_rank_retried,omitempty"`
+	RankDeficient      uint64  `json:"rank_deficient,omitempty"`
+	StripesExtraRepair uint64  `json:"stripes_extra_repair,omitempty"`
 	StripeSpanP50Ms    float64 `json:"stripe_span_p50_ms,omitempty"`
 	StripeSpanP95Ms    float64 `json:"stripe_span_p95_ms,omitempty"`
 	StripeSpanP99Ms    float64 `json:"stripe_span_p99_ms,omitempty"`
@@ -140,6 +153,7 @@ func main() {
 		codec          = flag.String("codec", "auto", "FEC stripe codec: half|full|h12|auto")
 		tailRepair     = flag.Bool("tail-repair", true, "enable stream.Config.TailRepair")
 		sendmmsg       = flag.Bool("sendmmsg", defaultSendMmsg, "batch UDP socket writes with Linux sendmmsg (udp mode)")
+		gso            = flag.Bool("gso", defaultGSO, "coalesce equal-sized UDP packets with Linux UDP_SEGMENT (udp mode)")
 		streamWinMB    = flag.Int("stream-win", 0, "per-stream receive window in MiB (0 = auto max(8, 3*BDP))")
 		connWinMB      = flag.Int("conn-win", 0, "connection receive window in MiB (0 = 4 * stream-win)")
 		windowMB       = flag.Int("window-mb", 0, "alias for -stream-win (MiB; 0 = auto)")
@@ -183,6 +197,7 @@ func main() {
 		codec:          strings.ToLower(strings.TrimSpace(*codec)),
 		tailRepair:     *tailRepair,
 		sendmmsg:       *sendmmsg,
+		gso:            *gso,
 		streamWinMB:    swMB,
 		connWinMB:      *connWinMB,
 		mtu:            *mtu,
@@ -287,9 +302,10 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 		stripeMax = 256
 	}
 	var (
-		cl, sv  *stream.Conn
-		cleanup func()
-		err     error
+		cl, sv             *stream.Conn
+		clCounts, svCounts *batchCounters
+		cleanup            func()
+		err                error
 
 		measuring   atomic.Bool
 		recMu       sync.Mutex
@@ -316,7 +332,7 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	case "sim":
 		cl, sv, cleanup = setupSimPair(opts, rateMbps, loss, seed, onRec)
 	case "udp":
-		cl, sv, cleanup, err = setupUDPPair(opts, rateMbps, loss, seed, onRec)
+		cl, sv, clCounts, svCounts, cleanup, err = setupUDPPair(opts, rateMbps, loss, seed, onRec)
 		if err != nil {
 			return benchResult{}, err
 		}
@@ -413,11 +429,12 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 
 	// Snapshot start of measurement window.
 	measuring.Store(true)
-	cpu0, _ := processCPUTime()
+	user0, sys0, _ := processCPUTimeSplit()
 	t0 := time.Now()
 	rx0 := recvBytes.Load()
 	cl0 := cl.Stats()
 	sv0 := sv.Stats()
+	bc0 := clCounts.snap()
 
 	// Optional concurrent short-flow RPC prober during measurement window.
 	var (
@@ -473,10 +490,12 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	// Snapshot end of measurement window.
 	measuring.Store(false)
 	t1 := time.Now()
-	cpu1, _ := processCPUTime()
+	user1, sys1, _ := processCPUTimeSplit()
 	rx1 := recvBytes.Load()
 	cl1 := cl.Stats()
 	sv1 := sv.Stats()
+	bc1 := clCounts.snap()
+	svbc1 := svCounts.snap()
 
 	close(rpcDone)
 	close(stop)
@@ -486,7 +505,9 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	wg.Wait()
 
 	wall := t1.Sub(t0)
-	cpuDelta := cpu1 - cpu0
+	userDelta := user1 - user0
+	sysDelta := sys1 - sys0
+	cpuDelta := userDelta + sysDelta
 	rxDelta := max(rx1-rx0, int64(0))
 	const ipUDPHdr = 28
 	fwdBytes := cl1.SentBytes - cl0.SentBytes
@@ -505,40 +526,64 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 		bidirIPRatio = float64(fwdIPBytes+revIPBytes) / float64(rxDelta)
 	}
 	cpuPct := (cpuDelta.Seconds() / wall.Seconds()) * 100
-	cpuMsPerMiB := 0.0
+	cpuMsPerMiB, userMsPerMiB, sysMsPerMiB := 0.0, 0.0, 0.0
 	if goodputMiB > 0 {
 		cpuMsPerMiB = (cpuDelta.Seconds() * 1000) / goodputMiB
+		userMsPerMiB = (userDelta.Seconds() * 1000) / goodputMiB
+		sysMsPerMiB = (sysDelta.Seconds() * 1000) / goodputMiB
+	}
+	batchCalls := bc1.BatchCalls - bc0.BatchCalls
+	batchSyscalls := bc1.BatchSyscalls - bc0.BatchSyscalls
+	batchPkts := bc1.BatchPkts - bc0.BatchPkts
+	gsoBatches := bc1.GSOBatches - bc0.GSOBatches
+	gsoPkts := bc1.GSOPkts - bc0.GSOPkts
+	// Report cumulative fallbacks so a warmup-time GSO disable is never hidden.
+	gsoFallbacks := bc1.GSOFallbacks + svbc1.GSOFallbacks
+	pktsPerSyscall := 0.0
+	if batchSyscalls > 0 {
+		pktsPerSyscall = float64(batchPkts) / float64(batchSyscalls)
 	}
 
 	streamWinMB, connWinMB := resolveWindowsMB(opts, rateMbps)
 	res := benchResult{
-		Mode:           opts.mode,
-		RateMode:       opts.rateMode,
-		DropFirst:      opts.dropFirst,
-		Codec:          opts.codec,
-		RateMbps:       rateMbps,
-		RTTMs:          float64(opts.rtt) / float64(time.Millisecond),
-		LossPct:        loss * 100,
-		QueueMs:        float64(opts.queue) / float64(time.Millisecond),
-		Streams:        opts.streams,
-		AsyncRebuild:   opts.asyncRebuild,
-		RebuildWorkers: opts.rebuildWorkers,
-		StripeMax:      stripeMax,
-		StreamWinMB:    streamWinMB,
-		ConnWinMB:      connWinMB,
-		TailRepair:     opts.tailRepair,
-		DurationSec:    wall.Seconds(),
-		GoodputMbps:    goodputMbps,
-		GoodputMiB:     goodputMiB,
-		WireRatio:      wireRatio,
-		FwdIPRatio:     fwdIPRatio,
-		BidirIPRatio:   bidirIPRatio,
-		FwdIPBytes:     fwdIPBytes,
-		RevIPBytes:     revIPBytes,
-		FwdPackets:     fwdPkts,
-		RevPackets:     revPkts,
-		CPUPct:         cpuPct,
-		CPUMsPerMiB:    cpuMsPerMiB,
+		Mode:               opts.mode,
+		RateMode:           opts.rateMode,
+		DropFirst:          opts.dropFirst,
+		Codec:              opts.codec,
+		RateMbps:           rateMbps,
+		RTTMs:              float64(opts.rtt) / float64(time.Millisecond),
+		LossPct:            loss * 100,
+		QueueMs:            float64(opts.queue) / float64(time.Millisecond),
+		Streams:            opts.streams,
+		AsyncRebuild:       opts.asyncRebuild,
+		RebuildWorkers:     opts.rebuildWorkers,
+		StripeMax:          stripeMax,
+		StreamWinMB:        streamWinMB,
+		ConnWinMB:          connWinMB,
+		TailRepair:         opts.tailRepair,
+		DurationSec:        wall.Seconds(),
+		GoodputMbps:        goodputMbps,
+		GoodputMiB:         goodputMiB,
+		WireRatio:          wireRatio,
+		FwdIPRatio:         fwdIPRatio,
+		BidirIPRatio:       bidirIPRatio,
+		FwdIPBytes:         fwdIPBytes,
+		RevIPBytes:         revIPBytes,
+		FwdPackets:         fwdPkts,
+		RevPackets:         revPkts,
+		CPUPct:             cpuPct,
+		CPUMsPerMiB:        cpuMsPerMiB,
+		UserCPUMsPerMiB:    userMsPerMiB,
+		SysCPUMsPerMiB:     sysMsPerMiB,
+		SendMmsg:           opts.sendmmsg,
+		GSO:                opts.gso,
+		BatchCalls:         batchCalls,
+		BatchSyscalls:      batchSyscalls,
+		BatchPkts:          batchPkts,
+		PktsPerSyscall:     pktsPerSyscall,
+		GSOBatches:         gsoBatches,
+		GSOPkts:            gsoPkts,
+		GSOFallbacks:       gsoFallbacks,
 		Rebuilt:            sv1.Rebuilt - sv0.Rebuilt,
 		RepairsSent:        cl1.Repairs - cl0.Repairs,
 		RepairsIn:          sv1.RepairsIn - sv0.RepairsIn,
@@ -825,10 +870,10 @@ func setupSimPair(opts benchOpts, rateMbps, loss float64, seed int64, onRec func
 
 // ---- Mode 2: real UDP sockets through netem-udp ----
 
-func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64, onRec func(stream.StripeRecovery)) (*stream.Conn, *stream.Conn, func(), error) {
+func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64, onRec func(stream.StripeRecovery)) (*stream.Conn, *stream.Conn, *batchCounters, *batchCounters, func(), error) {
 	srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("listen server udp: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("listen server udp: %w", err)
 	}
 	_ = srvSock.SetReadBuffer(8 << 20)
 	_ = srvSock.SetWriteBuffer(8 << 20)
@@ -857,29 +902,39 @@ func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64, onRec func
 	})
 	if err != nil {
 		_ = srvSock.Close()
-		return nil, nil, nil, fmt.Errorf("start netem-udp: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("start netem-udp: %w", err)
 	}
 
 	cliSock, err := net.DialUDP("udp4", nil, emu.Addr())
 	if err != nil {
 		_ = emu.Close()
 		_ = srvSock.Close()
-		return nil, nil, nil, fmt.Errorf("dial client udp: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("dial client udp: %w", err)
 	}
 	_ = cliSock.SetReadBuffer(8 << 20)
 	_ = cliSock.SetWriteBuffer(8 << 20)
 
-	var peerAddr atomic.Pointer[net.UDPAddr]
+	var (
+		peerAddr atomic.Pointer[net.UDPAddr]
+		clCounts = &batchCounters{}
+		svCounts = &batchCounters{}
+	)
 
 	clSend := func(p []byte) error {
 		_, err := cliSock.Write(p)
 		return err
 	}
 	clBatch := func(pkts [][]byte) error {
+		if len(pkts) == 0 {
+			return nil
+		}
+		clCounts.BatchCalls.Add(1)
+		clCounts.BatchPkts.Add(int64(len(pkts)))
 		for _, p := range pkts {
 			if _, err := cliSock.Write(p); err != nil {
 				return err
 			}
+			clCounts.BatchSyscalls.Add(1)
 		}
 		return nil
 	}
@@ -893,40 +948,70 @@ func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64, onRec func
 	}
 	svBatch := func(pkts [][]byte) error {
 		addr := peerAddr.Load()
-		if addr == nil {
+		if addr == nil || len(pkts) == 0 {
 			return nil
 		}
+		svCounts.BatchCalls.Add(1)
+		svCounts.BatchPkts.Add(int64(len(pkts)))
 		for _, p := range pkts {
 			if _, err := srvSock.WriteToUDP(p, addr); err != nil {
 				return err
 			}
+			svCounts.BatchSyscalls.Add(1)
 		}
 		return nil
 	}
-	if opts.sendmmsg {
-		clMmsg, err := newMMSGSender(cliSock, nil)
+	if opts.gso || opts.sendmmsg {
+		clMmsg, err := newMMSGSender(cliSock, clCounts)
 		if err != nil {
 			_ = cliSock.Close()
 			_ = emu.Close()
 			_ = srvSock.Close()
-			return nil, nil, nil, fmt.Errorf("init client sendmmsg: %w", err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("init client sendmmsg: %w", err)
 		}
-		svMmsg, err := newMMSGSender(srvSock, nil)
+		svMmsg, err := newMMSGSender(srvSock, svCounts)
 		if err != nil {
 			_ = cliSock.Close()
 			_ = emu.Close()
 			_ = srvSock.Close()
-			return nil, nil, nil, fmt.Errorf("init server sendmmsg: %w", err)
+			return nil, nil, nil, nil, nil, fmt.Errorf("init server sendmmsg: %w", err)
 		}
-		clBatch = func(pkts [][]byte) error {
-			return clMmsg.sendBatch(pkts, nil)
-		}
-		svBatch = func(pkts [][]byte) error {
-			addr := peerAddr.Load()
-			if addr == nil {
-				return nil
+		if opts.gso {
+			clGSO, err := newGSOSender(cliSock, clMmsg, clCounts)
+			if err != nil {
+				_ = cliSock.Close()
+				_ = emu.Close()
+				_ = srvSock.Close()
+				return nil, nil, nil, nil, nil, fmt.Errorf("init client gso: %w", err)
 			}
-			return svMmsg.sendBatch(pkts, addr)
+			svGSO, err := newGSOSender(srvSock, svMmsg, svCounts)
+			if err != nil {
+				_ = cliSock.Close()
+				_ = emu.Close()
+				_ = srvSock.Close()
+				return nil, nil, nil, nil, nil, fmt.Errorf("init server gso: %w", err)
+			}
+			clBatch = func(pkts [][]byte) error {
+				return clGSO.sendBatch(pkts, nil)
+			}
+			svBatch = func(pkts [][]byte) error {
+				addr := peerAddr.Load()
+				if addr == nil {
+					return nil
+				}
+				return svGSO.sendBatch(pkts, addr)
+			}
+		} else {
+			clBatch = func(pkts [][]byte) error {
+				return clMmsg.sendBatch(pkts, nil)
+			}
+			svBatch = func(pkts [][]byte) error {
+				addr := peerAddr.Load()
+				if addr == nil {
+					return nil
+				}
+				return svMmsg.sendBatch(pkts, addr)
+			}
 		}
 	}
 
@@ -973,7 +1058,7 @@ func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64, onRec func
 		_ = emu.Close()
 		wg.Wait()
 	}
-	return cl, sv, cleanup, nil
+	return cl, sv, clCounts, svCounts, cleanup, nil
 }
 
 // ---- helpers ----
