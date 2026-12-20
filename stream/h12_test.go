@@ -8,6 +8,7 @@ import (
 	"io"
 	mrand "math/rand"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -369,6 +370,73 @@ func TestH12WireOverheadWithinTarget(t *testing.T) {
 		if deltaPct > 3.0 {
 			t.Fatalf("loss=%.0f%%: H12 bidirIP %.4f exceeded full %.4f by +%.2f%% (> 3%% hard limit)", loss*100, h12Ratio, fullRatio, deltaPct)
 		}
+	}
+}
+
+func TestStripeRecoveryMetrics(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		name := "sync"
+		if async {
+			name = "async"
+		}
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var events []StripeRecovery
+			cl, sv, _, _ := pair(t, pathSpec{
+				rate:       200e6 / 8,
+				delay:      10 * time.Millisecond,
+				loss:       0.20,
+				queueLimit: 80 * time.Millisecond,
+			}, func(c *Config) {
+				c.TailRepair = true
+				c.FECMode = FECAuto
+				c.AsyncRebuild = async
+				if async {
+					c.RebuildWorkers = 2
+				}
+				if !c.Client {
+					c.OnStripeRecovered = func(ev StripeRecovery) {
+						mu.Lock()
+						events = append(events, ev)
+						mu.Unlock()
+					}
+				}
+			})
+			payload := randomBytes(1 << 20)
+			s, err := cl.Open("metrics")
+			if err != nil {
+				t.Fatal(err)
+			}
+			go func() {
+				_, _ = s.Write(payload)
+				_ = s.CloseWrite()
+			}()
+			ss := accept(t, sv, 5*time.Second)
+			_ = ss.SetReadDeadline(time.Now().Add(15 * time.Second))
+			got, err := io.ReadAll(ss)
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("transfer failed: len=%d err=%v", len(got), err)
+			}
+			st := sv.Stats()
+			mu.Lock()
+			n := len(events)
+			var h12Count int
+			for _, ev := range events {
+				if ev.Missing <= 0 || ev.UsedRepairs < ev.NeedSyms {
+					t.Fatalf("invalid recovery event: %+v", ev)
+				}
+				if ev.Profile == FECH12 {
+					h12Count++
+				}
+			}
+			mu.Unlock()
+			if n == 0 || uint64(n) != st.StripesRebuilt {
+				t.Fatalf("events=%d StripesRebuilt=%d (want >0 and equal)", n, st.StripesRebuilt)
+			}
+			if h12Count == 0 {
+				t.Fatalf("expected H12 stripes in 1 MiB 20%% loss transfer, got 0/%d", n)
+			}
+		})
 	}
 }
 

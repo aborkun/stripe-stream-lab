@@ -57,6 +57,7 @@ type benchOpts struct {
 	seed           int64
 	cpuProfile     string
 	memProfile     string
+	stripeStats    bool
 	jsonOut        bool
 }
 
@@ -90,12 +91,23 @@ type benchResult struct {
 	CPUPct       float64 `json:"cpu_pct"`
 	CPUMsPerMiB  float64 `json:"cpu_ms_per_mib"`
 
-	Rebuilt     uint64 `json:"rebuilt"`
-	RepairsSent uint64 `json:"repairs_sent"`
-	RepairsIn   uint64 `json:"repairs_in"`
-	RepairsLate uint64 `json:"repairs_late"`
-	RepairsOver uint64 `json:"repairs_over"`
-	PTOs        uint64 `json:"ptos"`
+	Rebuilt            uint64 `json:"rebuilt"`
+	RepairsSent        uint64 `json:"repairs_sent"`
+	RepairsIn          uint64 `json:"repairs_in"`
+	RepairsLate        uint64 `json:"repairs_late"`
+	RepairsOver        uint64 `json:"repairs_over"`
+	PTOs               uint64 `json:"ptos"`
+	StripesRebuilt     uint64 `json:"stripes_rebuilt,omitempty"`
+	StripesH12         uint64 `json:"stripes_h12,omitempty"`
+	StripesRankRetried uint64 `json:"stripes_rank_retried,omitempty"`
+	RankDeficient      uint64 `json:"rank_deficient,omitempty"`
+	StripesExtraRepair uint64 `json:"stripes_extra_repair,omitempty"`
+	StripeSpanP50Ms    float64 `json:"stripe_span_p50_ms,omitempty"`
+	StripeSpanP95Ms    float64 `json:"stripe_span_p95_ms,omitempty"`
+	StripeSpanP99Ms    float64 `json:"stripe_span_p99_ms,omitempty"`
+	StripeRepairP50Ms  float64 `json:"stripe_repair_p50_ms,omitempty"`
+	StripeRepairP95Ms  float64 `json:"stripe_repair_p95_ms,omitempty"`
+	StripeRepairP99Ms  float64 `json:"stripe_repair_p99_ms,omitempty"`
 
 	RPCCount int     `json:"rpc_count,omitempty"`
 	RPCP50Ms float64 `json:"rpc_p50_ms,omitempty"`
@@ -112,7 +124,7 @@ func main() {
 		ratesFlag      = flag.String("rates", "", "comma-separated list of rates in Mbps (e.g. 100,200,500,1000)")
 		loss           = flag.Float64("loss", 0.20, "packet loss probability in [0, 1) (ignored if -losses or -matrix is set)")
 		lossesFlag     = flag.String("losses", "", "comma-separated list of loss probabilities (e.g. 0,0.1,0.2,0.4)")
-		lossCorr       = flag.Float64("loss-corr", 0, "Gilbert-Elliott burst loss correlation in [0, 0.99] (udp mode)")
+		lossCorr       = flag.Float64("loss-corr", 0, "Gilbert-Elliott burst loss correlation in [0, 0.99]")
 		matrix         = flag.Bool("matrix", false, "run full preset grid: 100,200,500,1000 Mbps x 0,0.1,0.2,0.4 loss")
 		rtt            = flag.Duration("rtt", 100*time.Millisecond, "round-trip base propagation delay")
 		jitter         = flag.Duration("jitter", 0, "one-way uniform +/- jitter (udp mode)")
@@ -137,6 +149,7 @@ func main() {
 		seed           = flag.Int64("seed", 42, "deterministic RNG seed")
 		cpuProfile     = flag.String("cpuprofile", "", "write CPU profile to file")
 		memProfile     = flag.String("memprofile", "", "write heap/alloc profile to file")
+		stripeStats    = flag.Bool("stripe-stats", false, "collect per-stripe FEC recovery latency/retry distributions")
 		jsonOut        = flag.Bool("json", false, "emit JSON instead of Markdown table")
 	)
 	flag.Parse()
@@ -178,6 +191,7 @@ func main() {
 		seed:           *seed,
 		cpuProfile:     *cpuProfile,
 		memProfile:     *memProfile,
+		stripeStats:    *stripeStats,
 		jsonOut:        *jsonOut,
 	}
 	if opts.mode != "sim" && opts.mode != "udp" {
@@ -276,12 +290,33 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 		cl, sv  *stream.Conn
 		cleanup func()
 		err     error
+
+		measuring   atomic.Bool
+		recMu       sync.Mutex
+		recSpans    []time.Duration
+		recWaits    []time.Duration
+		recH12Count uint64
+		onRec       func(stream.StripeRecovery)
 	)
+	if opts.stripeStats {
+		onRec = func(ev stream.StripeRecovery) {
+			if !measuring.Load() {
+				return
+			}
+			recMu.Lock()
+			recSpans = append(recSpans, ev.SpanLatency)
+			recWaits = append(recWaits, ev.RepairWait)
+			if ev.Profile == stream.FECH12 {
+				recH12Count++
+			}
+			recMu.Unlock()
+		}
+	}
 	switch opts.mode {
 	case "sim":
-		cl, sv, cleanup = setupSimPair(opts, rateMbps, loss, seed)
+		cl, sv, cleanup = setupSimPair(opts, rateMbps, loss, seed, onRec)
 	case "udp":
-		cl, sv, cleanup, err = setupUDPPair(opts, rateMbps, loss, seed)
+		cl, sv, cleanup, err = setupUDPPair(opts, rateMbps, loss, seed, onRec)
 		if err != nil {
 			return benchResult{}, err
 		}
@@ -377,6 +412,7 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	}
 
 	// Snapshot start of measurement window.
+	measuring.Store(true)
 	cpu0, _ := processCPUTime()
 	t0 := time.Now()
 	rx0 := recvBytes.Load()
@@ -435,6 +471,7 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	time.Sleep(opts.dur)
 
 	// Snapshot end of measurement window.
+	measuring.Store(false)
 	t1 := time.Now()
 	cpu1, _ := processCPUTime()
 	rx1 := recvBytes.Load()
@@ -502,12 +539,35 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 		RevPackets:     revPkts,
 		CPUPct:         cpuPct,
 		CPUMsPerMiB:    cpuMsPerMiB,
-		Rebuilt:        sv1.Rebuilt - sv0.Rebuilt,
-		RepairsSent:    cl1.Repairs - cl0.Repairs,
-		RepairsIn:      sv1.RepairsIn - sv0.RepairsIn,
-		RepairsLate:    sv1.RepairsLate - sv0.RepairsLate,
-		RepairsOver:    sv1.RepairsOver - sv0.RepairsOver,
-		PTOs:           cl1.PTOs - cl0.PTOs,
+		Rebuilt:            sv1.Rebuilt - sv0.Rebuilt,
+		RepairsSent:        cl1.Repairs - cl0.Repairs,
+		RepairsIn:          sv1.RepairsIn - sv0.RepairsIn,
+		RepairsLate:        sv1.RepairsLate - sv0.RepairsLate,
+		RepairsOver:        sv1.RepairsOver - sv0.RepairsOver,
+		PTOs:               cl1.PTOs - cl0.PTOs,
+		StripesRebuilt:     sv1.StripesRebuilt - sv0.StripesRebuilt,
+		StripesRankRetried: sv1.StripesRankRetried - sv0.StripesRankRetried,
+		RankDeficient:      sv1.RankDeficient - sv0.RankDeficient,
+		StripesExtraRepair: sv1.StripesExtraRepair - sv0.StripesExtraRepair,
+	}
+	if opts.stripeStats {
+		recMu.Lock()
+		spans := slices.Clone(recSpans)
+		waits := slices.Clone(recWaits)
+		res.StripesH12 = recH12Count
+		recMu.Unlock()
+		if len(spans) > 0 {
+			slices.Sort(spans)
+			res.StripeSpanP50Ms = float64(percentile(spans, 0.50)) / float64(time.Millisecond)
+			res.StripeSpanP95Ms = float64(percentile(spans, 0.95)) / float64(time.Millisecond)
+			res.StripeSpanP99Ms = float64(percentile(spans, 0.99)) / float64(time.Millisecond)
+		}
+		if len(waits) > 0 {
+			slices.Sort(waits)
+			res.StripeRepairP50Ms = float64(percentile(waits, 0.50)) / float64(time.Millisecond)
+			res.StripeRepairP95Ms = float64(percentile(waits, 0.95)) / float64(time.Millisecond)
+			res.StripeRepairP99Ms = float64(percentile(waits, 0.99)) / float64(time.Millisecond)
+		}
 	}
 	if opts.rpc {
 		rpcMu.Lock()
@@ -538,23 +598,24 @@ func resolveWindowsMB(opts benchOpts, rateMbps float64) (streamMB, connMB int) {
 	return streamMB, connMB
 }
 
-func makeStreamConfig(client bool, opts benchOpts, rateMbps float64, send func([]byte) error, sendBatch func([][]byte) error) stream.Config {
+func makeStreamConfig(client bool, opts benchOpts, rateMbps float64, send func([]byte) error, sendBatch func([][]byte) error, onRec func(stream.StripeRecovery)) stream.Config {
 	streamMB, connMB := resolveWindowsMB(opts, rateMbps)
 	sw := uint64(streamMB) << 20
 	cw := uint64(connMB) << 20
 	return stream.Config{
-		Client:         client,
-		Send:           send,
-		SendBatch:      sendBatch,
-		MaxPacket:      func() int { return opts.mtu },
-		StreamWindow:   sw,
-		ConnWindow:     cw,
-		SendBuffer:     int(sw),
-		TailRepair:     opts.tailRepair,
-		AsyncRebuild:   opts.asyncRebuild,
-		RebuildWorkers: opts.rebuildWorkers,
-		MaxStripe:      opts.stripeMax,
-		FECMode:        stream.FECMode(opts.codec),
+		Client:            client,
+		Send:              send,
+		SendBatch:         sendBatch,
+		MaxPacket:         func() int { return opts.mtu },
+		StreamWindow:      sw,
+		ConnWindow:        cw,
+		SendBuffer:        int(sw),
+		TailRepair:        opts.tailRepair,
+		AsyncRebuild:      opts.asyncRebuild,
+		RebuildWorkers:    opts.rebuildWorkers,
+		MaxStripe:         opts.stripeMax,
+		FECMode:           stream.FECMode(opts.codec),
+		OnStripeRecovered: onRec,
 	}
 }
 
@@ -569,6 +630,7 @@ type simLink struct {
 	rateBytes  float64
 	delay      time.Duration
 	loss       float64
+	lossCorr   float64
 	queueLimit time.Duration
 	policer    bool
 	burstBytes float64
@@ -576,6 +638,7 @@ type simLink struct {
 
 	mu       sync.Mutex
 	rng      *rand.Rand
+	inBurst  bool
 	nextFree time.Time
 	tokens   float64
 	tokensAt time.Time
@@ -600,6 +663,7 @@ func newSimLink(opts benchOpts, rateMbps, loss float64, seed uint64) *simLink {
 		rateBytes:  rateBytes,
 		delay:      opts.rtt / 2,
 		loss:       loss,
+		lossCorr:   opts.lossCorr,
 		queueLimit: opts.queue,
 		policer:    opts.rateMode == "policer",
 		burstBytes: burst,
@@ -611,6 +675,25 @@ func newSimLink(opts benchOpts, rateMbps, loss float64, seed uint64) *simLink {
 	l.wg.Add(1)
 	go l.run()
 	return l
+}
+
+func (l *simLink) shouldDropLocked() bool {
+	if l.loss <= 0 {
+		return false
+	}
+	if l.loss >= 1 {
+		return true
+	}
+	if l.lossCorr <= 0 {
+		return l.rng.Float64() < l.loss
+	}
+	if l.inBurst {
+		l.inBurst = l.rng.Float64() < l.lossCorr
+	} else {
+		pEnter := l.loss * (1 - l.lossCorr) / (1 - l.loss)
+		l.inBurst = l.rng.Float64() < pEnter
+	}
+	return l.inBurst
 }
 
 func (l *simLink) run() {
@@ -666,7 +749,7 @@ func (l *simLink) send(p []byte) error {
 	l.mu.Lock()
 	now := time.Now()
 	if l.dropFirst {
-		if l.loss > 0 && l.rng.Float64() < l.loss {
+		if l.shouldDropLocked() {
 			l.mu.Unlock()
 			return nil
 		}
@@ -699,7 +782,7 @@ func (l *simLink) send(p []byte) error {
 		}
 	}
 	if !l.dropFirst {
-		if l.loss > 0 && l.rng.Float64() < l.loss {
+		if l.shouldDropLocked() {
 			l.mu.Unlock()
 			return nil
 		}
@@ -725,11 +808,11 @@ func (l *simLink) sendBatch(pkts [][]byte) error {
 	return nil
 }
 
-func setupSimPair(opts benchOpts, rateMbps, loss float64, seed int64) (*stream.Conn, *stream.Conn, func()) {
+func setupSimPair(opts benchOpts, rateMbps, loss float64, seed int64, onRec func(stream.StripeRecovery)) (*stream.Conn, *stream.Conn, func()) {
 	up := newSimLink(opts, rateMbps, loss, uint64(seed))
 	down := newSimLink(opts, rateMbps, loss, uint64(seed+1))
-	cl := stream.New(makeStreamConfig(true, opts, rateMbps, up.send, up.sendBatch))
-	sv := stream.New(makeStreamConfig(false, opts, rateMbps, down.send, down.sendBatch))
+	cl := stream.New(makeStreamConfig(true, opts, rateMbps, up.send, up.sendBatch, nil))
+	sv := stream.New(makeStreamConfig(false, opts, rateMbps, down.send, down.sendBatch, onRec))
 	up.deliver = sv.Receive
 	down.deliver = cl.Receive
 	return cl, sv, func() {
@@ -742,7 +825,7 @@ func setupSimPair(opts benchOpts, rateMbps, loss float64, seed int64) (*stream.C
 
 // ---- Mode 2: real UDP sockets through netem-udp ----
 
-func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64) (*stream.Conn, *stream.Conn, func(), error) {
+func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64, onRec func(stream.StripeRecovery)) (*stream.Conn, *stream.Conn, func(), error) {
 	srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("listen server udp: %w", err)
@@ -847,8 +930,8 @@ func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64) (*stream.C
 		}
 	}
 
-	cl := stream.New(makeStreamConfig(true, opts, rateMbps, clSend, clBatch))
-	sv := stream.New(makeStreamConfig(false, opts, rateMbps, svSend, svBatch))
+	cl := stream.New(makeStreamConfig(true, opts, rateMbps, clSend, clBatch, nil))
+	sv := stream.New(makeStreamConfig(false, opts, rateMbps, svSend, svBatch, onRec))
 
 	var wg sync.WaitGroup
 	wg.Add(2)

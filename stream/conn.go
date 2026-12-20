@@ -107,7 +107,22 @@ type Config struct {
 	// FECHalf uses legacy two-half dense (F=2, fRepair); FECH12 forces Hybrid12
 	// for all multi-packet stripes (k >= 2; k == 1 stays full-packet dense).
 	FECMode FECMode
-	Logf    func(string, ...any)
+	// OnStripeRecovered, when set, is called on the receiver's loop goroutine
+	// each time a stripe with missing original packets is rebuilt via FEC.
+	OnStripeRecovered func(StripeRecovery)
+	Logf              func(string, ...any)
+}
+
+// StripeRecovery describes the receiver-side recovery outcome of one FEC-rebuilt stripe.
+type StripeRecovery struct {
+	Profile     FECMode       // codec used ("half", "full", or "h12")
+	K           int           // original packets in stripe
+	Missing     int           // missing original packets rebuilt
+	NeedSyms    int           // minimum repair symbols required (F * Missing)
+	UsedRepairs int           // repair symbols passed to the successful decode
+	RankRetries int           // rank-deficient decode attempts prior to success
+	SpanLatency time.Duration // elapsed from stripe's first packet/repair to recovery
+	RepairWait  time.Duration // elapsed from stripe's first repair to recovery
 }
 
 func (c *Config) defaults() {
@@ -320,6 +335,8 @@ type Conn struct {
 	rebuilt   uint64   // packets rebuilt from repairs
 	// the peer's repairs: arrived; for a stripe already whole; held by a stripe beyond its need when it became whole
 	repairsIn, repairsLate, repairsOver uint64
+	// per-stripe FEC recovery counters on the receiver
+	stripesRebuilt, stripesRankRetried, rankDeficient, stripesExtraRepair uint64
 
 	snap             Stats                 // published by the loop under mu, for Stats
 	connConsumedBase uint64                // what streams since forgotten had consumed
@@ -655,6 +672,11 @@ type Stats struct {
 	// those of them that came for a stripe already whole; RepairsOver, those a
 	// stripe held beyond what it needed when it became whole.
 	RepairsIn, RepairsLate, RepairsOver uint64
+	// Receiver-side per-stripe FEC recovery counters: stripes rebuilt via FEC,
+	// stripes that experienced at least one rank-deficient retry before solving,
+	// total rank-deficient decode attempts, and stripes solved with more repair
+	// symbols than the theoretical minimum F*missing.
+	StripesRebuilt, StripesRankRetried, RankDeficient, StripesExtraRepair uint64
 	// Lost counts packets found lost; PTOs, probe timeouts.
 	Lost, PTOs uint64
 	// Spurious counts packets found lost that were acknowledged after all
@@ -711,6 +733,8 @@ func (c *Conn) publish() {
 	st := Stats{SRTT: c.srtt, MinRTT: c.minRTT, Bandwidth: c.cc.bw.get(), Cwnd: c.cc.cwnd(), Inflight: c.inflight,
 		Repairs: c.repairsSent, Repaired: c.repaired, Rebuilt: c.rebuilt,
 		RepairsIn: c.repairsIn, RepairsLate: c.repairsLate, RepairsOver: c.repairsOver,
+		StripesRebuilt: c.stripesRebuilt, StripesRankRetried: c.stripesRankRetried,
+		RankDeficient: c.rankDeficient, StripesExtraRepair: c.stripesExtraRepair,
 		Stripes: c.stripesClosed, StripePackets: c.stripePackets,
 		Lost: c.lostCount, PTOs: c.ptoTotal,
 		Filled: c.cc.filled, Loss: -1, Resume: c.cr.outcome, Spurious: c.spurious,
@@ -860,7 +884,11 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 			return
 		}
 		if isMember {
-			c.setOf(of).got++
+			set := c.setOf(of)
+			set.got++
+			if set.firstAt.IsZero() {
+				set.firstAt = now
+			}
 		}
 	} else if fresh {
 		if sl := c.store.slot(pn); sl != nil {

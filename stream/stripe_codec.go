@@ -59,6 +59,17 @@ func (p stripeProfile) symPerPkt() int {
 	return 1
 }
 
+func (p stripeProfile) mode() FECMode {
+	switch p {
+	case profileHalfDense:
+		return FECHalf
+	case profileH12:
+		return FECH12
+	default:
+		return FECFull
+	}
+}
+
 func (p stripeProfile) frameType() byte {
 	switch p {
 	case profileHalfDense:

@@ -1593,14 +1593,17 @@ func (r *recvStore) slot(pn uint64) *recvSlot {
 // all, and how far it spans, the repairs say: until one has come they are
 // not known (k is 0).
 type recvSet struct {
-	first, span uint64
-	k, e        int
-	profile     stripeProfile
-	hasMeta     bool // true once span/k/e/profile are set from the first repair
-	got         int  // packets of it that arrived
-	whole       bool // every packet of it is here: arrived or rebuilt
-	rebuilding  bool // async decode in flight for this stripe
-	repairs     []recvRepair
+	first, span   uint64
+	k, e          int
+	profile       stripeProfile
+	hasMeta       bool // true once span/k/e/profile are set from the first repair
+	got           int  // packets of it that arrived
+	whole         bool // every packet of it is here: arrived or rebuilt
+	rebuilding    bool // async decode in flight for this stripe
+	firstAt       time.Time
+	firstRepairAt time.Time
+	rankRetries   int
+	repairs       []recvRepair
 }
 
 func (s *recvSet) F() int {
@@ -1736,6 +1739,12 @@ func (c *Conn) onRepair(f *frame, now time.Time, copyData bool) {
 		return
 	}
 	set := c.setOf(first)
+	if set.firstAt.IsZero() {
+		set.firstAt = now
+	}
+	if set.firstRepairAt.IsZero() {
+		set.firstRepairAt = now
+	}
 	if !set.hasMeta {
 		set.span, set.k, set.e, set.profile, set.hasMeta = span, k, len(f.data), prof, true
 	}
@@ -1920,14 +1929,20 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 		defer res.Release()
 	}
 	if err != nil || res == nil || res.Deficit > 0 || len(res.Packets) != missing {
+		if err == nil && res != nil && res.Deficit > 0 {
+			set.rankRetries++
+			c.rankDeficient++
+		}
 		return // rank-deficient or error: keep set.whole false so next repair/original retries
 	}
 	if !c.validateRebuilt(set, res.Missing, res.Packets) {
 		return
 	}
-	if extra := len(set.repairs) - needSyms; extra > 0 {
+	usedRep := len(set.repairs)
+	if extra := usedRep - needSyms; extra > 0 {
 		c.repairsOver += uint64(extra)
 	}
+	c.recordStripeRecovery(set, missing, usedRep, now)
 	c.setWhole(set)
 	for _, b := range res.Packets {
 		c.onRebuilt(b, now)
@@ -2035,6 +2050,10 @@ func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
 	}
 	set.rebuilding = false
 	if res.err != nil || res.res == nil || res.res.Deficit > 0 || len(res.res.Packets) != res.missing {
+		if res.err == nil && res.res != nil && res.res.Deficit > 0 {
+			set.rankRetries++
+			c.rankDeficient++
+		}
 		// Repairs submitted were not linearly independent; retry if more
 		// repairs or originals arrived while decoding.
 		if len(set.repairs) > res.usedRep || set.got > set.k-res.missing {
@@ -2051,9 +2070,40 @@ func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
 	if extra := len(set.repairs) - set.F()*res.missing; extra > 0 {
 		c.repairsOver += uint64(extra)
 	}
+	c.recordStripeRecovery(set, res.missing, res.usedRep, now)
 	c.setWhole(set)
 	for _, b := range res.res.Packets {
 		c.onRebuilt(b, now)
+	}
+}
+
+func (c *Conn) recordStripeRecovery(set *recvSet, missing, usedRep int, now time.Time) {
+	needSyms := set.F() * missing
+	c.stripesRebuilt++
+	if set.rankRetries > 0 {
+		c.stripesRankRetried++
+	}
+	if usedRep > needSyms {
+		c.stripesExtraRepair++
+	}
+	if cb := c.cfg.OnStripeRecovered; cb != nil {
+		var spanLat, repWait time.Duration
+		if !set.firstAt.IsZero() && now.After(set.firstAt) {
+			spanLat = now.Sub(set.firstAt)
+		}
+		if !set.firstRepairAt.IsZero() && now.After(set.firstRepairAt) {
+			repWait = now.Sub(set.firstRepairAt)
+		}
+		cb(StripeRecovery{
+			Profile:     set.profile.mode(),
+			K:           set.k,
+			Missing:     missing,
+			NeedSyms:    needSyms,
+			UsedRepairs: usedRep,
+			RankRetries: set.rankRetries,
+			SpanLatency: spanLat,
+			RepairWait:  repWait,
+		})
 	}
 }
 
