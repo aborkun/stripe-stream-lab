@@ -15,6 +15,8 @@
 // instructions (kernel.go).
 package fec
 
+import "encoding/binary"
+
 // The field's tables. They are initialised as variables, not in an init
 // function: the tables the kernels use are made from them, and a variable is
 // initialised after those it is made from, whatever file it stands in.
@@ -211,20 +213,19 @@ func newMixedCoeffStream(seed uint32) mixedCoeffStream {
 
 func (g *mixedCoeffStream) next() byte {
 	if g.rem == 0 {
+		const lo7 = 0x7f7f7f7f7f7f7f7f
 		g.x += 0x9e3779b97f4a7c15
 		z := g.x
 		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
 		z = (z ^ z>>27) * 0x94d049bb133111eb
 		z ^= z >> 31
-		g.z = z
+		zero := ^((z&lo7 + lo7) | z | lo7)
+		g.z = z | zero>>7
 		g.rem = 8
 	}
 	c := byte(g.z)
 	g.z >>= 8
 	g.rem--
-	if c == 0 {
-		c = 1
-	}
 	return c
 }
 
@@ -264,26 +265,46 @@ func fillCoeffs(seed uint32, out []byte) {
 // multiplications make them no linear function of the seed: repairs behave as
 // random equations, as many as a generation needs.
 func genCoeffsMixed(seed uint32, n int) []byte {
-	out := make([]byte, n)
-	fillCoeffsMixed(seed, out)
-	return out
-}
-
-func fillCoeffsMixed(seed uint32, out []byte) {
+	const lo7 = 0x7f7f7f7f7f7f7f7f
 	x := uint64(seed) * 0x9e3779b97f4a7c15
-	n := len(out)
+	out := make([]byte, (n+7)&^7)
 	for i := 0; i < n; i += 8 {
 		x += 0x9e3779b97f4a7c15
 		z := x
 		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
 		z = (z ^ z>>27) * 0x94d049bb133111eb
 		z ^= z >> 31
-		for j := 0; j < 8 && i+j < n; j++ {
-			c := byte(z >> (8 * j))
-			if c == 0 {
-				c = 1
-			}
-			out[i+j] = c
+		zero := ^((z&lo7 + lo7) | z | lo7)
+		binary.LittleEndian.PutUint64(out[i:], z|zero>>7)
+	}
+	return out[:n]
+}
+
+func fillCoeffsMixed(seed uint32, out []byte) {
+	const lo7 = 0x7f7f7f7f7f7f7f7f
+	x := uint64(seed) * 0x9e3779b97f4a7c15
+	n := len(out)
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		x += 0x9e3779b97f4a7c15
+		z := x
+		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
+		z = (z ^ z>>27) * 0x94d049bb133111eb
+		z ^= z >> 31
+		zero := ^((z&lo7 + lo7) | z | lo7)
+		binary.LittleEndian.PutUint64(out[i:], z|zero>>7)
+	}
+	if i < n {
+		x += 0x9e3779b97f4a7c15
+		z := x
+		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
+		z = (z ^ z>>27) * 0x94d049bb133111eb
+		z ^= z >> 31
+		zero := ^((z&lo7 + lo7) | z | lo7)
+		z |= zero >> 7
+		for ; i < n; i++ {
+			out[i] = byte(z)
+			z >>= 8
 		}
 	}
 }
@@ -349,6 +370,7 @@ func fillXorshiftCoeffs4(s0, s1, s2, s3 uint32, k int, out []byte) {
 // fillMixedCoeffs4 fills out[:4*k] with interleaved genCoeffsMixed values for
 // four seeds: out[4*i+j] is the i-th coefficient of seed j.
 func fillMixedCoeffs4(s0, s1, s2, s3 uint32, k int, out []byte) {
+	const lo7 = 0x7f7f7f7f7f7f7f7f
 	x0 := uint64(s0) * 0x9e3779b97f4a7c15
 	x1 := uint64(s1) * 0x9e3779b97f4a7c15
 	x2 := uint64(s2) * 0x9e3779b97f4a7c15
@@ -360,45 +382,36 @@ func fillMixedCoeffs4(s0, s1, s2, s3 uint32, k int, out []byte) {
 		z0 = (z0 ^ z0>>30) * 0xbf58476d1ce4e5b9
 		z0 = (z0 ^ z0>>27) * 0x94d049bb133111eb
 		z0 ^= z0 >> 31
+		z0 |= ^((z0&lo7 + lo7) | z0 | lo7) >> 7
 
 		x1 += 0x9e3779b97f4a7c15
 		z1 := x1
 		z1 = (z1 ^ z1>>30) * 0xbf58476d1ce4e5b9
 		z1 = (z1 ^ z1>>27) * 0x94d049bb133111eb
 		z1 ^= z1 >> 31
+		z1 |= ^((z1&lo7 + lo7) | z1 | lo7) >> 7
 
 		x2 += 0x9e3779b97f4a7c15
 		z2 := x2
 		z2 = (z2 ^ z2>>30) * 0xbf58476d1ce4e5b9
 		z2 = (z2 ^ z2>>27) * 0x94d049bb133111eb
 		z2 ^= z2 >> 31
+		z2 |= ^((z2&lo7 + lo7) | z2 | lo7) >> 7
 
 		x3 += 0x9e3779b97f4a7c15
 		z3 := x3
 		z3 = (z3 ^ z3>>30) * 0xbf58476d1ce4e5b9
 		z3 = (z3 ^ z3>>27) * 0x94d049bb133111eb
 		z3 ^= z3 >> 31
+		z3 |= ^((z3&lo7 + lo7) | z3 | lo7) >> 7
 
 		end := min(i+8, k)
 		for t := i; t < end; t++ {
-			c0, c1, c2, c3 := byte(z0), byte(z1), byte(z2), byte(z3)
-			if c0 == 0 {
-				c0 = 1
-			}
-			if c1 == 0 {
-				c1 = 1
-			}
-			if c2 == 0 {
-				c2 = 1
-			}
-			if c3 == 0 {
-				c3 = 1
-			}
 			off := 4 * t
-			out[off] = c0
-			out[off+1] = c1
-			out[off+2] = c2
-			out[off+3] = c3
+			out[off] = byte(z0)
+			out[off+1] = byte(z1)
+			out[off+2] = byte(z2)
+			out[off+3] = byte(z3)
 			z0 >>= 8
 			z1 >>= 8
 			z2 >>= 8

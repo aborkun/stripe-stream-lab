@@ -63,6 +63,26 @@ func mulAdd4GFNI512(d0, d1, d2, d3, src *byte, n int, c0, c1, c2, c3 byte)
 //go:noescape
 func mulAdd4BatchGFNI512(d0, d1, d2, d3, srcBase *byte, srcStride, k, rowBytes int, coeffs *byte)
 
+//go:generate go run gen_sum.go
+
+//go:noescape
+func sumGFNI512(dst *byte, n int, srcs *[]byte, nsrc int, c0 *byte, tab *[256]uint64)
+
+//go:noescape
+func sum2GFNI512(dst0, dst1 *byte, n int, srcs *[]byte, nsrc int, c0, c1 *byte, tab *[256]uint64)
+
+//go:noescape
+func sum4GFNI512(dst0, dst1, dst2, dst3 *byte, n int, srcs *[]byte, nsrc int, c0, c1, c2, c3 *byte, tab *[256]uint64)
+
+//go:noescape
+func sumInGFNI512(dst *byte, n int, srcs *[]byte, nsrc int, c0 *byte, tab *[256]uint64, l int)
+
+//go:noescape
+func sumIn2GFNI512(dst0, dst1 *byte, n int, srcs *[]byte, nsrc int, c0, c1 *byte, tab *[256]uint64, l int)
+
+//go:noescape
+func sumIn4GFNI512(dst0, dst1, dst2, dst3 *byte, n int, srcs *[]byte, nsrc int, c0, c1, c2, c3 *byte, tab *[256]uint64, l int)
+
 //go:noescape
 func mulAddGFNI(m uint64, dst, src *byte, n int)
 

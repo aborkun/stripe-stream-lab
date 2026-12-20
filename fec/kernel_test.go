@@ -354,6 +354,66 @@ func TestCoeffStreamsMatchSliceGenerators(t *testing.T) {
 	}
 }
 
+// The coefficients of a seed are what the plain loop makes of it, byte for
+// byte: both ends derive them, and a change here is a change of the wire.
+func TestMixedCoefficientsAreTheLoopsOwn(t *testing.T) {
+	loop := func(seed uint32, n int) []byte {
+		x := uint64(seed) * 0x9e3779b97f4a7c15
+		out := make([]byte, n)
+		for i := 0; i < n; i += 8 {
+			x += 0x9e3779b97f4a7c15
+			z := x
+			z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
+			z = (z ^ z>>27) * 0x94d049bb133111eb
+			z ^= z >> 31
+			for j := 0; j < 8 && i+j < n; j++ {
+				c := byte(z >> (8 * j))
+				if c == 0 {
+					c = 1
+				}
+				out[i+j] = c
+			}
+		}
+		return out
+	}
+	zeros := 0
+	var fillBuf [600]byte
+	var quadBuf [4 * 600]byte
+	for seed := uint32(0); seed < 20000; seed++ {
+		n := int(seed%600) + 1
+		want := loop(seed, n)
+		if got := genCoeffsMixed(seed, n); !bytes.Equal(got, want) {
+			t.Fatalf("genCoeffsMixed seed %d, n=%d mismatch", seed, n)
+		}
+		fillCoeffsMixed(seed, fillBuf[:n])
+		if !bytes.Equal(fillBuf[:n], want) {
+			t.Fatalf("fillCoeffsMixed seed %d, n=%d mismatch", seed, n)
+		}
+		g := newMixedCoeffStream(seed)
+		for i := 0; i < n; i++ {
+			if c := g.next(); c != want[i] {
+				t.Fatalf("mixedCoeffStream seed %d, n=%d idx %d: got %#02x, want %#02x", seed, n, i, c, want[i])
+			}
+		}
+		if seed%4 == 0 {
+			w0 := want
+			w1 := loop(seed+1, n)
+			w2 := loop(seed+2, n)
+			w3 := loop(seed+3, n)
+			fillMixedCoeffs4(seed, seed+1, seed+2, seed+3, n, quadBuf[:4*n])
+			for i := 0; i < n; i++ {
+				if quadBuf[4*i] != w0[i] || quadBuf[4*i+1] != w1[i] || quadBuf[4*i+2] != w2[i] || quadBuf[4*i+3] != w3[i] {
+					t.Fatalf("fillMixedCoeffs4 seed %d n=%d idx %d mismatch", seed, n, i)
+				}
+			}
+		}
+		zeros += bytes.Count(want, []byte{1})
+	}
+	if zeros == 0 {
+		t.Fatal("no coefficient of 1 came up: the replacement of 0 went untried")
+	}
+}
+
 // A generation coded with one kernel is the generation coded with any other,
 // byte for byte, and decodes with any other.
 func TestCodingIsTheSameWithEveryKernel(t *testing.T) {
