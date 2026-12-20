@@ -48,6 +48,7 @@ type benchOpts struct {
 	stripeMax      int
 	codec          string
 	tailRepair     bool
+	sendmmsg       bool
 	streamWinMB    int
 	connWinMB      int
 	mtu            int
@@ -126,6 +127,7 @@ func main() {
 		stripeMax      = flag.Int("stripe-max", 0, "override stream.Config.MaxStripe (0 = 256)")
 		codec          = flag.String("codec", "auto", "FEC stripe codec: half|full|h12|auto")
 		tailRepair     = flag.Bool("tail-repair", true, "enable stream.Config.TailRepair")
+		sendmmsg       = flag.Bool("sendmmsg", defaultSendMmsg, "batch UDP socket writes with Linux sendmmsg (udp mode)")
 		streamWinMB    = flag.Int("stream-win", 0, "per-stream receive window in MiB (0 = auto max(8, 3*BDP))")
 		connWinMB      = flag.Int("conn-win", 0, "connection receive window in MiB (0 = 4 * stream-win)")
 		windowMB       = flag.Int("window-mb", 0, "alias for -stream-win (MiB; 0 = auto)")
@@ -167,6 +169,7 @@ func main() {
 		stripeMax:      *stripeMax,
 		codec:          strings.ToLower(strings.TrimSpace(*codec)),
 		tailRepair:     *tailRepair,
+		sendmmsg:       *sendmmsg,
 		streamWinMB:    swMB,
 		connWinMB:      *connWinMB,
 		mtu:            *mtu,
@@ -816,6 +819,32 @@ func setupUDPPair(opts benchOpts, rateMbps, loss float64, seed int64) (*stream.C
 			}
 		}
 		return nil
+	}
+	if opts.sendmmsg {
+		clMmsg, err := newMMSGSender(cliSock, nil)
+		if err != nil {
+			_ = cliSock.Close()
+			_ = emu.Close()
+			_ = srvSock.Close()
+			return nil, nil, nil, fmt.Errorf("init client sendmmsg: %w", err)
+		}
+		svMmsg, err := newMMSGSender(srvSock, nil)
+		if err != nil {
+			_ = cliSock.Close()
+			_ = emu.Close()
+			_ = srvSock.Close()
+			return nil, nil, nil, fmt.Errorf("init server sendmmsg: %w", err)
+		}
+		clBatch = func(pkts [][]byte) error {
+			return clMmsg.sendBatch(pkts, nil)
+		}
+		svBatch = func(pkts [][]byte) error {
+			addr := peerAddr.Load()
+			if addr == nil {
+				return nil
+			}
+			return svMmsg.sendBatch(pkts, addr)
+		}
 	}
 
 	cl := stream.New(makeStreamConfig(true, opts, rateMbps, clSend, clBatch))
