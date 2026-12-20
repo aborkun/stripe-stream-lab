@@ -197,8 +197,65 @@ func BenchmarkWave3Decode(b *testing.B) {
 				if err != nil || r.Deficit != 0 {
 					b.Fatalf("solve failed: err=%v res=%+v", err, r)
 				}
-				r.Release()
-			}
-		})
+					r.Release()
+				}
+			})
+	}
+}
+
+// BenchmarkSolve12LightToHeavy measures Hybrid12 Solve12 across light (m=1, 4)
+// and heavy (m=26, 52, 102) loss for N=256 (1201B and 1238B packets).
+func BenchmarkSolve12LightToHeavy(b *testing.B) {
+	const n = 256
+	const salt = uint64(0x9e3779b97f4a7c15)
+	for _, pktSz := range []int{1201, 1238} {
+		srcs := makeBenchPackets(int64(400+pktSz), n, pktSz)
+		h, err := NewHybrid12(srcs, salt)
+		if err != nil {
+			b.Fatal(err)
+		}
+		e := h.E()
+		for _, m := range []int{1, 4, 26, 52, 102} {
+			b.Run(fmt.Sprintf("N256_B%d/m%d", pktSz, m), func(b *testing.B) {
+				have := append([][]byte(nil), srcs...)
+				rng := rand.New(rand.NewSource(int64(500 + m)))
+				for _, idx := range rng.Perm(n)[:m] {
+					have[idx] = nil
+				}
+				eqs := make([]Equation, m)
+				for r := range eqs {
+					d := make([]byte, e)
+					_ = h.RepairInto(d, uint32(r))
+					eqs[r] = Equation{Row: uint32(r), Data: d}
+				}
+				var w Workspace
+				res, err := w.Solve12(salt, have, eqs, e)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for extra := 0; res.Deficit > 0; extra++ {
+					res.Release()
+					d := make([]byte, e)
+					_ = h.RepairInto(d, uint32(m+extra))
+					eqs = append(eqs, Equation{Row: uint32(m + extra), Data: d})
+					res, err = w.Solve12(salt, have, eqs, e)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				res.Release()
+				b.SetBytes(int64(n * pktSz))
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					r, err := w.Solve12(salt, have, eqs, e)
+					if err != nil || r.Deficit != 0 {
+						b.Fatalf("solve failed: err=%v res=%+v", err, r)
+					}
+					r.Release()
+				}
+			})
+		}
+		h.Release()
 	}
 }

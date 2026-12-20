@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+	"slices"
 	"unsafe"
 )
 
@@ -293,7 +294,8 @@ type Workspace struct {
 	idxBuf       []int32
 
 	lowerCol  [][2]uint64
-	pKnown    [3][]byte
+	pKnown    []byte // row-major [hybridH][n]byte for solve12Small (zero-copy sumBy)
+	pKnown4   [3][]byte
 	cUpper    [3][]byte
 	knownSlab []byte
 	rhsUpper  []byte
@@ -391,6 +393,17 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 	}
 
 	nKnown := len(w.known)
+
+	// Fast light-loss path (m < hybridH, i.e. 1..11 lost packets):
+	// Expanding each equation directly to M_r = B_r + J_r * P evaluates only m
+	// rows of M_known * X_known via zero-copy in-place sumBy instead of copying
+	// all nKnown packets into knownSlab + evaluating all 12 dense pre-code rows
+	// + sparse B_known XORs. For m=1 this is 12x less GF(256) work; for m=4 it
+	// is a single 4-destination sumBy pass.
+	if m < hybridH {
+		return w.solve12Small(salt, have, eq, e, m, nKnown)
+	}
+
 	totalCols := m + hybridH
 	nWords := (totalCols + 63) / 64
 
@@ -648,12 +661,12 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		}
 
 		for g := 0; g < 3; g++ {
-			w.pKnown[g] = growBytes(w.pKnown[g], 4*nKnown)
+			w.pKnown4[g] = growBytes(w.pKnown4[g], 4*nKnown)
 			w.cUpper[g] = growBytes(w.cUpper[g], 4*t)
 		}
 
 		st := sm64(salt ^ hybridPConst)
-		pK0, pK1, pK2 := w.pKnown[0], w.pKnown[1], w.pKnown[2]
+		pK0, pK1, pK2 := w.pKnown4[0], w.pKnown4[1], w.pKnown4[2]
 		ki := 0
 		for i := 0; i < n; i++ {
 			w0 := st.next()
@@ -778,34 +791,30 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 	}
 
 	// ---- Phase 2: Solvable! Execute payload elimination & back-substitution ----
-	stride := rowStride(e)
+	stride := wide(e)
 
 	var rhsLower []byte
-	var rl0, rl1, rl2, rl3, rl4, rl5, rl6, rl7, rl8, rl9, rl10, rl11 []byte
+	var rl [hybridH][]byte
 	if u > 0 {
-		w.rhsLower = growBytes(w.rhsLower, hybridH*stride)
-		rhsLower = w.rhsLower
+		w.rhsLower = growBytes(w.rhsLower, hybridH*stride+63)
+		rlOff := align64Off(w.rhsLower)
+		rhsLower = w.rhsLower[rlOff : rlOff+hybridH*stride]
 		clear(rhsLower)
-		rl0 = rhsLower[0*stride : 1*stride]
-		rl1 = rhsLower[1*stride : 2*stride]
-		rl2 = rhsLower[2*stride : 3*stride]
-		rl3 = rhsLower[3*stride : 4*stride]
-		rl4 = rhsLower[4*stride : 5*stride]
-		rl5 = rhsLower[5*stride : 6*stride]
-		rl6 = rhsLower[6*stride : 7*stride]
-		rl7 = rhsLower[7*stride : 8*stride]
-		rl8 = rhsLower[8*stride : 9*stride]
-		rl9 = rhsLower[9*stride : 10*stride]
-		rl10 = rhsLower[10*stride : 11*stride]
-		rl11 = rhsLower[11*stride : 12*stride]
+		for h := 0; h < hybridH; h++ {
+			rl[h] = rhsLower[h*stride : h*stride+e : (h+1)*stride]
+		}
 	}
 
-	// Pack known sources into contiguous stride-padded rows in L1-sized strips,
-	// fusing P_known * X_known accumulation while each strip is hot in L1D cache.
+	// Pack known sources into a contiguous 64B-aligned knownSlab in L1-resident
+	// strips so all 3 addMul4Batch passes run while each strip is L1d-hot and
+	// sparse B_known XORs run flat-stride zero-tail xorMany.
 	if nKnown > 0 {
 		w.knownSlab = growBytes(w.knownSlab, nKnown*stride)
 		knownSlab := w.knownSlab
 		if u > 0 {
+			rl0, rl1, rl2, rl3 := rl[0][:stride], rl[1][:stride], rl[2][:stride], rl[3][:stride]
+			rl4, rl5, rl6, rl7 := rl[4][:stride], rl[5][:stride], rl[6][:stride], rl[7][:stride]
+			rl8, rl9, rl10, rl11 := rl[8][:stride], rl[9][:stride], rl[10][:stride], rl[11][:stride]
 			for base := 0; base < nKnown; base += hybridTile {
 				cnt := min(hybridTile, nKnown-base)
 				for j := 0; j < cnt; j++ {
@@ -817,9 +826,9 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 				}
 				strip := knownSlab[base*stride:]
 				co := 4 * base
-				addMul4Batch(rl0, rl1, rl2, rl3, strip, stride, cnt, stride, w.pKnown[0][co:])
-				addMul4Batch(rl4, rl5, rl6, rl7, strip, stride, cnt, stride, w.pKnown[1][co:])
-				addMul4Batch(rl8, rl9, rl10, rl11, strip, stride, cnt, stride, w.pKnown[2][co:])
+				addMul4Batch(rl0, rl1, rl2, rl3, strip, stride, cnt, stride, w.pKnown4[0][co:])
+				addMul4Batch(rl4, rl5, rl6, rl7, strip, stride, cnt, stride, w.pKnown4[1][co:])
+				addMul4Batch(rl8, rl9, rl10, rl11, strip, stride, cnt, stride, w.pKnown4[2][co:])
 			}
 		} else {
 			for ki, srcIdx := range w.known {
@@ -863,9 +872,9 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		}
 	}
 	if u > 0 {
-		addMul4Batch(rl0, rl1, rl2, rl3, rhsUpper, stride, t, stride, w.cUpper[0])
-		addMul4Batch(rl4, rl5, rl6, rl7, rhsUpper, stride, t, stride, w.cUpper[1])
-		addMul4Batch(rl8, rl9, rl10, rl11, rhsUpper, stride, t, stride, w.cUpper[2])
+		addMul4Batch(rl[0][:stride], rl[1][:stride], rl[2][:stride], rl[3][:stride], rhsUpper, stride, t, stride, w.cUpper[0])
+		addMul4Batch(rl[4][:stride], rl[5][:stride], rl[6][:stride], rl[7][:stride], rhsUpper, stride, t, stride, w.cUpper[1])
+		addMul4Batch(rl[8][:stride], rl[9][:stride], rl[10][:stride], rl[11][:stride], rhsUpper, stride, t, stride, w.cUpper[2])
 	}
 
 	// Pooled output slab owned independently by SolveResult (holds V[0..totalCols-1]).
@@ -939,6 +948,350 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 	copy(sbuf.missing, w.missing)
 	for i := 0; i < m; i++ {
 		row := valSlab[i*stride : i*stride+e]
+		pktLen := int(binary.BigEndian.Uint16(row))
+		if pktLen > maxPayload {
+			putSolveBuf(sbuf)
+			return nil, errHybridCorruptLen
+		}
+		sbuf.packets[i] = row[symLenHdr : symLenHdr+pktLen : symLenHdr+pktLen]
+	}
+
+	return &SolveResult{
+		Missing: sbuf.missing,
+		Packets: sbuf.packets,
+		Deficit: 0,
+		Exact:   true,
+		buf:     sbuf,
+	}, nil
+}
+
+// lengthsInto collects up to 4 distinct non-zero payload lengths <= maxPayload
+// into dst without heap allocation.
+func lengthsInto(src [][]byte, maxPayload int, dst *[4]int) (n int, rest bool) {
+	for _, p := range src {
+		l := len(p)
+		if l == 0 || l > maxPayload {
+			rest = rest || l > 0
+			continue
+		}
+		t := 0
+		for t < n && dst[t] != l {
+			t++
+		}
+		if t == n {
+			if n == len(dst) {
+				rest = true
+				continue
+			}
+			dst[n] = l
+			n++
+		}
+	}
+	return n, rest
+}
+
+// solve12Small handles light-loss Hybrid12 solves (1 <= m < 12) directly on
+// the m equations M_r = B_r + J_r * P over GF(256). Rather than computing all
+// 12 dense pre-code rows P_known*X_known plus sparse B_known*X_known, it
+// computes only m rows of M_known*X_known directly from have via zero-copy
+// in-place sumBy and solves the tiny m x m missing-column system.
+func (w *Workspace) solve12Small(salt uint64, have [][]byte, eq []Equation, e, m, nKnown int) (*SolveResult, error) {
+	n := len(have)
+	maxPayload := e - symLenHdr
+	srcWords := (n + 63) / 64
+	tailMask := ^uint64(0)
+	if rem := n & 63; rem != 0 {
+		tailMask = (uint64(1) << uint(rem)) - 1
+	}
+
+	// Materialize the 12xN pre-code matrix P once in column-major [2]uint64 form
+	// (lo = rows 0..7, hi = rows 8..11) so evaluating J_r * P for any equation
+	// is just a few 64-bit XORs per source column.
+	w.lowerCol = growLowerCols(w.lowerCol, n)
+	pCol := w.lowerCol
+	stP := sm64(salt ^ hybridPConst)
+	for i := 0; i < n; i++ {
+		w0 := stP.next()
+		w1 := stP.next()
+		pCol[i] = [2]uint64{w0, uint64(uint32(w1))}
+	}
+
+	// Build missing-column matrix and pick m linearly independent equations
+	// via scalar echelon reduction (m <= 11, so the matrix is at most 11x11).
+	var basis [hybridH][hybridH]byte
+	var lead [hybridH]int
+	var missMat [hybridH][hybridH]byte
+	var pickedIdx [hybridH]int
+	var pickedJ [hybridH]uint16
+	rank := 0
+
+	for eqIdx := range eq {
+		st := sm64(salt ^ (uint64(eq[eqIdx].Row) << 16) ^ hybridRConst)
+		var eqMissBits uint64
+		for sw := 0; sw < srcWords; sw++ {
+			raw := st.next() & st.next() & st.next()
+			if sw == srcWords-1 {
+				raw &= tailMask
+			}
+			mm := raw & w.missMask[sw]
+			base := sw * 64
+			for mm != 0 {
+				bit := bits.TrailingZeros64(mm)
+				mm &= mm - 1
+				eqMissBits |= uint64(1) << uint(w.colOf[base+bit])
+			}
+		}
+		jm := uint16(st.next() & 0xfff)
+
+		var maskLo, maskHi uint64
+		for h := 0; h < 8; h++ {
+			if (jm>>uint(h))&1 != 0 {
+				maskLo |= uint64(0xff) << uint(8*h)
+			}
+		}
+		for h := 0; h < 4; h++ {
+			if (jm>>uint(8+h))&1 != 0 {
+				maskHi |= uint64(0xff) << uint(8*h)
+			}
+		}
+
+		var row [hybridH]byte
+		for c := 0; c < m; c++ {
+			col := pCol[w.missing[c]]
+			x := (col[0] & maskLo) ^ (col[1] & maskHi)
+			x ^= x >> 32
+			x ^= x >> 16
+			x ^= x >> 8
+			row[c] = byte(x) ^ byte((eqMissBits>>uint(c))&1)
+		}
+
+		red := row
+		for r := 0; r < rank; r++ {
+			col := lead[r]
+			if f := red[col]; f != 0 {
+				tMul := &gfMul[f]
+				for c := col; c < m; c++ {
+					red[c] ^= tMul[basis[r][c]]
+				}
+			}
+		}
+		piv := 0
+		for piv < m && red[piv] == 0 {
+			piv++
+		}
+		if piv == m {
+			continue
+		}
+		if inv := ginv(red[piv]); inv != 1 {
+			tMul := &gfMul[inv]
+			for c := piv; c < m; c++ {
+				red[c] = tMul[red[c]]
+			}
+		}
+		basis[rank] = red
+		lead[rank] = piv
+		missMat[rank] = row
+		pickedIdx[rank] = eqIdx
+		pickedJ[rank] = jm
+		rank++
+		if rank == m {
+			break
+		}
+	}
+	if rank < m {
+		return &SolveResult{Deficit: m - rank, Exact: true}, nil
+	}
+
+	// Compute the m x m inverse over GF(256) in stack arrays (m <= 11).
+	var invMat [hybridH][hybridH]byte
+	if m == 1 {
+		invMat[0][0] = ginv(missMat[0][0])
+	} else {
+		var a [hybridH][hybridH]byte
+		for r := 0; r < m; r++ {
+			a[r] = missMat[r]
+			invMat[r][r] = 1
+		}
+		for col := 0; col < m; col++ {
+			piv := col
+			for piv < m && a[piv][col] == 0 {
+				piv++
+			}
+			if piv == m {
+				return &SolveResult{Deficit: 1, Exact: true}, nil
+			}
+			if piv != col {
+				a[col], a[piv] = a[piv], a[col]
+				invMat[col], invMat[piv] = invMat[piv], invMat[col]
+			}
+			if inv := ginv(a[col][col]); inv != 1 {
+				tMul := &gfMul[inv]
+				for c := col; c < m; c++ {
+					a[col][c] = tMul[a[col][c]]
+				}
+				for c := 0; c < m; c++ {
+					invMat[col][c] = tMul[invMat[col][c]]
+				}
+			}
+			for r := 0; r < m; r++ {
+				if r == col {
+					continue
+				}
+				f := a[r][col]
+				if f == 0 {
+					continue
+				}
+				tMul := &gfMul[f]
+				for c := col; c < m; c++ {
+					a[r][c] ^= tMul[a[col][c]]
+				}
+				for c := 0; c < m; c++ {
+					invMat[r][c] ^= tMul[invMat[col][c]]
+				}
+			}
+		}
+	}
+
+	// Build the m full known-column coefficient rows M[r][0..n-1] (0 at missing).
+	// Use a 64-bit byte-wise mask for J_r*P and fold 8 bytes -> 1 byte in 3
+	// shift-XOR steps (zero inner bit loop, ~10x faster than iterating set bits).
+	w.pKnown = growBytes(w.pKnown, m*n)
+	mKnown := w.pKnown
+	var mRows [hybridH][]byte
+	for r := 0; r < m; r++ {
+		row := mKnown[r*n : (r+1)*n]
+		mRows[r] = row
+		jm := pickedJ[r]
+		if jm == 0 {
+			clear(row)
+		} else {
+			var maskLo, maskHi uint64
+			for h := 0; h < 8; h++ {
+				if (jm>>uint(h))&1 != 0 {
+					maskLo |= uint64(0xff) << uint(8*h)
+				}
+			}
+			for h := 0; h < 4; h++ {
+				if (jm>>uint(8+h))&1 != 0 {
+					maskHi |= uint64(0xff) << uint(8*h)
+				}
+			}
+			colOf := w.colOf
+			for i := 0; i < n; i++ {
+				if colOf[i] >= 0 {
+					row[i] = 0
+					continue
+				}
+				c := pCol[i]
+				x := (c[0] & maskLo) ^ (c[1] & maskHi)
+				x ^= x >> 32
+				x ^= x >> 16
+				x ^= x >> 8
+				row[i] = byte(x)
+			}
+		}
+		// XOR in B_r for known columns.
+		st := sm64(salt ^ (uint64(eq[pickedIdx[r]].Row) << 16) ^ hybridRConst)
+		for sw := 0; sw < srcWords; sw++ {
+			raw := st.next() & st.next() & st.next()
+			if sw == srcWords-1 {
+				raw &= tailMask
+			}
+			km := raw & w.knownMask[sw]
+			base := sw * 64
+			for km != 0 {
+				bit := bits.TrailingZeros64(km)
+				km &= km - 1
+				row[base+bit] ^= 1
+			}
+		}
+	}
+
+	stride := wide(e)
+	sbuf := getSolveBuf(m)
+	sbuf.slab = getSlab(m*stride + 63)
+	outOff := align64Off(sbuf.slab.buf)
+	outSlab := sbuf.slab.buf[outOff : outOff+m*stride]
+
+	var dsts [hybridH][]byte
+	if m == 1 {
+		dsts[0] = outSlab[0:e:stride]
+		copy(dsts[0], eq[pickedIdx[0]].Data)
+		clear(dsts[0][e:stride])
+	} else {
+		w.rhsUpper = growBytes(w.rhsUpper, m*stride+63)
+		rhsOff := align64Off(w.rhsUpper)
+		rhsSlab := w.rhsUpper[rhsOff : rhsOff+m*stride]
+		for r := 0; r < m; r++ {
+			dsts[r] = rhsSlab[r*stride : r*stride+e : (r+1)*stride]
+			copy(dsts[r], eq[pickedIdx[r]].Data)
+			clear(dsts[r][e:stride])
+		}
+	}
+
+	// Subtract M_known * X_known directly from have (zero-copy in-place sumBy!).
+	if nKnown > 0 {
+		if kr := best; kr != nil && kr.sum {
+			var lenArr [4]int
+			nLens, rest := lengthsInto(have, maxPayload, &lenArr)
+			for li := 0; li < nLens; li++ {
+				l := lenArr[li]
+				sumBy(dsts[:m], have, mRows[:m], wide(l+symLenHdr), l)
+			}
+			if rest {
+				var arrived [][]byte
+				var cs [hybridH][]byte
+				for i, p := range have {
+					l := len(p)
+					if l == 0 || (l <= maxPayload && slices.Contains(lenArr[:nLens], l)) {
+						continue
+					}
+					arrived = append(arrived, p)
+					for r := 0; r < m; r++ {
+						cs[r] = append(cs[r], mRows[r][i])
+					}
+				}
+				if len(arrived) > 0 {
+					padRef := getSlab(len(arrived)*stride + 63)
+					padOff := align64Off(padRef.buf)
+					addSum(dsts[:m], layOut(padRef.buf[padOff:padOff+len(arrived)*stride], arrived, e), cs[:m])
+					putSlab(padRef)
+				}
+			}
+		} else {
+			for i, s := range have {
+				if s == nil {
+					continue
+				}
+				l := len(s)
+				hi, lo := byte(l>>8), byte(l)
+				for r := 0; r < m; r++ {
+					if c := mRows[r][i]; c != 0 {
+						dsts[r][0] ^= gfMul[c][hi]
+						dsts[r][1] ^= gfMul[c][lo]
+						addMul(dsts[r][symLenHdr:symLenHdr+l], s, c)
+					}
+				}
+			}
+		}
+	}
+
+	if m == 1 {
+		scale(dsts[0][:e], invMat[0][0])
+	} else {
+		clear(outSlab)
+		var outRows [hybridH][]byte
+		var invRows [hybridH][]byte
+		for r := 0; r < m; r++ {
+			outRows[r] = outSlab[r*stride : r*stride+e : (r+1)*stride]
+			invRows[r] = invMat[r][:m]
+		}
+		addSum(outRows[:m], dsts[:m], invRows[:m])
+	}
+
+	copy(sbuf.missing, w.missing)
+	for i := 0; i < m; i++ {
+		row := outSlab[i*stride : i*stride+e]
 		pktLen := int(binary.BigEndian.Uint16(row))
 		if pktLen > maxPayload {
 			putSolveBuf(sbuf)

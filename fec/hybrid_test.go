@@ -633,6 +633,82 @@ func TestHybrid12WorkspaceAlternatingSizes(t *testing.T) {
 	}
 }
 
+// TestHybrid12SmallMExactParity verifies that the light-loss direct path
+// (1 <= m < 12, including rank-deficient equations, >4 distinct packet lengths,
+// empty packets, and full-slice guard bounds) matches the dense reference solver
+// bit-for-bit across every active SIMD kernel and table.
+func TestHybrid12SmallMExactParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261221))
+	with(t, func(name string) {
+		var w Workspace
+		for _, m := range []int{1, 2, 3, 4, 7, 11} {
+			for _, mode := range []string{"uniform", "twoLens", "manyLens", "zeroLen"} {
+				const n = 48
+				src := make([][]byte, n)
+				for i := range src {
+					var l int
+					switch mode {
+					case "uniform":
+						l = 601
+					case "twoLens":
+						if i%2 == 0 {
+							l = 601
+						} else {
+							l = 600
+						}
+					case "manyLens":
+						l = (i * 17) % 1201
+					case "zeroLen":
+						l = 0
+					}
+					raw := make([]byte, 32+l+32)
+					rng.Read(raw)
+					src[i] = raw[32 : 32+l : 32+l]
+				}
+				salt := rng.Uint64()
+				h, err := NewHybrid12(src, salt)
+				if err != nil {
+					t.Fatalf("%s m=%d mode=%s NewHybrid12: %v", name, m, mode, err)
+				}
+				e := h.E()
+				have := append([][]byte(nil), src...)
+				for _, idx := range rng.Perm(n)[:m] {
+					have[idx] = nil
+				}
+				eqs := make([]Equation, m+2)
+				for r := range eqs {
+					d := make([]byte, e)
+					_ = h.RepairInto(d, uint32(r))
+					eqs[r] = Equation{Row: uint32(r), Data: d}
+				}
+				// Also test duplicate/dependent first equation so echelon picker runs.
+				eqsWithDup := append([]Equation{eqs[0], eqs[0]}, eqs[1:]...)
+				res, err := w.Solve12(salt, have, eqsWithDup, e)
+				if err != nil {
+					t.Fatalf("%s m=%d mode=%s Solve12: %v", name, m, mode, err)
+				}
+				refRank, refPkts := refDenseSolve(salt, have, eqsWithDup, e)
+				if refRank < m {
+					if res.Deficit != m-refRank || !res.Exact {
+						t.Fatalf("%s m=%d mode=%s deficit=%d exact=%v want %d/true", name, m, mode, res.Deficit, res.Exact, m-refRank)
+					}
+				} else {
+					if res.Deficit != 0 || len(res.Packets) != m {
+						t.Fatalf("%s m=%d mode=%s failed: %+v", name, m, mode, res)
+					}
+					for i, idx := range res.Missing {
+						if !bytes.Equal(res.Packets[i], src[idx]) || !bytes.Equal(res.Packets[i], refPkts[i]) {
+							t.Fatalf("%s m=%d mode=%s pkt %d mismatch", name, m, mode, idx)
+						}
+					}
+				}
+				res.Release()
+				h.Release()
+			}
+		}
+	})
+}
+
 // TestHybrid12ErrorsAndLifecycle checks all shape validations and nil/double Release safety.
 func TestHybrid12ErrorsAndLifecycle(t *testing.T) {
 	if _, err := NewHybrid12(nil, 1); err == nil {
