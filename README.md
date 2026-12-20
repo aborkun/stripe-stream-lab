@@ -6,35 +6,40 @@ A non-turnkey transport and erasure-coding performance laboratory derived from [
 
 ---
 
-## Headline Progression (`stock rc.3` → `Wave 1` → `Wave 2` → `Wave 3`)
+## Zero-Drift Head-to-Head (`stock rc.3` `1681854` vs `HEAD` `de2459c`)
 
-All end-to-end runs use **110 ms base RTT**, **1300 B MTU**, `TailRepair=true`, and measure **both client and server in the same process** (`getrusage(RUSAGE_SELF)`). Values are **Goodput Mbps (`ms CPU/MiB`)**; `sim -drop-first` models a downstream bottleneck after transit loss (`100 ms` FIFO queue; `250 ms` for 1000M/2000M).
+To eliminate cross-commit baseline drift and single-seed variance, every row below compares **unmodified `stock rc.3` (`1681854`)** directly against **`HEAD` (`de2459c`)** on the same machine, in the same session, through the **exact same `cmd/bench` harness** (`simLink`, `netem-udp`, auto BDP windows, `110 ms` base RTT, `1300 B` MTU, `TailRepair=true`, `2 s` warmup / `6 s` measurement, both client and server in one process via `getrusage(RUSAGE_SELF)`). Values are **5-seed medians `[min–max]`** across rotated interleaved seeds `42..46`.
 
-| Hardware & Default/Tuned Config | Link (110 ms RTT) | Stock `rc.3` (`1681854`) | Wave 1 (`192aea4`) | Wave 2 (`3244622`) | **Wave 3 (`7346e64`)** | Wave 3 Gain |
-|---|---|---:|---:|---:|---:|---|
-| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge, AVX1, no AVX2; sync N=256) | `100M / 10%` | 18.69 (`239.5`) | 86.84 (`50.8`) | 95.94 (`24.3`) | **94.06 (`20.8`)** | **5.0×** goodput, **11.5×** less CPU/MiB vs rc.3 |
-| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256) | `100M / 20%` | 12.70 (`305.1`) | 71.63 (`72.9`) | 90.78 (`39.6`) | **95.45 (`17.9`)** | **7.5×** goodput, **17.0×** less CPU/MiB vs rc.3 |
-| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256) | `500M / 20%` | — | — | 251.72 (`27.7`) | **417.13 (`14.2`)*** | **+65.7%** goodput, **1.9×** less CPU/MiB vs W2 |
-| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256) | `500M / 40%` | — | — | 71.56 (`82.5`) | **402.47 (`14.5`)*** | **5.6×** goodput, **5.7×** less CPU/MiB vs W2 |
-| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256, q250) | `1000M / 20%` | — | — | — | **728.38 (`9.87`)** | 1 single 2013 vCPU @ 20% loss, 0 PTO |
-| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256, q250) | `1000M / 40%` | — | — | — | **716.15 (`10.53`)** | 1 single 2013 vCPU @ 40% loss, 0 PTO |
-| **ARMv8 Cortex-A53** (2 cores, NEON; **default** sync N=256) | `100M / 20%` | 20.52 (`423.3`) | 42.15 (`225.6`) | 47.88 (`187.6`) | **92.12 (`66.2`)** | **4.5×** goodput, **6.4×** less CPU/MiB vs rc.3 |
-| **ARMv8 Cortex-A53** (2 cores, NEON; **default** sync N=256) | `100M / 40%` | 13.37 (`690.8`) | 21.10 (`456.0`) | 23.69 (`378.9`) | **91.75 (`83.7`)** | **6.9×** goodput, **8.3×** less CPU/MiB vs rc.3 |
-| **ARMv8 Cortex-A53** (2 cores, NEON; **default** sync N=256) | `200M / 40%` | — | — | — | **179.64 (`75.5`)** | **8.8×** vs half-dense (`21.3 Mbps`), 0 PTO |
-| **ARMv8 Cortex-A53** (2 cores, NEON; tuned N=128, 2 workers) | `300M / 40%` | — | — | — | **260.26 (`56.4`)** | 0 PTOs on embedded ARMv8 |
-| **Intel Core i3-9100T** (1 vCPU, AVX2; sync N=256) | `500M / 40%` | — | — | 385.40 (`21.2`, w2) | **453.53 (`5.49`)** | **29.7% CPU** on 1 vCPU (**3.9×** less CPU/MiB vs W2) |
-| **Intel Core i3-9100T** (1 vCPU, AVX2; 2 workers, q250) | `1000M / 40%` | — | — | — | **790.46 (`6.50`)** | **61.2% CPU** on 1 vCPU, 0 PTO |
-| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers) | `500M / 40%` | 56.31 (`175.6`) | 309.78 (`34.4`) | 444.72 (`24.3`) | **439.51 (`6.88`)** | **7.8×** goodput, **25.5×** less CPU/MiB vs rc.3 |
-| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 20%` | 164.53 (`72.6`) | 360.09 (`19.8`) | 807.89 (`14.6`) | **956.06 (`5.45`)** | **5.8×** goodput, **13.3×** less CPU/MiB vs rc.3 |
-| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `1000M / 40%` | — | — | 665.90 (`22.3`) | **934.20 (`6.49`)** | **+40.3%** goodput, **3.4×** less CPU/MiB vs W2 |
-| **AMD EPYC 7K62** (2 vCPU, AVX2; 2 workers, q250) | `2000M / 40%` | — | — | — | **1,838.99 (`6.35`)** | 2 Gbps @ 40% loss on 2 vCPU (`ba47bb9`), 0 PTO |
-| **AMD EPYC 7K62** (2 vCPU, AVX2; real OS UDP `netem-udp`) | `500M / 20%` | — | — | 316.77 (`33.6`) | **372.17 (`27.5`)** | **93.0%** of 400M post-loss UDP ceiling, 0 PTO |
-| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx512`; 2 workers, q250) | `1000M / 40%` | — | — | — | **964.82 (`3.85`)** | Full 1 Gbps line rate @ 40% loss, 0 PTO (`44.3%` CPU) |
-| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx512`; 2 workers, q250) | `2000M / 20%` | — | — | — | **1,888.80 (`2.98`)** | Full 2 Gbps @ 20% loss (`67.1%` CPU, `ba47bb9`), 0 PTO |
-| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx512`; 4 workers, q250) | `2000M / 40%` | — | — | — | **1,971.05 (`3.79`)** | **2 Gbps @ 40% loss on <1 core (`89.0%` CPU)**, 0 PTO |
-| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx1`; real OS UDP) | `500M / 20%` | — | — | — | **354.20 (`19.3`)** | **88.6%** of 400M post-loss UDP ceiling, 0 PTO |
+- **`sim -drop-first` rows run purely in-memory (`simLink`) — zero OS UDP sockets and zero `sendmmsg` batching.**
+- **Real OS `udp` rows explicitly hold `-sendmmsg=false` on both `rc.3` and `HEAD`, then report `-sendmmsg=true` separately** so FEC/stream gains are never conflated with I/O batching.
 
-*\*3-seed medians (`42, 43, 44`, 0 PTOs across all seeds). Every optimization commit from Wave 3 onward carries its own standalone real-hardware Before → After benchmark table directly in `git log`.*
+### 1. In-Memory `sim -drop-first` (Pure FEC + Stream Gains, Zero I/O Batching)
+
+| Hardware & Config | Link (110 ms RTT) | Stock `rc.3` (`1681854`) Med `[Min–Max]` (CPU/MiB) | **`HEAD` (`auto`)** Med `[Min–Max]` (CPU/MiB) | Zero-Drift Gain (5-Seed Med) |
+|---|---|---:|---:|---|
+| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge, AVX1, no AVX2; sync N=256) | `100M / 20%` (`q100`) | 10.48 `[8.47–15.44]` (`476.1`) | **92.81 `[90.70–94.08]` (`22.88`)** | **8.85×** goodput, **20.8×** less CPU/MiB, 0 PTO |
+| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256) | `200M / 20%` (`q100`) | 9.56 `[8.33–15.31]` (`424.5`) | **183.87 `[180.55–190.58]` (`19.92`)** | **19.2×** goodput, **21.3×** less CPU/MiB, 0 PTO |
+| **Intel Xeon E5-2697 v2** (1 vCPU, Ivy Bridge; sync N=256) | `500M / 40%` (`q100`) | 92.41 `[42.6–105.5]` (`69.9`, `HEAD half`)* | **426.17 `[387.07–459.68]` (`13.81`)** | **4.61×** vs `half`, **5.06×** less CPU/MiB, 0 PTO |
+| **ARMv8 Cortex-A53** (2 cores, NEON; default sync N=256) | `100M / 20%` (`q100`) | 21.88 `[20.88–23.18]` (`431.5`) | **92.93 `[91.09–94.82]` (`65.64`)** | **4.25×** goodput, **6.57×** less CPU/MiB, 0 PTO |
+| **ARMv8 Cortex-A53** (2 cores, NEON; default sync N=256) | `100M / 40%` (`q100`) | 13.38 `[12.87–13.96]` (`702.7`) | **91.89 `[90.46–92.44]` (`87.05`)** | **6.87×** goodput, **8.07×** less CPU/MiB, 0 PTO |
+| **ARMv8 Cortex-A53** (2 cores, NEON; default sync N=256) | `200M / 40%` (`q100`) | 21.09 `[20.68–23.59]` (`400.4`, `HEAD half`)* | **182.79 `[181.40–184.40]` (`73.80`)** | **8.67×** vs `half`, **5.43×** less CPU/MiB, 0 PTO |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; `rc.3` sync vs `HEAD` w2) | `500M / 40%` (`q100`) | 58.35 `[43.76–60.92]` (`162.7`) | **453.98 `[433.36–458.75]` (`6.36`)** | **7.78×** goodput, **25.6×** less CPU/MiB, 0 PTO |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; `rc.3` sync vs `HEAD` w2) | `1000M / 20%` (`q250`) | 167.75 `[141.56–173.74]` (`67.7`) | **947.85 `[927.29–986.08]` (`4.26`)** | **5.65×** goodput, **15.9×** less CPU/MiB, 0 PTO |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; `rc.3` sync vs `HEAD` w2) | `1000M / 40%` (`q250`) | 59.20 `[58.77–61.77]` (`162.8`) | **942.42 `[919.56–980.35]` (`5.28`)** | **15.9×** goodput, **30.9×** less CPU/MiB, 0 PTO |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; `HEAD` w2) | `2000M / 20%` (`q250`) | — | **1,725.94 `[1,078.6–1,913.0]` (`4.42`)** | 4/5 seeds `1.72–1.91G` (0 PTO); seed 43 had 2 PTOs |
+| **AMD EPYC 7K62** (2 vCPU, AVX2; `HEAD` w2) | `2000M / 40%` (`q250`) | — | **1,725.78 `[1,558.5–1,787.1]` (`5.76`)** | **0 PTOs across 5/5 seeds**, pure in-memory `sim` |
+| **AMD EPYC (Zen 5)** (4 vCPU, `gfni512` + `avx512`; w4, single-seed) | `2000M / 40%` (`q250`) | — | **1,971.05 (`3.79`)** | Wire `1.692` (floor `1.667`), `89.0%` total CPU, 0 PTO |
+
+*\*On `500M / 40%` (Ivy Bridge) and `200M / 40%` (Cortex-A53), the baseline column is `HEAD` running legacy F=2 `-codec half` (which already includes all Wave 1–3 SIMD & stream fixes).*
+
+### 2. Real OS `udp` (`netem-udp`, Rate-Before-Drop — FEC/Stream vs `sendmmsg` Separated)
+
+| Hardware & Link (110 ms RTT, `q100`, 5 seeds) | `rc.3` (`-sendmmsg=false`) | **`HEAD auto` (`-sendmmsg=false`)** | **`HEAD auto` (`-sendmmsg=true`)** | Isolated Attribution |
+|---|---:|---:|---:|---|
+| **Intel Xeon E5-2697 v2** (1 vCPU, sync) `200M / 20%` (160M cap) | 9.75 `[8.86–14.87]` (`435.2 ms/MiB`) | **131.33 `[108.6–148.9]` (`49.93 ms/MiB`)** | **138.09 `[127.2–148.2]` (`41.83 ms/MiB`)** | FEC+stream: **13.5×** Mbps / **8.72×** less CPU; `sendmmsg`: **+5.1%** Mbps / **-16.2%** CPU |
+| **AMD EPYC 7K62** (2 vCPU, w2) `500M / 20%` (400M cap) | 67.25 `[51.73–95.31]` (`152.9 ms/MiB`) | **364.62 `[351.4–368.5]` (`20.74 ms/MiB`)** | **365.29 `[364.0–368.5]` (`18.88 ms/MiB`)** | FEC+stream: **5.42×** Mbps / **7.37×** less CPU; `sendmmsg`: **-9.0%** CPU at ceiling |
+
+*(All 5-seed runs above completed with **0 PTOs**.)*
 
 ---
 
@@ -76,7 +81,7 @@ After Wave 2 drove dense GF(256) `PSHUFB` to 68%–93% of Port-5 silicon ceiling
 
 ---
 
-## Atomic Commit Stack (`1681854` → `ba47bb9`)
+## Atomic Commit Stack (`1681854` → `de2459c`)
 
 | Wave | Commit | Area | Summary |
 |---|---|---|---|
@@ -113,6 +118,7 @@ After Wave 2 drove dense GF(256) `PSHUFB` to 68%–93% of Port-5 silicon ceiling
 | W3+ | `dbcf088` | `fec` | 512-bit EVEX `xorManyAVX512` (8-ZMM L1d-tiled, `290–371 GB/s` on Zen 5) *(with Zen 5 A/B bench)* |
 | W3+ | `0829aa9` | `bench` | Zero-alloc Linux `sendmmsg` UDP batch sender (`+11.0%` Ivy Bridge UDP / `+4.2%` Cortex-A53 TX) *(with 2-host A/B bench)* |
 | W3+ | `ba47bb9` | `stream` | Eliminate `maxRecvSpan` rescue-repair deadlock & unlock 2 Gbps 10%–40% loss (`1,839–1,971 Mbps`, 0 PTO) *(with 2-host A/B bench)* |
+| W3+ | `de2459c` | `stream`/`bench` | Per-stripe FEC recovery tail-latency/retry metrics (`OnStripeRecovered`, `-stripe-stats`) & sim GE burst loss (`-loss-corr`) |
 
 ---
 
@@ -157,17 +163,46 @@ Even against a **435.8 GB/s** 512-bit `gfni512` dense kernel, `Hybrid12` (`gfni5
 
 ---
 
-## Wave 3 End-to-End Multi-Hardware Details (`1220f6a`, 110 ms RTT, 1300 B MTU)
+## End-to-End Multi-Hardware Details (`de2459c`, 110 ms RTT, 1300 B MTU)
 
-### 1. Intel Xeon E5-2697 v2 (1 vCPU, Ivy Bridge, AVX1, no AVX2 — Default Sync N=256)
+### 1. `Hybrid12` End-to-End Tail Latency & Retry Distribution (`Intel Core i3-9100T`, 1 vCPU, 75 Runs, 0 PTO)
 
-#### 3-Seed A/B Codec Progression (`sim -drop-first -queue 100ms`, medians across seeds `42, 43, 44`, 0 PTOs)
+Measured on `HEAD` (`de2459c`, sync `N=256`, `sim -drop-first -rtt 110ms -queue 100ms -stripe-stats -warmup 2s -dur 6s`), 5 rotated seeds (`42..46`) per scenario/codec (**75 runs total, ~14,080 stripes per codec, 0 PTOs**). Retry rates are pooled across all 5 seeds; latencies are 5-seed medians `[min–max]` of per-run P50 / P95 / P99 (ms).
 
-| Link | `-codec half` (F=2) | `-codec full` (F=1 dense) | **`-codec auto` (Hybrid12)** | `half → auto` Bidir IP | `half → auto` CPU/MiB |
-|---|---:|---:|---:|---:|---:|
-| `200M / 20%` | 177.33 Mbps (`29.6 ms/MiB`) | 171.70 Mbps (`26.6 ms/MiB`) | **183.50 Mbps (`17.6 ms/MiB`)** | 1.342 → 1.346 | **-40.3%** |
-| `500M / 20%` | 210.94 Mbps (`32.8 ms/MiB`) | 371.14 Mbps (`19.0 ms/MiB`) | **417.13 Mbps (`14.2 ms/MiB`)** | 1.311 → 1.324 | **-56.6%** |
-| `500M / 40%` | 110.78 Mbps (`60.0 ms/MiB`) | 213.36 Mbps (`34.7 ms/MiB`) | **402.47 Mbps (`14.5 ms/MiB`)** | 1.827 → **1.795** | **-75.8%** (**3.63×** Mbps) |
+| Scenario | Codec | Goodput Med `[Min–Max]` | Bidir IP | CPU `ms/MiB` | Pooled Stripes (`H12%`) | Pooled Rank-Retry (`%`) | `stripe_span` P50 / P95 / P99 (ms) | Concurrent 16 KiB `RPC` P50 / P95 / P99 (ms) |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| `200M / 20% IID` (+RPC) | `half` | 183.6 `[178.5–188.4]` | 1.398 | 12.41 | 2,227 (`0%`) | 4 (`0.18%`) | `147.8 / 218.4 / 356.6` | `266.2 / 334.4 / 358.4` (`n=92`) |
+| `200M / 20% IID` (+RPC) | `full` | 186.5 `[180.4–187.1]` | 1.372 | 8.33 | 2,216 (`0%`) | 8 (`0.36%`) | `134.9 / 203.5 / 319.4` | `276.3 / 467.2 / 474.9` (`n=89`) |
+| `200M / 20% IID` (+RPC) | **`auto`** | 186.0 `[181.3–187.7]` | **1.365** | **5.53** | 2,208 (`99.9%`) | 7 (`0.32%`) | **`126.1 / 174.8 / 261.1`** | **`187.7 / 282.9 / 304.1`** (`n=117`) |
+| `200M / 40% IID` (+RPC) | `half` | 179.3 `[168.4–181.5]` | 1.870 | 22.19 | 2,114 (`0%`) | 13 (`0.61%`) | `137.4 / 204.4 / 253.4` | `268.1 / 609.7 / 609.7` (`n=73`) |
+| `200M / 40% IID` (+RPC) | `full` | 180.6 `[169.1–181.8]` | 1.896 | 13.47 | 2,188 (`0%`) | 12 (`0.55%`) | `140.8 / 220.2 / 246.7` | `262.2 / 540.4 / 540.4` (`n=78`) |
+| `200M / 40% IID` (+RPC) | **`auto`** | **182.6** `[181.7–184.4]` | 1.873 | **6.72** | 2,216 (`99.1%`) | **4 (`0.18%`)** | `162.3 / 217.3 / 378.8` | **`253.0 / 486.0 / 486.0`** (`n=94`) |
+| `200M / 20% GE4` (`-loss-corr 0.75`, +RPC) | `half` | 175.1 `[172.9–186.6]` | 1.425 | 12.92 | 2,095 (`0%`) | 13 (`0.62%`) | `127.1 / 214.1 / 303.1` | `235.0 / 720.8 / 720.8` (`n=87`) |
+| `200M / 20% GE4` (`-loss-corr 0.75`, +RPC) | `full` | 178.0 `[164.3–179.0]` | 1.440 | 9.07 | 2,151 (`0%`) | 10 (`0.46%`) | `136.1 / 233.6 / 402.7` | `381.6 / 598.0 / 598.0` (`n=76`) |
+| `200M / 20% GE4` (`-loss-corr 0.75`, +RPC) | **`auto`** | 173.4 `[170.2–182.1]` | **1.409** | **6.18** | 2,117 (`92.4%`) | **8 (`0.38%`)** | `131.7 / 238.7 / 359.8` | `323.4 / 623.3 / 623.3` (`n=84`) |
+| `200M / 20% GE8` (`-loss-corr 0.875`, +RPC) | `half` | 169.9 `[164.4–172.5]` | 1.451 | 14.01 | 2,067 (`0%`) | 6 (`0.29%`) | `135.1 / 234.7 / 299.4` | `269.3 / 524.9 / 588.5` (`n=83`) |
+| `200M / 20% GE8` (`-loss-corr 0.875`, +RPC) | `full` | 171.9 `[166.5–173.8]` | 1.446 | 9.49 | 2,049 (`0%`) | 12 (`0.59%`) | `139.6 / 260.0 / 380.9` | `230.0 / 428.9 / 431.4` (`n=101`) |
+| `200M / 20% GE8` (`-loss-corr 0.875`, +RPC) | **`auto`** | 172.6 `[167.8–175.9]` | **1.409** | **6.75** | 2,079 (`76.4%`) | 7 (`0.34%`) | `137.3 / 238.9 / 345.2` | `307.7 / 676.3 / 676.3` (`n=72`) |
+| `500M / 40% IID` (bulk-only) | `half` | 385.1 `[381.0–385.6]` | 1.784 | 20.29 | 4,540 (`0%`) | 13 (`0.29%`) | `123.4 / 154.4 / 247.4` | — *(CPU-throttled)* |
+| `500M / 40% IID` (bulk-only) | `full` | 446.7 `[435.2–470.8]` | 1.893 | 12.40 | 5,412 (`0%`) | 18 (`0.33%`) | `141.0 / 215.7 / 290.8` | — |
+| `500M / 40% IID` (bulk-only) | **`auto`** | **457.0** `[443.3–479.5]` | 1.852 | **5.42** | 5,460 (`99.6%`) | **15 (`0.27%`)** | `147.2 / 199.9 / 343.6` | — |
+| **Pooled Total (25 runs / codec)** | `half` / `full` / **`auto`** | — | — | — | 13,043 / 14,016 / **14,080** | `0.38%` / `0.43%` / **`0.29%`** | — | **0 PTOs across all 75 runs** |
+
+- **Rank reliability**: Across 14,080 real end-to-end stripes (`95.0%` Hybrid12, adaptively stepping down to `76.4%` on GE8 burst), `auto` had a **lower** pooled rank-deficient retry rate (`0.29%`, `41 / 14,080`, zero double-retries) than both dense baselines (`0.38%` `half`, `0.43%` `full`), matching the 320,000-stripe Monte Carlo `fec/` test (`0.41%–0.56%` at `m`, `≤0.005%` at `m+1`, `0/320,000` at `m+2`).
+- **Trade-offs observed honestly**: While `auto` wins tail span & RPC latency at `200M/20% IID` (`P99 261.1 vs 356.6 ms`, RPC `P99 304.1 vs 358.4 ms`) and RPC latency at `200M/40% IID` (`P99 486.0 vs 609.7 ms`), it shows higher tail `stripe_span` P99 at `40%` IID (`378.8` vs `246.7–253.4 ms` at 200M; `343.6` vs `290.8 ms` at 500M) and higher RPC P99 under `GE8` burst (`676.3` vs `431.4 ms` for `full`) due to FIFO queue-fill interaction at higher pacing efficiency.
+
+### 2. Intel Xeon E5-2697 v2 (1 vCPU, Ivy Bridge, AVX1, no AVX2 — Default Sync N=256)
+
+#### 5-Seed Head-to-Head Codec Progression (`de2459c`, `sim -drop-first -queue 100ms`, rotated seeds `42..46`, 0 PTOs)
+
+| Link | Stock `rc.3` (`1681854`) | `-codec half` (F=2) | `-codec full` (F=1 dense) | **`-codec auto` (Hybrid12)** | `auto` Bidir IP | `half → auto` CPU/MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| `100M / 20%` | 10.48 (`476.1`) | 77.60 (`61.8`) | 86.88 (`41.1`) | **92.81 (`22.9`)** `[90.7–94.1]` | 1.358 | **-63.0%** (**-95.2%** vs rc.3) |
+| `200M / 20%` | 9.56 (`424.5`) | 125.15 (`49.1`) | 163.84 (`30.6`) | **183.87 (`19.9`)** `[180.6–190.6]` | 1.344 | **-59.4%** (**-95.3%** vs rc.3) |
+| `500M / 20%` | — | 219.35 (`29.0`) | 359.33 (`20.1`) | **452.84 (`11.7`)** `[406.1–462.8]` | 1.341 | **-59.8%** (**2.06×** Mbps) |
+| `500M / 40%` | — | 92.41 (`69.9`)* | 87.76 (`69.8`)* | **426.17 (`13.8`)** `[387.1–459.7]` | 1.808 | **-80.2%** (**4.61×** Mbps) |
+
+*\*At `500M / 40%`, both dense modes (`half` and `full`) saturate 1 Ivy Bridge vCPU and collapse into wide single-core overload variance (`[42.6–105.5]` / `[45.1–205.2]` Mbps), whereas `auto` (`Hybrid12`) stays tightly locked at `426.2 [387.1–459.7]` Mbps (`70.2%` CPU).*
 
 #### 1000 Mbps High-BDP (`-queue 250ms`, `-codec auto`, 1 vCPU sync) & Real OS UDP (`netem-udp`, rate-before-drop)
 
@@ -176,44 +211,44 @@ Even against a **435.8 GB/s** 512-bit `gfni512` dense kernel, `Hybrid12` (`gfni5
 | `sim` 1000M / 0% (`-queue 250ms`) | 768.45 | 1.037 | 1.060 | 47.6% | 5.20 | 0 |
 | `sim` 1000M / 20% (`-queue 250ms`) | **728.38** | 1.345 | 1.378 | 85.7% | **9.87** | 0 |
 | `sim` 1000M / 40% (`-queue 250ms`) | **716.15** | 1.720 | 1.759 | 89.9% | **10.53** | 0 |
-| `udp` 100M / 20% + 16 KiB RPC (80M ceiling) | **71.69** (RPC P50 `321.8 ms`) | 1.401 | 1.447 | 56.3% | 65.84 | 0 |
-| `udp` 200M / 20% (160M ceiling, `-codec auto`) | **148.10** (**92.6%** ceiling) | 1.349 | 1.386 | **65.2%** | **36.92** | 0 |
-| `udp` 200M / 20% (160M ceiling, `-codec half`) | 134.33 | 1.246 | 1.282 | 90.1% | 56.25 | 0 |
-| `udp` 200M / 20% GE burst (`-loss-corr 0.75`) | **110.93** | 1.384 | 1.418 | 75.1% | 56.79 | 0 |
-| `udp` 500M / 20% (400M ceiling) | **272.35** | 1.288 | 1.318 | 94.2% | 29.00 | 0 |
+| `udp` 200M / 20% (`rc.3`, `-sendmmsg=false`, 5-seed med) | 9.75 `[8.86–14.87]` | 1.291 | 1.330 | 59.1% | 435.24 | 0 |
+| `udp` 200M / 20% (`auto`, `-sendmmsg=false`, 5-seed med) | **131.33** `[108.6–148.9]` | 1.349 | 1.383 | 76.4% | **49.93** | 0 |
+| `udp` 200M / 20% (`auto`, `-sendmmsg=true`, 5-seed med) | **138.09** `[127.2–148.2]` | 1.351 | 1.388 | **69.1%** | **41.83** | 0 |
+| `udp` 500M / 20% (`auto`, `-sendmmsg=true`, 3-seed med) | **298.81** `[269.6–301.3]` | — | — | 91.9% | **26.00** | 0 |
 
-### 2. ARMv8 Cortex-A53 (2 Cores, NEON)
+### 3. ARMv8 Cortex-A53 (2 Cores, NEON — 5-Seed Head-to-Head, 0 PTOs)
 
-| Config & Link | `-codec half` | `-codec full` | **`-codec auto` (Hybrid12)** | CPU/MiB (`auto`) | PTOs |
+| Config & Link (`de2459c`, rotated seeds `42..46`) | Stock `rc.3` (`1681854`) | `-codec half` | `-codec full` | **`-codec auto` (Hybrid12)** | CPU/MiB (`auto`) |
 |---|---:|---:|---:|---:|---:|
-| Default sync N=256 — `sim 100M / 20%` | 47.88 Mbps | 85.32 Mbps | **92.12 Mbps** | **66.2 ms/MiB** | 0 |
-| Default sync N=256 — `sim 100M / 40%` | 23.69 Mbps | 47.14 Mbps | **91.75 Mbps** | **83.7 ms/MiB** | 0 |
-| Default sync N=256 — `sim 200M / 20%` | 48.10 Mbps | 115.60 Mbps | **181.30 Mbps** (**3.77×**) | **59.7 ms/MiB** | 0 |
-| Default sync N=256 — `sim 200M / 40%` | 21.31 Mbps | 51.47 Mbps | **188.13 Mbps** (**8.83×**) | **70.8 ms/MiB** | 0 |
-| Tuned N=128, 2 workers — `sim 300M / 20%` | — | — | **278.92 Mbps** | **49.7 ms/MiB** | 0 |
-| Tuned N=128, 2 workers — `sim 300M / 40%` | — | — | **260.26 Mbps** | **56.4 ms/MiB** | 0 |
-| Default sync N=256 — `udp 100M / 20%` (80M ceiling) | — | — | **73.61 Mbps** (**92.0%** ceiling) | 166.4 ms/MiB | 0 |
+| Default sync N=256 — `sim 100M / 20%` | 21.88 `[20.9–23.2]` | 49.36 | 89.42 | **92.93 `[91.1–94.8]`** (**4.25×** vs rc.3) | **65.64 ms/MiB** (`6.57×` less) |
+| Default sync N=256 — `sim 100M / 40%` | 13.38 `[12.9–14.0]` | 21.35 | 52.23 | **91.89 `[90.5–92.4]`** (**6.87×** vs rc.3) | **87.05 ms/MiB** (`8.07×` less) |
+| Default sync N=256 — `sim 200M / 40%` | — | 21.09 | 52.73 | **182.79 `[181.4–184.4]`** (**8.67×** vs half) | **73.80 ms/MiB** (`5.43×` less) |
+| Tuned N=128, 2 workers — `sim 300M / 40%` *(single-seed)* | — | — | — | **260.26 Mbps** | **56.4 ms/MiB** |
+| Default sync N=256 — `udp 100M / 20%` *(80M cap)* | — | — | — | **73.61 Mbps** (**92.0%** cap) | 166.4 ms/MiB |
 
-### 3. AMD EPYC 7K62 (2 vCPU, AVX2) & Intel Core i3-9100T (1 vCPU, AVX2)
+### 4. AMD EPYC 7K62 (2 vCPU, AVX2 — 5-Seed Head-to-Head) & Intel Core i3-9100T (1 vCPU, AVX2)
 
-| Hardware & Config | Mode & Link | Goodput (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | PTOs |
+| Hardware & Config | Mode & Link | Goodput Med `[Min–Max]` (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | PTO Sum |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **AMD EPYC 7K62** (2 vCPU, w2) | `sim 500M / 20%` | **457.60** | 1.355 | 1.392 | 31.4% | **5.76** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2) | `sim 500M / 40%` | **439.51** | 1.875 | 1.924 | 36.0% | **6.88** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 1000M / 20%` (`ba47bb9`) | **956.06** | 1.281 | 1.317 | 62.1% | **5.45** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 1000M / 40%` (`ba47bb9`) | **934.20** | 1.666 | 1.711 | 72.2% | **6.49** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 0%` (`ba47bb9`) | **1,924.83** | 0.996 | 1.019 | 62.1% | **2.70** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 10%` (`ba47bb9`) | **1,887.04** | 1.158 | 1.191 | 123.2% | **5.48** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 20%` (`ba47bb9`) | **1,863.81** | 1.217 | 1.252 | 113.1% | **5.09** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2, q250) | `sim 2000M / 40%` (`ba47bb9`) | **1,838.99** | 1.710 | 1.758 | 139.2% | **6.35** | 0 |
-| **AMD EPYC 7K62** (2 vCPU, w2) | `udp 500M / 20%` (400M cap) | **372.17** (**93.0%**) | 1.349 | 1.400 | 122.0% | 27.49 | 0 |
-| **Intel Core i3-9100T** (1 vCPU, sync) | `sim 500M / 40%` | **453.53** | 1.822 | 1.867 | **29.7%** | **5.49** | 0 |
-| **Intel Core i3-9100T** (1 vCPU, sync, q250) | `sim 1000M / 10%` | **934.45** | 1.069 | 1.095 | 51.3% | **4.61** | 0 |
-| **Intel Core i3-9100T** (1 vCPU, w2, q250) | `sim 1000M / 40%` | **790.46** | 1.640 | 1.680 | **61.2%** | **6.50** | 0 |
+| **AMD EPYC 7K62** (`rc.3` sync, 5 seeds) | `sim 500M / 40%` | 58.35 `[43.8–60.9]` | 1.707 | 1.763 | 113.2% | 162.70 | 0 |
+| **AMD EPYC 7K62** (`HEAD auto`, w2, 5 seeds) | `sim 500M / 40%` | **453.98 `[433.4–458.8]`** | 1.821 | 1.869 | **34.4%** | **6.36** | 0 |
+| **AMD EPYC 7K62** (`rc.3` sync, 5 seeds) | `sim 1000M / 20%` (`q250`) | 167.75 `[141.6–173.7]` | 1.283 | 1.319 | 135.9% | 67.71 | 0 |
+| **AMD EPYC 7K62** (`HEAD auto`, w2, 5 seeds) | `sim 1000M / 20%` (`q250`) | **947.85 `[927.3–986.1]`** | 1.302 | 1.339 | **48.1%** | **4.26** | 0 |
+| **AMD EPYC 7K62** (`rc.3` sync, 5 seeds) | `sim 1000M / 40%` (`q250`) | 59.20 `[58.8–61.8]` | 1.718 | 1.774 | 116.4% | 162.78 | 0 |
+| **AMD EPYC 7K62** (`HEAD auto`, w2, 5 seeds) | `sim 1000M / 40%` (`q250`) | **942.42 `[919.6–980.4]`** | 1.711 | 1.758 | **59.6%** | **5.28** | 0 |
+| **AMD EPYC 7K62** (`HEAD auto`, w2, 5 seeds) | `sim 2000M / 20%` (`q250`) | **1,725.94 `[1,078.6–1,913.0]`** | 1.408 | 1.450 | 91.0% | **4.42** | 2* |
+| **AMD EPYC 7K62** (`HEAD auto`, w2, 5 seeds) | `sim 2000M / 40%` (`q250`) | **1,725.78 `[1,558.5–1,787.1]`** | 1.862 | 1.913 | 114.6% | **5.76** | 0 |
+| **AMD EPYC 7K62** (`rc.3`, `-sendmmsg=false`, 5 seeds) | `udp 500M / 20%` (400M cap) | 67.25 `[51.7–95.3]` | 1.531 | 1.582 | 119.8% | 152.90 | 0 |
+| **AMD EPYC 7K62** (`HEAD`, `-sendmmsg=false`, 5 seeds) | `udp 500M / 20%` (400M cap) | **364.62 `[351.4–368.5]`** | 1.368 | 1.412 | 91.1% | **20.74** | 0 |
+| **AMD EPYC 7K62** (`HEAD`, `-sendmmsg=true`, 5 seeds) | `udp 500M / 20%` (400M cap) | **365.29 `[364.0–368.5]`** | 1.365 | 1.412 | **82.7%** | **18.88** | 0 |
+| **Intel Core i3-9100T** (1 vCPU, sync, 5 seeds) | `sim 500M / 40%` | **456.97 `[443.3–479.5]`** | 1.807 | 1.852 | **29.8%** | **5.42** | 0 |
+| **Intel Core i3-9100T** (1 vCPU, w2, `q250`, single-seed) | `sim 1000M / 40%` | **790.46** | 1.640 | 1.680 | **61.2%** | **6.50** | 0 |
 
-### 4. AMD EPYC (Zen 5, 4 vCPU, AVX-512 + GFNI — `gfni512` + `xorManyAVX512`, `ba47bb9`)
+*\*On `2000M / 20%`, 4/5 seeds ran at `1,721.8–1,913.0 Mbps` with `0 PTOs`; seed `43` had 2 PTOs (`1,078.6 Mbps`). On `2000M / 40%`, all 5/5 seeds ran with `0 PTOs`.*
 
-| Mode & Link | Goodput (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | PTOs |
+### 5. AMD EPYC (Zen 5, 4 vCPU, AVX-512 + GFNI — `gfni512` + `xorManyAVX512`, `ba47bb9`)
+
+| Mode & Link *(single-seed `42`)* | Goodput (Mbps) | Wire Ratio | Bidir IP | CPU (%) | ms CPU/MiB | PTOs |
 |---|---:|---:|---:|---:|---:|---:|
 | `sim 1000M / 0%` (`w=2`, `-queue 250ms`) | **962.70** | 0.996 | 1.018 | 28.2% | **2.46** | 0 |
 | `sim 1000M / 20%` (`w=2`, `-queue 250ms`) | **957.62** | 1.244 | 1.278 | 45.5% | **3.99** | 0 |
@@ -223,10 +258,10 @@ Even against a **435.8 GB/s** 512-bit `gfni512` dense kernel, `Hybrid12` (`gfni5
 | `sim 2000M / 20%` (`w=2`, `-queue 250ms`) | **1,888.80** | 1.274 | 1.314 | 67.1% | **2.98** | 0 |
 | `sim 2000M / 40%` (`w=2`, `-queue 250ms`) | **1,809.23** | 1.836 | 1.890 | 95.2% | **4.41** | 0 |
 | **`sim 2000M / 40%` (`w=4`, `-queue 250ms`)** | **1,971.05** | **1.692** | **1.741** | **89.0%** | **3.79** | **0** |
-| `udp 200M / 20%` (160M ceiling, `b4a78a3`) | **148.33** (**92.7%**) | 1.332 | 1.373 | 44.7% | 25.26 | 0 |
-| `udp 500M / 20%` (400M ceiling, `b4a78a3`) | **354.20** (**88.6%**) | 1.396 | 1.451 | 81.6% | 19.32 | 0 |
+| `udp 200M / 20%` (160M ceiling, `-sendmmsg=false`) | **148.33** (**92.7%**) | 1.332 | 1.373 | 44.7% | 25.26 | 0 |
+| `udp 500M / 20%` (400M ceiling, `-sendmmsg=false`) | **354.20** (**88.6%**) | 1.396 | 1.451 | 81.6% | 19.32 | 0 |
 
-### 5. Linux `sendmmsg` UDP Batching A/B (`0829aa9`, 110 ms RTT, `-codec auto`, 0 PTOs)
+### 6. Linux `sendmmsg` UDP Batching A/B (`0829aa9`, 110 ms RTT, `-codec auto`, 0 PTOs)
 
 | Hardware & Setup | Link | Per-Packet (`-sendmmsg=false`) | **`sendmmsg` (`-sendmmsg=true`)** | `pkts/syscall` | Delta |
 |---|---|---:|---:|---:|---|
@@ -246,15 +281,15 @@ go test -count=1 -tags=purego ./fec
 # FEC microbenchmarks (HalfDense vs FullDense vs Hybrid12 + xorMany)
 go test -run=^$ -bench 'Benchmark(Wave3|GEMM4|XorMany)' -benchmem -benchtime=500ms ./fec
 
-# Compare codecs head-to-head on 500 Mbps / 20% & 40% loss (110 ms RTT)
+# Compare codecs head-to-head with per-stripe tail latency/retry stats & concurrent RPCs
 for c in half full auto; do
   go run ./cmd/bench -mode sim -drop-first -codec "$c" -rtt 110ms -queue 100ms \
-    -rate 500 -losses 0.20,0.40 -warmup 2s -dur 6s
+    -rate 200 -loss 0.20 -loss-corr 0.75 -rpc -stripe-stats -warmup 2s -dur 6s -json
 done
 
-# Real OS UDP sockets through netem-udp (with concurrent 16 KiB RPC probes or GE burst loss)
-go run ./cmd/bench -mode udp -codec auto -rtt 110ms -queue 100ms -rate 200 -loss 0.20 -rpc
-go run ./cmd/bench -mode udp -codec auto -rtt 110ms -queue 100ms -rate 200 -loss 0.20 -loss-corr 0.75
+# Real OS UDP sockets through netem-udp (toggle -sendmmsg=false/true to isolate I/O batching)
+go run ./cmd/bench -mode udp -codec auto -sendmmsg=false -rtt 110ms -queue 100ms -rate 200 -loss 0.20
+go run ./cmd/bench -mode udp -codec auto -sendmmsg=true  -rtt 110ms -queue 100ms -rate 200 -loss 0.20
 
 # High-BDP 1 Gbps lossy benchmark with 2 async decode workers
 go run ./cmd/bench -mode sim -drop-first -codec auto -rtt 110ms -queue 250ms \
