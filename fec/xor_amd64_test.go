@@ -14,12 +14,15 @@ import (
 func TestXorManyAMD64BothPaths(t *testing.T) {
 	rng := rand.New(rand.NewSource(777))
 	const rows = 48
-	const stride = 1344
+	const stride = 1408
 	slab := make([]byte, rows*stride+19)
 	rng.Read(slab)
 
-	lengths := []int{16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 384, 512, 640, 1216, 1280}
-	counts := []int{1, 2, 3, 4, 5, 17, 38}
+	lengths := []int{
+		16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 384,
+		512, 544, 576, 640, 768, 960, 1024, 1056, 1088, 1152, 1216, 1240, 1248, 1280, 1312, 1344,
+	}
+	counts := []int{1, 2, 3, 4, 5, 17, 38, 64}
 	offsets := []int{0, 1, 5, 13}
 
 	for _, off := range offsets {
@@ -36,11 +39,13 @@ func TestXorManyAMD64BothPaths(t *testing.T) {
 				want := append([]byte(nil), initDst...)
 				refXorMany(want[off:off+n], srcBase, stride, indices)
 
-				// Always test pure SSE2 path directly (verifies unaligned MOVOU+PXOR).
-				gotSSE := append([]byte(nil), initDst...)
-				xorManySSE2(unsafe.SliceData(gotSSE[off:]), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
-				if !bytes.Equal(gotSSE, want) {
-					t.Fatalf("xorManySSE2 mismatch: off=%d n=%d k=%d", off, n, k)
+				// Always test pure SSE2 path directly when n is a multiple of 16.
+				if n%16 == 0 {
+					gotSSE := append([]byte(nil), initDst...)
+					xorManySSE2(unsafe.SliceData(gotSSE[off:]), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
+					if !bytes.Equal(gotSSE, want) {
+						t.Fatalf("xorManySSE2 mismatch: off=%d n=%d k=%d", off, n, k)
+					}
 				}
 
 				// Test AVX1 path when CPU has AVX and n is a multiple of 32.
@@ -51,7 +56,24 @@ func TestXorManyAMD64BothPaths(t *testing.T) {
 						t.Fatalf("xorManyAVX mismatch: off=%d n=%d k=%d", off, n, k)
 					}
 				}
+
+				// Test AVX-512 path when CPU has AVX-512+GFNI and n is a multiple of 32 >= 64.
+				if xorHasAVX512 && n >= 64 && n%32 == 0 {
+					gotAVX512 := append([]byte(nil), initDst...)
+					xorManyAVX512(unsafe.SliceData(gotAVX512[off:]), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
+					if !bytes.Equal(gotAVX512, want) {
+						t.Fatalf("xorManyAVX512 mismatch: off=%d n=%d k=%d", off, n, k)
+					}
+				}
+
+				// Also verify full xorMany (including <32B tail such as 1240B).
+				gotFull := append([]byte(nil), initDst...)
+				xorMany(gotFull[off:off+n], srcBase, stride, indices)
+				if !bytes.Equal(gotFull, want) {
+					t.Fatalf("xorMany mismatch: off=%d n=%d k=%d", off, n, k)
+				}
 			}
 		}
 	}
+	t.Logf("xorMany amd64 paths checked: sse2=true avx=%v avx512=%v", xorHasAVX, xorHasAVX512)
 }
