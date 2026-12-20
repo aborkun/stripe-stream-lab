@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //go:build ignore
 
-// gen_sum writes sum_amd64.s: the 512-bit GFNI kernels that add many sources,
-// each times its own coefficient, into one, two, or four destinations using
-// 1x16 / 2x12 / 4x6 ZMM register blocking, plus the flat-stride 4x6
-// mulAdd4BatchGFNI512 GEMM kernel.
+// gen_sum writes sum_amd64.s:
+//   - 512-bit GFNI laid-out and masked in-place multi-source sum kernels
+//     (1x16 / 2x12 / 4x6 ZMM register blocking) plus flat-stride 4x6
+//     mulAdd4BatchGFNI512.
+//   - Pointer-array multi-source sum kernels (1 / 2 / 4 destinations) for
+//     GFNI-256 (VEX), AVX2 (VEX), AVX128 (VEX.128, zero YMM), and SSSE3
+//     (legacy SSE, zero VEX), powering universal zero-copy in-place sumBy
+//     and laid-out addSum across all amd64 SIMD tiers.
 package main
 
 import (
@@ -31,6 +35,10 @@ func main() {
 
 #include "textflag.h"
 
+DATA sumNibbleMask<>+0(SB)/8, $0x0f0f0f0f0f0f0f0f
+DATA sumNibbleMask<>+8(SB)/8, $0x0f0f0f0f0f0f0f0f
+GLOBL sumNibbleMask<>(SB), RODATA|NOPTR, $16
+
 // Many sources into one or more destinations: dst[j] ^= c[j][i]*srcs[i] for
 // every source i and each of R destinations, over n runs of 64 bytes. The
 // destinations are held live in ZMM registers as many runs at a time as fit
@@ -47,6 +55,10 @@ func main() {
 //
 // mulAdd4BatchGFNI512: flat-stride 4x6 (384B/pass, 24 ZMM accumulators) GEMM
 // over k contiguous rows separated by srcStride with interleaved 4*k coeffs.
+//
+// sumPtr{1,2,4}{GFNI,AVX2,AVX128,SSSE3}: register-blocked multi-source sums
+// reading directly from a compact pointer array ptrs[0..k-1] with interleaved
+// r*k coefficients.
 
 // SRC takes the source's run at the pass's offset into R15.
 #define SRC MOVQ (R9), R15; ADDQ R8, R15
@@ -60,6 +72,21 @@ func main() {
 		kernel(sh[0], sh[1], true)
 	}
 	batch4Kernel(6)
+
+	// Pointer-array multi-source sum kernels for non-AVX-512 amd64 tiers.
+	for _, r := range []int{1, 2, 4} {
+		sumPtrGFNI(r)
+	}
+	for _, r := range []int{1, 2, 4} {
+		sumPtrShuffle("AVX2", r, 32, true, true)
+	}
+	for _, r := range []int{1, 2, 4} {
+		sumPtrShuffle("AVX128", r, 16, true, false)
+	}
+	for _, r := range []int{1, 2, 4} {
+		sumPtrShuffle("SSSE3", r, 16, false, false)
+	}
+
 	if err := os.WriteFile("sum_amd64.s", []byte(b.String()), 0o644); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -312,5 +339,307 @@ func batch4Kernel(t int) {
 	}
 	w("mb4done:")
 	w("\tVZEROUPPER")
+	w("\tRET")
+}
+
+// ptrDstReg holds destination pointers in sumPtr* functions.
+var ptrDstReg = []string{"R8", "R9", "R10", "R11"}
+
+// ptrHeader emits the function signature and prologue for sumPtr{r}{isa}.
+// Returns FP operand strings for ptrs, k, coeffs.
+func ptrHeader(isa string, r int) (ptrsFP, kFP, coeffsFP string) {
+	name := fmt.Sprintf("sumPtr%d%s", r, isa)
+	dArgs := list(r, func(j int) string { return fmt.Sprintf("d%d", j) })
+	a := 8 * r
+	frame := a + 32
+	ptrsFP = fmt.Sprintf("ptrs+%d(FP)", a)
+	kFP = fmt.Sprintf("k+%d(FP)", a+8)
+	rowFP := fmt.Sprintf("rowBytes+%d(FP)", a+16)
+	coeffsFP = fmt.Sprintf("coeffs+%d(FP)", a+24)
+	w("\n// func %s(%s *byte, ptrs **byte, k, rowBytes int, coeffs *byte)", name, dArgs)
+	w("TEXT ·%s(SB), NOSPLIT, $0-%d", name, frame)
+	for j := 0; j < r; j++ {
+		w("\tMOVQ d%d+%d(FP), %s", j, 8*j, ptrDstReg[j])
+	}
+	w("\tMOVQ %s, DI", rowFP)
+	w("\tXORQ R13, R13") // current byte offset into each source pointer
+	return ptrsFP, kFP, coeffsFP
+}
+
+// sumPtrGFNI generates 256-bit VEX GFNI pointer-array kernels:
+//   r=1: 1x8 (256B/pass) -> 128B -> 64B -> 32B
+//   r=2: 2x4 (128B/pass) -> 64B -> 32B
+//   r=4: 4x2 (64B/pass)  -> 32B
+func sumPtrGFNI(r int) {
+	ptrsFP, kFP, coeffsFP := ptrHeader("GFNI", r)
+	w("\tLEAQ ·affine(SB), BX")
+	lab := fmt.Sprintf("spg%d", r)
+	maxRuns := 8 / r // 8, 4, or 2 runs of 32B -> 8 YMM accumulators Y8..Y15
+	emitTile := func(runs int, isLoop bool) {
+		bytes := runs * 32
+		tLab := fmt.Sprintf("%s_%d", lab, bytes)
+		nextLab := fmt.Sprintf("%s_done", lab)
+		if runs > 1 {
+			nextLab = fmt.Sprintf("%s_%d_chk", lab, (runs/2)*32)
+		}
+		w("%s_chk:", tLab)
+		w("\tCMPQ DI, $%d", bytes)
+		w("\tJL   %s", nextLab)
+		if isLoop {
+			w("%s_loop:", tLab)
+		}
+		for j := 0; j < r; j++ {
+			for c := 0; c < runs; c++ {
+				w("\tVMOVDQU %d(%s), Y%d", c*32, ptrDstReg[j], 8+j*runs+c)
+			}
+		}
+		w("\tMOVQ %s, R12", ptrsFP)
+		w("\tMOVQ %s, CX", kFP)
+		w("\tMOVQ %s, R15", coeffsFP)
+		w("%s_in:", tLab)
+		w("\tMOVQ (R12), SI")
+		w("\tADDQ R13, SI")
+		// Broadcast r affine matrices into Y0..Y{r-1}.
+		for j := 0; j < r; j++ {
+			w("\tMOVBLZX %d(R15), DX", j)
+			w("\tVPBROADCASTQ (BX)(DX*8), Y%d", j)
+		}
+		// Stream runs of 32B using Y4..Y7 as source/temp registers.
+		for c := 0; c < runs; c++ {
+			srcReg := fmt.Sprintf("Y%d", 4+(c%2)*2)
+			tmpReg := fmt.Sprintf("Y%d", 5+(c%2)*2)
+			w("\tVMOVDQU %d(SI), %s", c*32, srcReg)
+			for j := 0; j < r; j++ {
+				accReg := fmt.Sprintf("Y%d", 8+j*runs+c)
+				w("\tVGF2P8AFFINEQB $0, Y%d, %s, %s", j, srcReg, tmpReg)
+				w("\tVPXOR %s, %s, %s", tmpReg, accReg, accReg)
+			}
+		}
+		w("\tADDQ $8, R12")
+		w("\tADDQ $%d, R15", r)
+		w("\tDECQ CX")
+		w("\tJNZ  %s_in", tLab)
+		for j := 0; j < r; j++ {
+			for c := 0; c < runs; c++ {
+				w("\tVMOVDQU Y%d, %d(%s)", 8+j*runs+c, c*32, ptrDstReg[j])
+			}
+		}
+		if runs > 1 || isLoop {
+			for j := 0; j < r; j++ {
+				w("\tADDQ $%d, %s", bytes, ptrDstReg[j])
+			}
+			w("\tADDQ $%d, R13", bytes)
+			w("\tSUBQ $%d, DI", bytes)
+		}
+		if isLoop {
+			w("\tCMPQ DI, $%d", bytes)
+			w("\tJGE  %s_loop", tLab)
+		}
+	}
+	for runs := maxRuns; runs >= 1; runs /= 2 {
+		emitTile(runs, runs == maxRuns)
+	}
+	w("%s_done:", lab)
+	w("\tVZEROUPPER")
+	w("\tRET")
+}
+
+// sumPtrShuffle generates pointer-array nibble-shuffle kernels for AVX2 (YMM,
+// VEX), AVX128 (XMM, VEX.128, zero YMM/VZEROUPPER), and SSSE3 (XMM, legacy SSE).
+//   r=1: 1x8 (8*vecB/pass) -> 4 -> 2 -> 1
+//   r=2: 2x4 (4*vecB/pass) -> 2 -> 1
+//   r=4: 4x2 (2*vecB/pass) -> 1
+func sumPtrShuffle(isa string, r, vecB int, vex, ymm bool) {
+	ptrsFP, kFP, coeffsFP := ptrHeader(isa, r)
+	w("\tLEAQ ·nibbles(SB), BX")
+	regPfx := "X"
+	if ymm {
+		regPfx = "Y"
+	}
+	reg := func(i int) string { return fmt.Sprintf("%s%d", regPfx, i) }
+	if ymm {
+		w("\tVBROADCASTI128 sumNibbleMask<>(SB), Y0")
+	} else if vex {
+		w("\tVMOVDQU sumNibbleMask<>(SB), X0")
+	} else {
+		w("\tMOVOU sumNibbleMask<>(SB), X0")
+	}
+	loadVec := func(src, dst string) {
+		if vex {
+			w("\tVMOVDQU %s, %s", src, dst)
+		} else {
+			w("\tMOVOU %s, %s", src, dst)
+		}
+	}
+	storeVec := func(src, dst string) {
+		if vex {
+			w("\tVMOVDQU %s, %s", src, dst)
+		} else {
+			w("\tMOVOU %s, %s", src, dst)
+		}
+	}
+	loadTbl := func(cOff int, loReg, hiReg string) {
+		w("\tMOVBLZX %d(R15), DX", cOff)
+		w("\tSHLQ $5, DX")
+		if ymm {
+			w("\tVBROADCASTI128 (BX)(DX*1), %s", loReg)
+			w("\tVBROADCASTI128 16(BX)(DX*1), %s", hiReg)
+		} else if vex {
+			w("\tVMOVDQU (BX)(DX*1), %s", loReg)
+			w("\tVMOVDQU 16(BX)(DX*1), %s", hiReg)
+		} else {
+			w("\tMOVOU (BX)(DX*1), %s", loReg)
+			w("\tMOVOU 16(BX)(DX*1), %s", hiReg)
+		}
+	}
+	splitNibbles := func(off int, loReg, hiReg string) {
+		loadVec(fmt.Sprintf("%d(SI)", off), loReg)
+		if vex {
+			w("\tVPSRLW $4, %s, %s", loReg, hiReg)
+			w("\tVPAND %s, %s, %s", reg(0), loReg, loReg)
+			w("\tVPAND %s, %s, %s", reg(0), hiReg, hiReg)
+		} else {
+			w("\tMOVO %s, %s", loReg, hiReg)
+			w("\tPSRLW $4, %s", hiReg)
+			w("\tPAND X0, %s", loReg)
+			w("\tPAND X0, %s", hiReg)
+		}
+	}
+	shufAcc := func(nibLo, nibHi, tblLo, tblHi, tmp, accReg string) {
+		if vex {
+			w("\tVPSHUFB %s, %s, %s", nibLo, tblLo, tmp)
+			w("\tVPXOR %s, %s, %s", tmp, accReg, accReg)
+			w("\tVPSHUFB %s, %s, %s", nibHi, tblHi, tmp)
+			w("\tVPXOR %s, %s, %s", tmp, accReg, accReg)
+		} else {
+			w("\tMOVO %s, %s", tblLo, tmp)
+			w("\tPSHUFB %s, %s", nibLo, tmp)
+			w("\tPXOR %s, %s", tmp, accReg)
+			w("\tMOVO %s, %s", tblHi, tmp)
+			w("\tPSHUFB %s, %s", nibHi, tmp)
+			w("\tPXOR %s, %s", tmp, accReg)
+		}
+	}
+
+	lab := fmt.Sprintf("sp%s%d", strings.ToLower(isa), r)
+	maxRuns := 8 / r // 8, 4, or 2 runs -> 8 accumulators reg(8..15)
+	emitTile := func(runs int, isLoop bool) {
+		bytes := runs * vecB
+		tLab := fmt.Sprintf("%s_%d", lab, bytes)
+		nextLab := fmt.Sprintf("%s_done", lab)
+		if runs > 1 {
+			nextLab = fmt.Sprintf("%s_%d_chk", lab, (runs/2)*vecB)
+		}
+		w("%s_chk:", tLab)
+		w("\tCMPQ DI, $%d", bytes)
+		w("\tJL   %s", nextLab)
+		if isLoop {
+			w("%s_loop:", tLab)
+		}
+		for j := 0; j < r; j++ {
+			for c := 0; c < runs; c++ {
+				loadVec(fmt.Sprintf("%d(%s)", c*vecB, ptrDstReg[j]), reg(8+j*runs+c))
+			}
+		}
+		w("\tMOVQ %s, R12", ptrsFP)
+		w("\tMOVQ %s, CX", kFP)
+		w("\tMOVQ %s, R15", coeffsFP)
+		w("%s_in:", tLab)
+		w("\tMOVQ (R12), SI")
+		w("\tADDQ R13, SI")
+
+		switch r {
+		case 1:
+			// Load d0 nibble tables ONCE into reg(3), reg(4) for all runs.
+			loadTbl(0, reg(3), reg(4))
+			for c := 0; c < runs; c++ {
+				splitNibbles(c*vecB, reg(1), reg(2))
+				if vex {
+					w("\tVPSHUFB %s, %s, %s", reg(1), reg(3), reg(5))
+					w("\tVPSHUFB %s, %s, %s", reg(2), reg(4), reg(6))
+					w("\tVPXOR %s, %s, %s", reg(5), reg(6), reg(5))
+					w("\tVPXOR %s, %s, %s", reg(5), reg(8+c), reg(8+c))
+				} else {
+					w("\tMOVO %s, %s", reg(3), reg(5))
+					w("\tMOVO %s, %s", reg(4), reg(6))
+					w("\tPSHUFB %s, %s", reg(1), reg(5))
+					w("\tPSHUFB %s, %s", reg(2), reg(6))
+					w("\tPXOR %s, %s", reg(5), reg(6))
+					w("\tPXOR %s, %s", reg(6), reg(8+c))
+				}
+			}
+		case 2:
+			// Load d0 tables into reg(3..4) and d1 tables into reg(5..6) ONCE.
+			loadTbl(0, reg(3), reg(4))
+			loadTbl(1, reg(5), reg(6))
+			for c := 0; c < runs; c++ {
+				splitNibbles(c*vecB, reg(1), reg(2))
+				shufAcc(reg(1), reg(2), reg(3), reg(4), reg(7), reg(8+c))
+				shufAcc(reg(1), reg(2), reg(5), reg(6), reg(7), reg(8+runs+c))
+			}
+		case 4:
+			// Split all runs (1 or 2) into reg(1..2) [and reg(3..4)], then sweep 4 dests.
+			splitNibbles(0, reg(1), reg(2))
+			if runs == 2 {
+				splitNibbles(vecB, reg(3), reg(4))
+			}
+			for j := 0; j < 4; j++ {
+				loadTbl(j, reg(5), reg(6))
+				if runs == 2 {
+					if vex {
+						w("\tVPSHUFB %s, %s, %s", reg(1), reg(5), reg(7))
+						w("\tVPSHUFB %s, %s, %s", reg(3), reg(5), reg(5))
+						w("\tVPXOR %s, %s, %s", reg(7), reg(8+2*j), reg(8+2*j))
+						w("\tVPXOR %s, %s, %s", reg(5), reg(8+2*j+1), reg(8+2*j+1))
+						w("\tVPSHUFB %s, %s, %s", reg(2), reg(6), reg(7))
+						w("\tVPSHUFB %s, %s, %s", reg(4), reg(6), reg(6))
+						w("\tVPXOR %s, %s, %s", reg(7), reg(8+2*j), reg(8+2*j))
+						w("\tVPXOR %s, %s, %s", reg(6), reg(8+2*j+1), reg(8+2*j+1))
+					} else {
+						w("\tMOVO %s, %s", reg(5), reg(7))
+						w("\tPSHUFB %s, %s", reg(1), reg(7))
+						w("\tPSHUFB %s, %s", reg(3), reg(5))
+						w("\tPXOR %s, %s", reg(7), reg(8+2*j))
+						w("\tPXOR %s, %s", reg(5), reg(8+2*j+1))
+						w("\tMOVO %s, %s", reg(6), reg(7))
+						w("\tPSHUFB %s, %s", reg(2), reg(7))
+						w("\tPSHUFB %s, %s", reg(4), reg(6))
+						w("\tPXOR %s, %s", reg(7), reg(8+2*j))
+						w("\tPXOR %s, %s", reg(6), reg(8+2*j+1))
+					}
+				} else {
+					shufAcc(reg(1), reg(2), reg(5), reg(6), reg(7), reg(8+j))
+				}
+			}
+		}
+
+		w("\tADDQ $8, R12")
+		w("\tADDQ $%d, R15", r)
+		w("\tDECQ CX")
+		w("\tJNZ  %s_in", tLab)
+		for j := 0; j < r; j++ {
+			for c := 0; c < runs; c++ {
+				storeVec(reg(8+j*runs+c), fmt.Sprintf("%d(%s)", c*vecB, ptrDstReg[j]))
+			}
+		}
+		if runs > 1 || isLoop {
+			for j := 0; j < r; j++ {
+				w("\tADDQ $%d, %s", bytes, ptrDstReg[j])
+			}
+			w("\tADDQ $%d, R13", bytes)
+			w("\tSUBQ $%d, DI", bytes)
+		}
+		if isLoop {
+			w("\tCMPQ DI, $%d", bytes)
+			w("\tJGE  %s_loop", tLab)
+		}
+	}
+	for runs := maxRuns; runs >= 1; runs /= 2 {
+		emitTile(runs, runs == maxRuns)
+	}
+	w("%s_done:", lab)
+	if ymm {
+		w("\tVZEROUPPER")
+	}
 	w("\tRET")
 }

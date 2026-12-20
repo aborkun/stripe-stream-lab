@@ -180,7 +180,11 @@ type blockEncoder struct {
 }
 
 func (e *blockEncoder) E() int                        { return e.block.E() }
+func (e *blockEncoder) InPlace() bool                 { return e.block != nil && e.block.InPlace() }
 func (e *blockEncoder) Repair(r int) (uint32, []byte) { return e.block.Repair(r) }
+func (e *blockEncoder) Repairs(r0, n int) []fec.Repair {
+	return e.block.Repairs(r0, n)
+}
 func (e *blockEncoder) RepairInto(dst []byte, r int) (uint32, error) {
 	seed, coded := e.block.Repair(r)
 	copy(dst, coded)
@@ -259,7 +263,10 @@ func (d *halfDenseDecoder) Decode(_ uint64, k, e int, have [][]byte, eqs []strip
 type fullDenseCodec struct{}
 
 func (fullDenseCodec) NewEncoder(_ uint64, members [][]byte) (stripeEncoder, error) {
-	return &blockEncoder{block: fec.NewBlock(members)}, nil
+	// Clone the outer slice header so NewBlock may retain sources in-place even
+	// after the caller reuses or clears its temporary members scratch slice.
+	src := append([][]byte(nil), members...)
+	return &blockEncoder{block: fec.NewBlock(src)}, nil
 }
 
 func (fullDenseCodec) NewDecoder() stripeDecoder {

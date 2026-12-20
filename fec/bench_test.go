@@ -97,9 +97,7 @@ func BenchmarkMatrixBlockRepair(b *testing.B) {
 			base := 0
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				for r := 0; r < rCount; r++ {
-					_, _ = blk.Repair(base + r)
-				}
+				_ = blk.Repairs(base, rCount)
 				base += rCount
 			}
 		})
@@ -166,4 +164,57 @@ func BenchmarkMatrixSealReuse(b *testing.B) {
 			enc.Seal(12)
 		}
 	})
+}
+
+// BenchmarkStripeHalf1201 mirrors 1201-byte half-packet stripe coding (601B/600B
+// halves) for P=64 and P=256 packets: 28 repairs (including NewBlock) and
+// rebuilding 1 lost packet (2 halves) or 4 lost packets (8 halves).
+func BenchmarkStripeHalf1201(b *testing.B) {
+	makeHalves := func(seed int64, pkts int) [][]byte {
+		rng := rand.New(rand.NewSource(seed))
+		halves := make([][]byte, 2*pkts)
+		for i := 0; i < pkts; i++ {
+			p := make([]byte, 1201)
+			rng.Read(p)
+			h := (len(p) + 1) / 2
+			halves[2*i] = p[:h]
+			halves[2*i+1] = p[h:]
+		}
+		return halves
+	}
+	for _, pkts := range []int{64, 256} {
+		halves := makeHalves(int64(500+pkts), pkts)
+		b.Run(fmt.Sprintf("Repairs28/P%d", pkts), func(b *testing.B) {
+			b.SetBytes(int64(pkts * 1201))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				blk := NewBlock(halves)
+				_ = blk.Repairs(0, 28)
+			}
+		})
+		for _, lostPkts := range []int{1, 4} {
+			b.Run(fmt.Sprintf("Rebuild%d/P%d", lostPkts, pkts), func(b *testing.B) {
+				blk := NewBlock(halves)
+				have := append([][]byte(nil), halves...)
+				for j := 0; j < lostPkts; j++ {
+					idx := (j * pkts) / lostPkts
+					have[2*idx] = nil
+					have[2*idx+1] = nil
+				}
+				reps := blk.Repairs(0, 2*lostPkts+1)
+				if got := Rebuild(have, reps, blk.E()); len(got) != 2*lostPkts {
+					b.Fatalf("setup rebuild failed: %d/%d", len(got), 2*lostPkts)
+				}
+				b.SetBytes(int64(pkts * 1201))
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if got := Rebuild(have, reps, blk.E()); len(got) != 2*lostPkts {
+						b.Fatal("rebuild failed")
+					}
+				}
+			})
+		}
+	}
 }

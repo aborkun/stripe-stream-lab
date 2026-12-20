@@ -84,6 +84,50 @@ func sumIn2GFNI512(dst0, dst1 *byte, n int, srcs *[]byte, nsrc int, c0, c1 *byte
 func sumIn4GFNI512(dst0, dst1, dst2, dst3 *byte, n int, srcs *[]byte, nsrc int, c0, c1, c2, c3 *byte, tab *[256]uint64, l int)
 
 //go:noescape
+func sumPtr1GFNI(d0 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr2GFNI(d0, d1 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr4GFNI(d0, d1, d2, d3 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr1AVX2(d0 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr2AVX2(d0, d1 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr4AVX2(d0, d1, d2, d3 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr1AVX128(d0 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr2AVX128(d0, d1 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr4AVX128(d0, d1, d2, d3 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr1SSSE3(d0 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr2SSSE3(d0, d1 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+//go:noescape
+func sumPtr4SSSE3(d0, d1, d2, d3 *byte, ptrs **byte, k, rowBytes int, coeffs *byte)
+
+const (
+	sumKindGFNI512 uint8 = iota + 1
+	sumKindGFNI
+	sumKindAVX2
+	sumKindAVX128
+	sumKindSSSE3
+)
+
+//go:noescape
 func mulAddGFNI(m uint64, dst, src *byte, n int)
 
 //go:noescape
@@ -116,6 +160,74 @@ var affine = func() (t [256]uint64) {
 	return t
 }()
 
+// sumRuns adds every source into one, two, or four destinations of whole
+// 64-byte runs, each times its coefficient in the destination's row: laid out
+// when l == 0, or sources of length l in-place when l > 0.
+func sumRuns(kr *kernel, dsts, srcs, coeffs [][]byte, l int) {
+	if kr.sumKind == sumKindGFNI512 {
+		d := func(j int) *byte { return unsafe.SliceData(dsts[j]) }
+		c := func(j int) *byte { return unsafe.SliceData(coeffs[j]) }
+		n, s, k := len(dsts[0])/64, unsafe.SliceData(srcs), len(srcs)
+		switch {
+		case l == 0 && len(dsts) == 1:
+			sumGFNI512(d(0), n, s, k, c(0), &affine)
+		case l == 0 && len(dsts) == 2:
+			sum2GFNI512(d(0), d(1), n, s, k, c(0), c(1), &affine)
+		case l == 0:
+			sum4GFNI512(d(0), d(1), d(2), d(3), n, s, k, c(0), c(1), c(2), c(3), &affine)
+		case len(dsts) == 1:
+			sumInGFNI512(d(0), n, s, k, c(0), &affine, l)
+		case len(dsts) == 2:
+			sumIn2GFNI512(d(0), d(1), n, s, k, c(0), c(1), &affine, l)
+		default:
+			sumIn4GFNI512(d(0), d(1), d(2), d(3), n, s, k, c(0), c(1), c(2), c(3), &affine, l)
+		}
+		return
+	}
+	sumByPtr(kr, dsts, srcs, coeffs, len(dsts[0]), l)
+}
+
+func sumPtrArch(kr *kernel, r int, d0, d1, d2, d3 *byte, ptrs **byte, k, rowBytes int, coeffs, _ *byte, _ int) {
+	switch kr.sumKind {
+	case sumKindGFNI:
+		switch r {
+		case 1:
+			sumPtr1GFNI(d0, ptrs, k, rowBytes, coeffs)
+		case 2:
+			sumPtr2GFNI(d0, d1, ptrs, k, rowBytes, coeffs)
+		default:
+			sumPtr4GFNI(d0, d1, d2, d3, ptrs, k, rowBytes, coeffs)
+		}
+	case sumKindAVX2:
+		switch r {
+		case 1:
+			sumPtr1AVX2(d0, ptrs, k, rowBytes, coeffs)
+		case 2:
+			sumPtr2AVX2(d0, d1, ptrs, k, rowBytes, coeffs)
+		default:
+			sumPtr4AVX2(d0, d1, d2, d3, ptrs, k, rowBytes, coeffs)
+		}
+	case sumKindAVX128:
+		switch r {
+		case 1:
+			sumPtr1AVX128(d0, ptrs, k, rowBytes, coeffs)
+		case 2:
+			sumPtr2AVX128(d0, d1, ptrs, k, rowBytes, coeffs)
+		default:
+			sumPtr4AVX128(d0, d1, d2, d3, ptrs, k, rowBytes, coeffs)
+		}
+	case sumKindSSSE3:
+		switch r {
+		case 1:
+			sumPtr1SSSE3(d0, ptrs, k, rowBytes, coeffs)
+		case 2:
+			sumPtr2SSSE3(d0, d1, ptrs, k, rowBytes, coeffs)
+		default:
+			sumPtr4SSSE3(d0, d1, d2, d3, ptrs, k, rowBytes, coeffs)
+		}
+	}
+}
+
 var kernels = func() []kernel {
 	// x/sys/cpu reports AVX2 only where the system keeps the wide registers
 	// across switches of thread, which the 256-bit GFNI form needs as well.
@@ -128,7 +240,7 @@ var kernels = func() []kernel {
 	// processors did -- which have no GFNI, and use the avx2 kernel.
 	wide := cpu.X86.HasAVX512F && cpu.X86.HasAVX512BW && cpu.X86.HasAVX512GFNI && cpu.X86.HasBMI2
 	ks := []kernel{
-		{name: "gfni512", block: 1, block4: 64, block4Batch: 64, usable: wide, why: "no GFNI with AVX-512",
+		{name: "gfni512", block: 1, block4: 64, block4Batch: 64, sum: true, sumUnit: 64, sumKind: sumKindGFNI512, usable: wide, why: "no GFNI with AVX-512",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddGFNI512(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
@@ -141,7 +253,7 @@ var kernels = func() []kernel {
 			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
 				mulAdd4BatchGFNI512(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
-		{name: "gfni", block: 16, block4: 32, block4Batch: 64, usable: cpu.X86.HasAVX2 && gfni, why: "no GFNI with AVX2",
+		{name: "gfni", block: 16, block4: 32, block4Batch: 64, sum: true, sumUnit: 32, sumKind: sumKindGFNI, usable: cpu.X86.HasAVX2 && gfni, why: "no GFNI with AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddGFNI(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
@@ -154,7 +266,7 @@ var kernels = func() []kernel {
 			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
 				mulAdd4BatchGFNI(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
-		{name: "avx2", block: 16, block4: 32, block4Batch: 64, usable: cpu.X86.HasAVX2, why: "no AVX2",
+		{name: "avx2", block: 16, block4: 32, block4Batch: 64, sum: true, sumUnit: 32, sumKind: sumKindAVX2, usable: cpu.X86.HasAVX2, why: "no AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddAVX2(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
@@ -167,7 +279,7 @@ var kernels = func() []kernel {
 			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
 				mulAdd4BatchAVX2(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
-		{name: "avx128", block: 16, block4: 16, block4Batch: 32, usable: cpu.X86.HasAVX && cpu.X86.HasSSSE3, why: "no AVX",
+		{name: "avx128", block: 16, block4: 16, block4Batch: 32, sum: true, sumUnit: 16, sumKind: sumKindAVX128, usable: cpu.X86.HasAVX && cpu.X86.HasSSSE3, why: "no AVX",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddAVX128(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},
@@ -180,7 +292,7 @@ var kernels = func() []kernel {
 			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
 				mulAdd4BatchAVX128(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
-		{name: "ssse3", block: 16, block4: 16, block4Batch: 32, usable: cpu.X86.HasSSSE3, why: "no SSSE3",
+		{name: "ssse3", block: 16, block4: 16, block4Batch: 32, sum: true, sumUnit: 16, sumKind: sumKindSSSE3, usable: cpu.X86.HasSSSE3, why: "no SSSE3",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddSSSE3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},

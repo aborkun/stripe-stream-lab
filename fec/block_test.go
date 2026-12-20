@@ -199,9 +199,9 @@ func TestRebuildLargeAndRankDeficient(t *testing.T) {
 		t.Fatalf("E = %d, want 620", blk.E())
 	}
 
-	// Test m across fast path (1), small path (5, 7), blocked path (8, 52, 104, 205),
+	// Test m across single (1), small (2..8), medium (16, 40), and large (52, 104, 205),
 	// with every kernel, including rank-deficient streams and extra repairs.
-	for _, m := range []int{1, 5, 7, 8, 52, 104, 205} {
+	for _, m := range []int{1, 2, 3, 4, 5, 7, 8, 16, 40, 52, 104, 205} {
 		have := append([][]byte(nil), srcs...)
 		perm := rng.Perm(k)
 		for _, idx := range perm[:m] {
@@ -297,4 +297,59 @@ func TestEncoderReuseAndRetentionBitExact(t *testing.T) {
 			})
 		}
 	}
+}
+
+// Repairs made together are the repairs made one by one, whatever the count.
+func TestBlockRepairsTogetherAreTheRepairsOneByOne(t *testing.T) {
+	rng := rand.New(rand.NewSource(14))
+	src := make([][]byte, 40)
+	for i := range src {
+		src[i] = make([]byte, 1+rng.Intn(700))
+		rng.Read(src[i])
+	}
+	with(t, func(name string) {
+		b := NewBlock(src)
+		for _, n := range []int{1, 2, 3, 4, 5, 9} {
+			for i, rep := range b.Repairs(3, n) {
+				seed, coded := b.Repair(3 + i)
+				if rep.Seed != seed || !bytes.Equal(rep.Coded, coded) {
+					t.Fatalf("%s: repair %d of %d made together differs from the one made alone", name, i, n)
+				}
+			}
+		}
+	})
+}
+
+// A block of sources of few lengths, as a stripe's halves or full packets are,
+// is kept in-place by every SIMD sum kernel and makes the exact repairs the
+// field does.
+func TestBlockOfFewLengthsRepairsAsTheFieldDoes(t *testing.T) {
+	rng := rand.New(rand.NewSource(15))
+	with(t, func(name string) {
+		for _, sizes := range [][]int{{1}, {601, 600}, {64, 63, 1, 0}, {1454, 1453, 700, 62}, {5, 6, 7, 8, 9}} {
+			src := make([][]byte, 2+rng.Intn(300))
+			for i := range src {
+				b := make([]byte, sizes[rng.Intn(len(sizes))]+64)
+				rng.Read(b)
+				off := rng.Intn(64)
+				src[i] = b[off : off+len(b)-64 : off+len(b)-64]
+			}
+			blk := NewBlock(src)
+			if inPlace := blk.InPlace(); inPlace != (best != nil && best.sum && len(sizes) <= 4) {
+				t.Fatalf("%s, sources of %v bytes: kept in-place %v", name, sizes, inPlace)
+			}
+			for i, rep := range blk.Repairs(5, 6) {
+				c := genCoeffsMixed(repairSeed(0, 5+i), len(src))
+				want := make([]byte, blk.E())
+				for s, sym := range padded(src, blk.E()) {
+					for x := range want {
+						want[x] ^= product(c[s], sym[x])
+					}
+				}
+				if !bytes.Equal(rep.Coded, want) {
+					t.Fatalf("%s, sources of %v bytes: repair %d differs", name, sizes, 5+i)
+				}
+			}
+		}
+	})
 }

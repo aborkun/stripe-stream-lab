@@ -6,3 +6,6 @@ package fec
 
 // No kernels here: the table of products does the work.
 var kernels []kernel
+
+func sumRuns(*kernel, [][]byte, [][]byte, [][]byte, int)                                 {}
+func sumPtrArch(*kernel, int, *byte, *byte, *byte, *byte, **byte, int, int, *byte, *byte, int) {}

@@ -320,6 +320,7 @@ type stripe struct {
 	profileFrozen bool          // true once profile cannot change
 	enc           stripeEncoder // its packets laid out for coding, once a repair is wanted
 	nextR         int           // the next repair's index
+	ready         []fec.Repair  // dense repairs made ahead of their sending, the next first
 
 	fly    int // packets of it on their way: numbered at or above the settled mark of the report that last spoke of it
 	must   int // packets of it with something that has to arrive
@@ -656,12 +657,22 @@ func (c *Conn) stripeWants(s *stripe) bool {
 	if s.done {
 		return false
 	}
-	if s.poke > 0 {
+	if c.stripeGrants(s, s.poke, s.repFly) {
+		return true
+	}
+	s.aim, s.ahead = 0, false
+	return false
+}
+
+// stripeGrants says whether a stripe with poke repairs to go whatever the
+// chances and fly on their way is to be sent one more (stripeWants).
+func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
+	if poke > 0 {
 		return true
 	}
 	f := s.F()
 	limit := s.repFlyLimit()
-	if s.aim > 0 && s.repFly < limit {
+	if s.aim > 0 && fly < limit {
 		srcs := 0
 		if s.ahead {
 			srcs = s.fly
@@ -681,12 +692,22 @@ func (c *Conn) stripeWants(s *stripe) bool {
 			s.wantReps = c.coveredTargetF(p, f, need, srcs, s.aim, limit)
 			s.wantValid, s.wantF, s.wantP, s.wantNeed, s.wantSrcs, s.wantAim, s.wantLimit = true, f, p, need, srcs, s.aim, limit
 		}
-		if s.repFly < s.wantReps {
+		if fly < s.wantReps {
 			return true
 		}
 	}
-	s.aim, s.ahead = 0, false
 	return false
+}
+
+// stripeDue is how many repairs in a row a stripe is to be sent as things
+// stand, each counted on its way as it goes: at least one, and no more than
+// are best made at once (fec.Together).
+func (c *Conn) stripeDue(s *stripe) int {
+	n := 1
+	for n < fec.Together() && c.stripeGrants(s, s.poke-n, s.repFly+n) {
+		n++
+	}
+	return n
 }
 
 func (c *Conn) touch(s *stripe) {
@@ -813,7 +834,7 @@ func (c *Conn) stripeDone(s *stripe) {
 		s.enc.Release()
 		s.enc = nil
 	}
-	s.members, s.reps = nil, nil
+	s.members, s.reps, s.ready = nil, nil, nil
 	c.updateInflight()
 }
 
@@ -1046,11 +1067,13 @@ func (c *Conn) ensureStripeEncoder(s *stripe) {
 	}
 	clear(src)
 	s.enc = enc
-	for _, p := range s.members {
-		p.b = nil // the encoder holds its own copy now
-		if p.txBuf != nil {
-			c.putTxBuf(p.txBuf)
-			p.txBuf = nil
+	if be, ok := enc.(*blockEncoder); !ok || !be.InPlace() {
+		for _, p := range s.members {
+			p.b = nil // the encoder holds its own copy now
+			if p.txBuf != nil {
+				c.putTxBuf(p.txBuf)
+				p.txBuf = nil
+			}
 		}
 	}
 	c.repaired++
@@ -1060,14 +1083,26 @@ func (c *Conn) ensureStripeEncoder(s *stripe) {
 // type, identifier (seed or rowID), and a fresh coded symbol slice.
 func (c *Conn) stripeRepair(s *stripe) (typ byte, id uint32, sym []byte) {
 	c.ensureStripeEncoder(s)
+	if be, ok := s.enc.(*blockEncoder); ok {
+		if len(s.ready) == 0 {
+			s.ready = be.Repairs(s.nextR, c.stripeDue(s))
+		}
+		rep := s.ready[0]
+		s.ready[0] = fec.Repair{}
+		s.ready = s.ready[1:]
+		s.nextR++
+		return s.profile.frameType(), rep.Seed, rep.Coded
+	}
 	id, sym = s.enc.Repair(s.nextR)
 	s.nextR++
 	return s.profile.frameType(), id, sym
 }
 
 // appendStripeRepair encodes the next repair of s directly into packet buffer b
-// via RepairInto, avoiding an intermediate symbol allocation and copy. On error
-// b is rolled back and s.nextR is not incremented.
+// via RepairInto (for H12) or batched Block.Repairs (for dense), avoiding
+// wasted multi-repair work on single-repair stripes while batching up to
+// fec.Together() repairs when multiple are due. On error b is rolled back and
+// s.nextR is not incremented.
 func (c *Conn) appendStripeRepair(b []byte, s *stripe) ([]byte, byte, bool) {
 	start := len(b)
 	c.ensureStripeEncoder(s)
@@ -1096,9 +1131,22 @@ func (c *Conn) appendStripeRepair(b []byte, s *stripe) ([]byte, byte, bool) {
 	} else {
 		b = b[:off+e]
 	}
-	id, err := s.enc.RepairInto(b[off:off+e], r)
-	if err != nil {
-		return b[:start], 0, false
+	var id uint32
+	if be, ok := s.enc.(*blockEncoder); ok {
+		if len(s.ready) == 0 {
+			s.ready = be.Repairs(r, c.stripeDue(s))
+		}
+		rep := s.ready[0]
+		s.ready[0] = fec.Repair{}
+		s.ready = s.ready[1:]
+		id = rep.Seed
+		copy(b[off:off+e], rep.Coded)
+	} else {
+		var err error
+		id, err = s.enc.RepairInto(b[off:off+e], r)
+		if err != nil {
+			return b[:start], 0, false
+		}
 	}
 	s.nextR++
 	b[idPos] = byte(id >> 24)
@@ -1154,7 +1202,7 @@ drainedReq:
 				s.enc.Release()
 				s.enc = nil
 			}
-			s.members, s.reps = nil, nil
+			s.members, s.reps, s.ready = nil, nil, nil
 		}
 		c.stripes[i] = nil
 	}

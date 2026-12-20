@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // product is the field's product by logarithms: what the table and the
@@ -412,6 +413,130 @@ func TestMixedCoefficientsAreTheLoopsOwn(t *testing.T) {
 	if zeros == 0 {
 		t.Fatal("no coefficient of 1 came up: the replacement of 0 went untried")
 	}
+}
+
+// Every source added into every destination at once gives what the field does,
+// across every kernel (table and SIMD), for every destination grouping (1, 2,
+// 4 and combinations), around every step size, with guard bytes before and
+// after every buffer.
+func TestSumsAddAsTheFieldDoes(t *testing.T) {
+	rng := rand.New(rand.NewSource(12))
+	const guard = 64
+	room := func(n int) (b, all []byte) {
+		all = everyByte(rng, guard+wide(n)+guard+63)
+		off := guard + int(-uintptr(unsafe.Pointer(&all[guard]))&63)
+		return all[off : off+n : off+wide(n)], all
+	}
+	var lengths []int
+	for _, step := range []int{16, 32, 64, 128, 384, 768, 1024, 2048} {
+		lengths = append(lengths, step-1, step, step+1)
+	}
+	lengths = append(lengths, 1, 2, 602, 1454)
+	with(t, func(name string) {
+		for _, n := range lengths {
+			for _, ndst := range []int{1, 2, 3, 4, 5, 7} {
+				nsrc := []int{1, 2, 3, 17}[rng.Intn(4)]
+				srcs := make([][]byte, nsrc)
+				for i := range srcs {
+					srcs[i], _ = room(n)
+				}
+				dsts, alls, coeffs := make([][]byte, ndst), make([][]byte, ndst), make([][]byte, ndst)
+				befores := make([][]byte, ndst)
+				for j := range dsts {
+					dsts[j], alls[j] = room(n)
+					befores[j] = bytes.Clone(alls[j])
+					coeffs[j] = make([]byte, nsrc)
+					rng.Read(coeffs[j])
+				}
+				addSum(dsts, srcs, coeffs)
+				for j := range dsts {
+					start := int(uintptr(unsafe.Pointer(&dsts[j][0])) - uintptr(unsafe.Pointer(&alls[j][0])))
+					for i, got := range alls[j] {
+						want := befores[j][i]
+						switch {
+						case i >= start && i < start+n:
+							for s := range srcs {
+								want ^= product(coeffs[j][s], srcs[s][i-start])
+							}
+						case i >= start+n && i < start+wide(n):
+							continue // room the kernel may use
+						}
+						if got != want {
+							t.Fatalf("%s, %d destinations of %d bytes from %d sources: destination %d, byte %d is %#02x, want %#02x",
+								name, ndst, n, nsrc, j, i-start, got, want)
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
+// Every SIMD kernel with sum adds sources of one length in-place identically
+// to laying them out first: across edge lengths around every vector width and
+// pass boundary, with nil, empty, and other-length sources interspersed,
+// arbitrary unaligned offsets, and guard bytes untouched.
+func TestSumsWhereTheSourcesAre(t *testing.T) {
+	rng := rand.New(rand.NewSource(14))
+	const e = 1500
+	edgeLens := []int{
+		1, 2, 15, 16, 17, 31, 32, 33, 61, 62, 63, 64, 65,
+		125, 126, 127, 128, 129, 190, 382, 383, 384, 385,
+		446, 600, 601, 1022, 1023, 1024, 1086, 1454, e - symLenHdr,
+	}
+	with(t, func(name string) {
+		if best == nil || !best.sum {
+			return
+		}
+		for _, l := range edgeLens {
+			for _, ndst := range []int{1, 2, 3, 4, 5, 7} {
+				have := make([][]byte, 3+rng.Intn(40))
+				for i := range have {
+					switch rng.Intn(6) {
+					case 0: // missing
+					case 1:
+						have[i] = []byte{}
+					case 2:
+						n := 1 + rng.Intn(e-symLenHdr)
+						have[i] = everyByte(rng, n)
+					default:
+						b := everyByte(rng, l+130)
+						off := rng.Intn(65)
+						have[i] = b[off : off+l : off+l]
+					}
+				}
+				n := wide(l + symLenHdr)
+				dsts, rows, want := make([][]byte, ndst), make([][]byte, ndst), make([][]byte, ndst)
+				for j := range dsts {
+					dsts[j] = wideBuf(e)
+					rng.Read(dsts[j][:cap(dsts[j])])
+					want[j] = bytes.Clone(dsts[j][:cap(dsts[j])])
+					rows[j] = make([]byte, len(have))
+					rng.Read(rows[j])
+					for i, src := range have {
+						if len(src) != l {
+							continue
+						}
+						sym := padded([][]byte{src}, l+symLenHdr)[0]
+						for x, v := range sym {
+							want[j][x] ^= product(rows[j][i], v)
+						}
+					}
+				}
+				sumBy(dsts, have, rows, n, l)
+				for j := range dsts {
+					if got := dsts[j][:cap(dsts[j])]; !bytes.Equal(got, want[j]) {
+						x := 0
+						for got[x] == want[j][x] {
+							x++
+						}
+						t.Fatalf("%s, sources of %d bytes, %d destinations: destination %d, byte %d is %#02x, want %#02x",
+							name, l, ndst, j, x, got[x], want[j][x])
+					}
+				}
+			}
+		}
+	})
 }
 
 // A generation coded with one kernel is the generation coded with any other,

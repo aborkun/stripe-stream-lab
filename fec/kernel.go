@@ -23,6 +23,10 @@ type kernel struct {
 	block        int // a power of two
 	block4       int // a power of two
 	block4Batch  int // a power of two
+	sum          bool
+	sumUnit      int   // minimum byte multiple for sumPtr (64 for gfni512, 32 for gfni/avx2, 16 for avx128/ssse3/neon)
+	sumFusedTail bool  // true when sumPtrArch handles tailBack in the same source pass (arm64 NEON/EOR3)
+	sumKind      uint8 // arch-specific dispatch tag for direct //go:noescape calls
 	usable       bool
 	why          string // when not usable: what the processor lacks
 	mulAdd       func(dst, src []byte, c byte)

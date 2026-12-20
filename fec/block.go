@@ -4,24 +4,22 @@ package fec
 
 import "encoding/binary"
 
-// Block is a fixed set of sources laid out for coding, of which repairs are
-// made one at a time, as many as are ever wanted: where an Encoder decides at
-// sealing how many repairs a generation gets, the holder of a Block makes
-// another whenever its receiver turns out to need one.
+// Block is a fixed set of sources, of which repairs are made, as many as are
+// ever wanted: where an Encoder decides at sealing how many repairs a
+// generation gets, the holder of a Block makes another whenever its receiver
+// turns out to need one.
 //
 // A repair of it is what encodeRepair makes of the same sources as generation
 // 0: Rebuild, or a Decoder given the sources that arrived at their indices in
 // generation 0 and the repairs with RepairMeta{K: K(), E: E(), Mixed: true},
 // rebuilds the rest.
 type Block struct {
-	k, e, stride int
-	syms         []byte // k symbols of stride bytes: each source, its length before it, zero-padded to stride
-
-	hasBatch    bool
-	batchBase   int
-	batchSeed   [4]uint32
-	batchCoded  [4][]byte
-	batchCoeffs []byte // reusable 4*k coefficient buffer for fillBatch
+	k, e int
+	syms [][]byte // each source, its length before it, padded with zeros to e bytes
+	// Or, with a SIMD sum kernel and at most four distinct source lengths,
+	// the sources themselves kept in place without copying.
+	src  [][]byte
+	lens []int
 }
 
 // Repair is a repair of a Block as it arrived: the seed of its coefficients
@@ -42,17 +40,42 @@ func Rebuild(have [][]byte, repairs []Repair, e int) map[int][]byte {
 	return rebuild(have, rows, e)
 }
 
-// NewBlock lays the sources out. It keeps no reference to them.
-func NewBlock(src [][]byte) *Block {
-	e := symbolSize(src)
-	stride := rowStride(e)
-	b := &Block{k: len(src), e: e, stride: stride}
-	b.syms = make([]byte, b.k*stride)
+// padded lays sources out as symbols of e bytes, in one allocation of its
+// own (see layOut).
+func padded(src [][]byte, e int) [][]byte {
+	return layOut(wideBuf(len(src)*wide(e)), src, e)
+}
+
+// layOut lays sources out in all, which has room for them, as symbols of e
+// bytes: each source with its length before it, and zeros after. Each begins
+// wide(e) bytes after the one before and has room for whole runs of 64.
+func layOut(all []byte, src [][]byte, e int) [][]byte {
+	stride := wide(e)
+	syms := make([][]byte, len(src))
 	for i, s := range src {
-		sym := b.syms[i*stride : i*stride+e]
+		sym := all[i*stride : i*stride+e : (i+1)*stride]
 		binary.BigEndian.PutUint16(sym, uint16(len(s)))
-		copy(sym[symLenHdr:], s)
+		n := copy(sym[symLenHdr:], s)
+		clear(sym[symLenHdr+n : stride])
+		syms[i] = sym
 	}
+	return syms
+}
+
+// NewBlock lays the sources out, or keeps them in place: callers must not
+// mutate src or its elements while the Block is in use.
+func NewBlock(src [][]byte) *Block {
+	b := &Block{k: len(src), e: symbolSize(src)}
+	if b.k == 0 {
+		return b
+	}
+	if best != nil && best.sum {
+		if lens, rest := lengths(src, b.e); !rest {
+			b.src, b.lens = src, lens
+			return b
+		}
+	}
+	b.syms = padded(src, b.e)
 	return b
 }
 
@@ -62,70 +85,80 @@ func (b *Block) K() int { return b.k }
 // E is the size of a repair symbol: the longest source and its length.
 func (b *Block) E() int { return b.e }
 
+// InPlace reports whether b references the caller's source slices directly
+// without having copied them into an internal buffer.
+func (b *Block) InPlace() bool { return b.syms == nil && b.src != nil }
+
 // Repair makes repair r of the block: the seed of its coefficients, which
 // goes with it, and the symbol. Repairs of different r are different
 // equations (but for a clash of seeds, one in four thousand million).
 func (b *Block) Repair(r int) (seed uint32, coded []byte) {
-	if b.hasBatch && r >= b.batchBase && r < b.batchBase+4 {
-		slot := r - b.batchBase
-		if c := b.batchCoded[slot]; c != nil {
-			b.batchCoded[slot] = nil
-			return b.batchSeed[slot], c
-		}
-		return b.repairOne(r)
-	}
-	if !b.hasBatch || r >= b.batchBase+4 {
-		b.fillBatch(r)
-		c := b.batchCoded[0]
-		b.batchCoded[0] = nil
-		return b.batchSeed[0], c
-	}
-	return b.repairOne(r)
+	rep := b.Repairs(r, 1)[0]
+	return rep.Seed, rep.Coded
 }
 
-func (b *Block) fillBatch(base int) {
-	stride := b.stride
-	slab := make([]byte, 4*stride)
-	d0 := slab[0:stride]
-	d1 := slab[stride : 2*stride]
-	d2 := slab[2*stride : 3*stride]
-	d3 := slab[3*stride : 4*stride]
-
-	s0 := repairSeed(0, base)
-	s1 := repairSeed(0, base+1)
-	s2 := repairSeed(0, base+2)
-	s3 := repairSeed(0, base+3)
-
-	if b.k > 0 && stride > 0 {
-		need := 4 * b.k
-		if len(b.batchCoeffs) < need {
-			b.batchCoeffs = make([]byte, need)
+// Repairs makes repairs r0 to r0+n-1 of the block, as Repair makes each, at
+// once: each source is read once for as many of them as the kernel adds it
+// into together (Together).
+func (b *Block) Repairs(r0, n int) []Repair {
+	if n <= 0 {
+		return nil
+	}
+	reps := make([]Repair, n)
+	if b.e == 0 {
+		for i := range reps {
+			reps[i] = Repair{Seed: repairSeed(0, r0+i), Coded: []byte{}}
 		}
-		coeffs := b.batchCoeffs[:need]
-		fillMixedCoeffs4(s0, s1, s2, s3, b.k, coeffs)
-		addMul4Batch(d0, d1, d2, d3, b.syms, stride, b.k, stride, coeffs)
+		return reps
+	}
+	stride := wide(b.e)
+	all := make([]byte, n*stride+63)
+	base := align64Off(all)
+
+	var dstsStack [4][]byte
+	var csStack [4][]byte
+	var dsts, cs [][]byte
+	if n <= len(dstsStack) {
+		dsts = dstsStack[:n]
+		cs = csStack[:n]
+	} else {
+		dsts = make([][]byte, n)
+		cs = make([][]byte, n)
 	}
 
-	e := b.e
-	b.batchBase = base
-	b.hasBatch = true
-	b.batchSeed = [4]uint32{s0, s1, s2, s3}
-	b.batchCoded = [4][]byte{
-		slab[0:e:e],
-		slab[stride : stride+e : stride+e],
-		slab[2*stride : 2*stride+e : 2*stride+e],
-		slab[3*stride : 3*stride+e : 3*stride+e],
+	cStride := (b.k + 7) &^ 7
+	var cRef *pooledSlab
+	var cAll []byte
+	if b.k > 0 {
+		cRef = getSlab(n * cStride)
+		defer putSlab(cRef)
+		cAll = cRef.buf
 	}
+	for i := range reps {
+		seed := repairSeed(0, r0+i)
+		off := base + i*stride
+		dsts[i] = all[off : off+b.e : off+stride]
+		if b.k > 0 {
+			cs[i] = cAll[i*cStride : i*cStride+b.k]
+			fillCoeffsMixed(seed, cs[i])
+		}
+		reps[i] = Repair{Seed: seed, Coded: all[off : off+b.e : off+b.e]}
+	}
+	if b.syms != nil {
+		addSum(dsts, b.syms, cs)
+	} else {
+		for _, l := range b.lens {
+			sumBy(dsts, b.src, cs, wide(l+symLenHdr), l)
+		}
+	}
+	return reps
 }
 
-func (b *Block) repairOne(r int) (seed uint32, coded []byte) {
-	seed = repairSeed(0, r)
-	g := newMixedCoeffStream(seed)
-	stride := b.stride
-	buf := make([]byte, stride)
-	syms := b.syms
-	for i, off := 0, 0; i < b.k; i, off = i+1, off+stride {
-		addMul(buf, syms[off:off+stride], g.next())
+// Together is how many repairs of a Block are best made at once: four where
+// the active kernel adds a source into four destinations at once, else one.
+func Together() int {
+	if best != nil && best.sum {
+		return 4
 	}
-	return seed, buf[:b.e:b.e]
+	return 1
 }

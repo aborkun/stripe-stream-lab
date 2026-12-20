@@ -50,9 +50,7 @@ func BenchmarkWave3Encode(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				blk := NewBlock(srcs)
-				for r := 0; r < rHalf; r++ {
-					_, _ = blk.Repair(r)
-				}
+				_ = blk.Repairs(0, rHalf)
 			}
 		})
 
@@ -64,9 +62,7 @@ func BenchmarkWave3Encode(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				blk := NewBlock(srcs)
-				for r := 0; r < sc.r; r++ {
-					_, _ = blk.Repair(r)
-				}
+				_ = blk.Repairs(0, sc.r)
 			}
 		})
 

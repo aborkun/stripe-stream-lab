@@ -15,7 +15,10 @@
 // instructions (kernel.go).
 package fec
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"unsafe"
+)
 
 // The field's tables. They are initialised as variables, not in an init
 // function: the tables the kernels use are made from them, and a variable is
@@ -62,6 +65,331 @@ func ginv(a byte) byte { return gfExp[255-int(gfLog[a])] }
 // working rows never hit a scalar tail across AVX-512, AVX2, SSSE3, or NEON.
 func rowStride(e int) int {
 	return (e + 63) &^ 63
+}
+
+// wide is n rounded up to whole runs of 64 bytes.
+func wide(n int) int { return (n + 63) &^ 63 }
+
+// align64Off returns the byte offset in [0, 63] that aligns b to 64 bytes.
+func align64Off(b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	return int(-uintptr(unsafe.Pointer(unsafe.SliceData(b))) & 63)
+}
+
+// wideBuf is n bytes with room for whole runs of 64 after them, the first at
+// an address that is a multiple of 64.
+func wideBuf(n int) []byte {
+	if n == 0 {
+		return []byte{}
+	}
+	b := make([]byte, wide(n)+63)
+	off := align64Off(b)
+	return b[off : off+n : off+wide(n)]
+}
+
+// addSum does dsts[j] ^= coeffs[j][i]*srcs[i] over GF(256) for every
+// destination j and source i: the destinations of one length, the sources at
+// least as long, and all of them with room for whole runs of 64 bytes (laid
+// out by wideBuf and layOut), which a kernel that has sum reads and writes up
+// to. It keeps up to four destinations in registers while every source is
+// read once and added into all of them.
+func addSum(dsts, srcs, coeffs [][]byte) {
+	if len(dsts) == 0 || len(dsts[0]) == 0 || len(srcs) == 0 {
+		return
+	}
+	if k := best; k == nil || !k.sum {
+		for j, d := range dsts {
+			for i, s := range srcs {
+				addMul(d, s[:len(d)], coeffs[j][i])
+			}
+		}
+		return
+	}
+	sumBy(dsts, srcs, coeffs, wide(len(dsts[0])), 0)
+}
+
+// sumBy hands the destinations to the active SIMD kernel four, two, or one at
+// a time, cut to n bytes: the sources laid out when l == 0, else those of
+// length l among them in-place (each taken as the symbol layOut would make of
+// it, and the rest passed over; n is then wide(l+symLenHdr), and the
+// coefficients are of every source).
+func sumBy(dsts, srcs, coeffs [][]byte, n, l int) {
+	kr := best
+	if kr.sumUnit < 64 {
+		sumByPtr(kr, dsts, srcs, coeffs, n, l)
+		return
+	}
+	var group [4][]byte
+	for len(dsts) > 0 {
+		r := 1
+		if len(dsts) >= 4 {
+			r = 4
+		} else if len(dsts) >= 2 {
+			r = 2
+		}
+		for j := 0; j < r; j++ {
+			group[j] = dsts[j][:n]
+		}
+		sumRuns(kr, group[:r], srcs, coeffs[:r], l)
+		dsts, coeffs = dsts[r:], coeffs[r:]
+	}
+}
+
+// sumByPtr implements both laid-out addSum (l == 0) and zero-copy in-place
+// sumBy (l > 0) for pointer-array SIMD kernels (GFNI-256, AVX2, AVX128,
+// SSSE3, NEON, NEON-EOR3).
+//
+// Matching source pointers are filtered ONCE across all destination groups so
+// large multi-repair / multi-missing batches avoid repeating pointer filtering
+// and stack zeroing. For l > 0:
+//   - Header bytes 0..1 are folded by GF(256) linearity (2 table lookups/dst).
+//   - On amd64 (non-fused tail), when l >= 2*unit, the tail uses a full 2*unit
+//     (64B on AVX2/GFNI, 32B on AVX128/SSSE3) 4x2 tile pass so no extra 4x1
+//     remainder pass is executed.
+//   - On arm64 (sumFusedTail), the 16B tail pass executes inside the same
+//     source-pair outer loop with zero nibble-table reloads.
+func sumByPtr(kr *kernel, dsts, srcs, coeffs [][]byte, n, l int) {
+	if len(dsts) == 0 || len(srcs) == 0 {
+		return
+	}
+	var ptrStack [512]*byte
+	var idxStack [512]int32
+	var cStack [4 * 512]byte
+	var ptrs []*byte
+	var idxs []int32
+	var cBuf []byte
+	if len(srcs) <= len(ptrStack) {
+		ptrs = ptrStack[:0]
+		idxs = idxStack[:0]
+		cBuf = cStack[:]
+	} else {
+		ptrs = make([]*byte, 0, len(srcs))
+		idxs = make([]int32, 0, len(srcs))
+		cBuf = make([]byte, 4*len(srcs))
+	}
+
+	if l == 0 {
+		for i, s := range srcs {
+			ptrs = append(ptrs, unsafe.SliceData(s))
+			idxs = append(idxs, int32(i))
+		}
+		cnt := len(ptrs)
+		if cnt == 0 {
+			return
+		}
+		ptrData := unsafe.SliceData(ptrs)
+		cData := unsafe.SliceData(cBuf)
+		for len(dsts) > 0 {
+			r := 1
+			if len(dsts) >= 4 {
+				r = 4
+			} else if len(dsts) >= 2 {
+				r = 2
+			}
+			switch r {
+			case 1:
+				c0 := coeffs[0]
+				for m := 0; m < cnt; m++ {
+					cBuf[m] = c0[m]
+				}
+				sumPtrArch(kr, 1, unsafe.SliceData(dsts[0]), nil, nil, nil,
+					ptrData, cnt, n, cData, nil, 0)
+			case 2:
+				c0, c1 := coeffs[0], coeffs[1]
+				for m := 0; m < cnt; m++ {
+					cBuf[2*m] = c0[m]
+					cBuf[2*m+1] = c1[m]
+				}
+				sumPtrArch(kr, 2, unsafe.SliceData(dsts[0]), unsafe.SliceData(dsts[1]), nil, nil,
+					ptrData, cnt, n, cData, nil, 0)
+			default:
+				c0, c1, c2, c3 := coeffs[0], coeffs[1], coeffs[2], coeffs[3]
+				for m := 0; m < cnt; m++ {
+					off := 4 * m
+					cBuf[off] = c0[m]
+					cBuf[off+1] = c1[m]
+					cBuf[off+2] = c2[m]
+					cBuf[off+3] = c3[m]
+				}
+				sumPtrArch(kr, 4,
+					unsafe.SliceData(dsts[0]), unsafe.SliceData(dsts[1]),
+					unsafe.SliceData(dsts[2]), unsafe.SliceData(dsts[3]),
+					ptrData, cnt, n, cData, nil, 0)
+			}
+			dsts, coeffs = dsts[r:], coeffs[r:]
+		}
+		return
+	}
+
+	// l > 0: filter matching sources ONCE for all destinations.
+	for i, s := range srcs {
+		if len(s) == l {
+			ptrs = append(ptrs, unsafe.SliceData(s))
+			idxs = append(idxs, int32(i))
+		}
+	}
+	cnt := len(ptrs)
+	if cnt == 0 {
+		return
+	}
+
+	hi, lo := byte(l>>8), byte(l)
+	unit := kr.sumUnit
+	if l < unit {
+		for j, dFull := range dsts {
+			cj := coeffs[j]
+			var cx byte
+			for m := 0; m < cnt; m++ {
+				cx ^= cj[idxs[m]]
+			}
+			if cx != 0 {
+				dFull[0] ^= gfMul[cx][hi]
+				dFull[1] ^= gfMul[cx][lo]
+			}
+			d := dFull[symLenHdr : symLenHdr+l]
+			for m := 0; m < cnt; m++ {
+				idx := idxs[m]
+				addMul(d, srcs[idx], cj[idx])
+			}
+		}
+		return
+	}
+
+	// Choose aligned body + tail geometry.
+	// On fused-tail kernels (arm64 NEON/EOR3), tailUnit = unit (16) and the
+	// overlapping 16B tail runs inside the same source pass (zero table reload).
+	// On amd64 pointer kernels, prefer a full 2*unit (64B on AVX2/GFNI, 32B on
+	// AVX128/SSSE3) tile when l >= 2*unit so l=618 / l=1238 run zero 4x1 passes.
+	tailUnit := unit
+	if !kr.sumFusedTail && l >= 2*unit {
+		tailUnit = 2 * unit
+	}
+	aligned := l &^ (tailUnit - 1)
+	rem := l - aligned
+
+	var tailPtrStack [512]*byte
+	var tailPtrData **byte
+	tailBack := 0
+	if rem > 0 {
+		if kr.sumFusedTail {
+			tailBack = unit - rem
+		} else {
+			var tailPtrs []*byte
+			if cnt <= len(tailPtrStack) {
+				tailPtrs = tailPtrStack[:cnt]
+			} else {
+				tailPtrs = make([]*byte, cnt)
+			}
+			tailOff := l - tailUnit
+			for m := 0; m < cnt; m++ {
+				tailPtrs[m] = (*byte)(unsafe.Add(unsafe.Pointer(ptrs[m]), tailOff))
+			}
+			tailPtrData = unsafe.SliceData(tailPtrs)
+		}
+	}
+
+	ptrData := unsafe.SliceData(ptrs)
+	cData := unsafe.SliceData(cBuf)
+	for len(dsts) > 0 {
+		r := 1
+		if len(dsts) >= 4 {
+			r = 4
+		} else if len(dsts) >= 2 {
+			r = 2
+		}
+		var hdrXor [4]byte
+		switch r {
+		case 1:
+			c0 := coeffs[0]
+			var h0 byte
+			for m := 0; m < cnt; m++ {
+				v0 := c0[idxs[m]]
+				h0 ^= v0
+				cBuf[m] = v0
+			}
+			hdrXor[0] = h0
+		case 2:
+			c0, c1 := coeffs[0], coeffs[1]
+			var h0, h1 byte
+			for m := 0; m < cnt; m++ {
+				idx := idxs[m]
+				v0, v1 := c0[idx], c1[idx]
+				h0 ^= v0
+				h1 ^= v1
+				cBuf[2*m] = v0
+				cBuf[2*m+1] = v1
+			}
+			hdrXor[0], hdrXor[1] = h0, h1
+		default:
+			c0, c1, c2, c3 := coeffs[0], coeffs[1], coeffs[2], coeffs[3]
+			var h0, h1, h2, h3 byte
+			for m := 0; m < cnt; m++ {
+				idx := idxs[m]
+				v0, v1, v2, v3 := c0[idx], c1[idx], c2[idx], c3[idx]
+				h0 ^= v0
+				h1 ^= v1
+				h2 ^= v2
+				h3 ^= v3
+				off := 4 * m
+				cBuf[off] = v0
+				cBuf[off+1] = v1
+				cBuf[off+2] = v2
+				cBuf[off+3] = v3
+			}
+			hdrXor[0], hdrXor[1], hdrXor[2], hdrXor[3] = h0, h1, h2, h3
+		}
+		for j := 0; j < r; j++ {
+			if cx := hdrXor[j]; cx != 0 {
+				dsts[j][0] ^= gfMul[cx][hi]
+				dsts[j][1] ^= gfMul[cx][lo]
+			}
+		}
+
+		var d0, d1, d2, d3 *byte
+		d0 = &dsts[0][symLenHdr]
+		if r >= 2 {
+			d1 = &dsts[1][symLenHdr]
+		}
+		if r == 4 {
+			d2 = &dsts[2][symLenHdr]
+			d3 = &dsts[3][symLenHdr]
+		}
+
+		if kr.sumFusedTail {
+			var acc [4][16]byte
+			var tailPtr *byte
+			if rem > 0 {
+				tailPtr = &acc[0][0]
+			}
+			sumPtrArch(kr, r, d0, d1, d2, d3, ptrData, cnt, aligned, cData, tailPtr, tailBack)
+			if rem > 0 {
+				for j := 0; j < r; j++ {
+					d := dsts[j][symLenHdr+aligned : symLenHdr+l]
+					a := acc[j][16-rem : 16]
+					for x := 0; x < rem; x++ {
+						d[x] ^= a[x]
+					}
+				}
+			}
+		} else {
+			sumPtrArch(kr, r, d0, d1, d2, d3, ptrData, cnt, aligned, cData, nil, 0)
+			if rem > 0 {
+				var acc [4][64]byte
+				sumPtrArch(kr, r, &acc[0][0], &acc[1][0], &acc[2][0], &acc[3][0],
+					tailPtrData, cnt, tailUnit, cData, nil, 0)
+				for j := 0; j < r; j++ {
+					d := dsts[j][symLenHdr+aligned : symLenHdr+l]
+					a := acc[j][tailUnit-rem : tailUnit]
+					for x := 0; x < rem; x++ {
+						d[x] ^= a[x]
+					}
+				}
+			}
+		}
+		dsts, coeffs = dsts[r:], coeffs[r:]
+	}
 }
 
 // addMul does dst[i] ^= src[i]*c over GF(256), element-wise. dst and src must be
