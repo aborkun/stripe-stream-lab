@@ -117,7 +117,7 @@ const (
 	// end keeps the last packets of a burst until it hears they are done
 	// with, which on a connection that then falls idle would be never.
 	markDelay   = time.Second
-	maxRecvSpan = 1 << 18 // packet numbers above the watermark a receiver keeps track of
+	maxRecvSpan = 1 << 20 // packet numbers above the watermark a receiver keeps track of
 	maxRecvSets = 1 << 12 // stripes it holds repairs of at once
 )
 

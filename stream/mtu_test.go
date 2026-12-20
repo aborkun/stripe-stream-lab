@@ -125,7 +125,8 @@ func TestReportOnlyByteBoundedTruncation(t *testing.T) {
 			},
 		})
 		now := time.Now()
-		for i := 0; i < maxStripesNamed; i++ {
+		const testStripes = 128
+		for i := 0; i < testStripes; i++ {
 			first := uint64(1 + i*500)
 			set := c.setOf(first)
 			set.got = 100
@@ -153,7 +154,7 @@ func TestReportOnlyByteBoundedTruncation(t *testing.T) {
 			if !tl.more {
 				t.Fatalf("mtu=%d: expected t.more=true for truncated 128-stripe report (stripes=%d)", mtu, len(tl.stripes))
 			}
-			if len(tl.stripes) == 0 || len(tl.stripes) >= maxStripesNamed {
+			if len(tl.stripes) == 0 || len(tl.stripes) >= testStripes {
 				t.Fatalf("mtu=%d: unexpected truncated stripe count %d", mtu, len(tl.stripes))
 			}
 		} else if tl.more {

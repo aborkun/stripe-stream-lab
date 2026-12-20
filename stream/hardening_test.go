@@ -855,3 +855,88 @@ func TestAsyncWorkerCleanShutdownAndValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestOutOfSpanRescueRepairUnblocksBase(t *testing.T) {
+	var emitted [][]byte
+	cl := newConn(Config{
+		Client:    true,
+		MaxPacket: func() int { return 1200 },
+		FECMode:   FECFull,
+		Send: func(p []byte) error {
+			emitted = append(emitted, append([]byte(nil), p...))
+			return nil
+		},
+	})
+	sv := newConn(Config{
+		Client:    false,
+		MaxPacket: func() int { return 1200 },
+		Send:      func(p []byte) error { return nil },
+	})
+
+	st, err := cl.Open("rescue")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	payload := make([]byte, 2000)
+	for i := range payload {
+		payload[i] = byte(i*31 + 7)
+	}
+	if _, err := st.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	now := time.Now()
+	for len(emitted) < 2 {
+		ok, _ := cl.sendPacket(now, 1200, true)
+		if !ok {
+			t.Fatalf("expected 2 data packets, got %d", len(emitted))
+		}
+	}
+	// Close the 2-packet stripe and generate one F=1 full-packet repair.
+	cl.stripeClose(cl.stripes[0], now, 0)
+	cl.stripes[0].poke = 1
+	cl.stripeQueue(cl.stripes[0])
+	if ok, _ := cl.sendPacket(now, 1200, true); !ok || len(emitted) < 3 {
+		t.Fatalf("expected repair packet, got %d emitted", len(emitted))
+	}
+
+	// Deliver only packet 2 (idx=1) of stripe 1 so packet 1 (idx=0) is missing
+	// and pins sv.store.base at 1.
+	sv.onPacket(emitted[1], now)
+	set, ok := sv.findSet(1)
+	if !ok || sv.sets[set].whole {
+		t.Fatalf("expected incomplete stripe 1 on receiver (ok=%v)", ok)
+	}
+	sv.ackNow = false
+
+	// Rewrite the repair packet's packet number to sit beyond maxRecvSpan above
+	// base (simulating a high-BDP sender whose pn outran base+maxRecvSpan before
+	// sending rescue repairs for the pinned oldest stripe).
+	_, _, frames, err := parsePacket(emitted[2])
+	if err != nil {
+		t.Fatalf("parse repair: %v", err)
+	}
+	var repFrame *frame
+	for i := range frames {
+		if frames[i].typ == fRepairFull || frames[i].typ == fRepair || frames[i].typ == fRepairH12 {
+			repFrame = &frames[i]
+			break
+		}
+	}
+	if repFrame == nil {
+		t.Fatalf("no repair frame found in %+v", frames)
+	}
+	farPN := uint64(1) + maxRecvSpan + 100
+	rescuePkt := putUv(putUv(nil, farPN), farPN-1) // pn=farPN, below=farPN-1 => watermark=1
+	rescuePkt = appendRepairFrame(rescuePkt, repFrame.typ, repFrame.off, repFrame.max, int(repFrame.id), repFrame.seed, repFrame.data)
+
+	sv.onPacket(rescuePkt, now)
+
+	idx, ok := sv.findSet(1)
+	if !ok || !sv.sets[idx].whole {
+		t.Fatalf("out-of-span rescue repair failed to rebuild pinned stripe 1 (ok=%v)", ok)
+	}
+	if !sv.ackNow {
+		t.Fatal("expected sv.ackNow=true after out-of-span rescue repair")
+	}
+}
+

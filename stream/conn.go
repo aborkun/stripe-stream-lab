@@ -155,7 +155,7 @@ var (
 
 const (
 	ackEvery      = 8 // acknowledge at once after this many packets that ask for one
-	inQueue       = 4096
+	inQueue       = 16384
 	maxPTOProbes  = 2
 	resetStopped  = 4         // reset code: data for a stream closed here
 	maxShortBurst = 256 << 10 // a burst after a pause this short goes out within a quarter round trip
@@ -848,6 +848,15 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 			keep = ownPart(p) // as its stripe has it
 		}
 		if !c.store.put(pn, keep, of, index, true) {
+			// If pn exceeds maxRecvSpan while an older stripe pins base, still
+			// accept repair frames targeting an already-tracked stripe so rescue
+			// repairs cannot be deadlocked by the span they unblock.
+			if !isMember && repair != nil {
+				if _, ok := c.findSet(repair.off); ok {
+					c.onRepair(repair, now, false)
+					c.ackNow = true
+				}
+			}
 			return
 		}
 		if isMember {
