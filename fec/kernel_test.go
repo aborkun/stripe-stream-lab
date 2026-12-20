@@ -130,38 +130,6 @@ func TestEveryKernelMultipliesAsTheFieldDoes(t *testing.T) {
 				}
 			}
 		}
-		if k.mulAdd4 != nil {
-			lengths4 := []int{k.block4, 2 * k.block4, 3 * k.block4, 10 * k.block4}
-			for c := 0; c < 256; c++ {
-				coeffs := [4]byte{byte(c), byte((c * 73) & 0xff), byte((c*137 + 19) & 0xff), byte(255 - c)}
-				for _, n := range lengths4 {
-					for _, off := range []int{0, 1, 7} {
-						src := everyByte(rng, guard+off+n+guard)
-						lo, hi := guard+off, guard+off+n
-						var before [4][]byte
-						var dst [4][]byte
-						for j := range dst {
-							before[j] = everyByte(rng, len(src))
-							dst[j] = bytes.Clone(before[j])
-						}
-						k.mulAdd4(dst[0][lo:hi], dst[1][lo:hi], dst[2][lo:hi], dst[3][lo:hi], src[lo:hi],
-							coeffs[0], coeffs[1], coeffs[2], coeffs[3])
-						for j := range dst {
-							for i := range dst[j] {
-								want := before[j][i]
-								if i >= lo && i < hi {
-									want ^= product(coeffs[j], src[i])
-								}
-								if dst[j][i] != want {
-									t.Fatalf("%s mulAdd4 lane %d, coeff %d, %d bytes at offset %d: byte %d is %#02x, want %#02x",
-										k.name, j, coeffs[j], n, off, i-lo, dst[j][i], want)
-								}
-							}
-						}
-					}
-				}
-			}
-		}
 		if k.mulAdd4Batch != nil {
 			lengthsB := []int{k.block4Batch, 2 * k.block4Batch, 3 * k.block4Batch, 10 * k.block4Batch}
 			for _, ks := range []int{1, 2, 7, 19, 256} {
@@ -271,27 +239,6 @@ func TestAddMulAndScaleAtEveryLength(t *testing.T) {
 			}
 		}
 		for n := 0; n <= 140; n++ {
-			src := everyByte(rng, n)
-			var dst, want [4][]byte
-			coeffs := [4]byte{byte(n), byte((n*37 + 1) & 0xff), byte((n*91 + 7) & 0xff), byte(255 - n)}
-			if n == 0 || n == 64 {
-				coeffs = [4]byte{0, 0, 0, 0}
-			}
-			for j := range dst {
-				dst[j] = everyByte(rng, n)
-				want[j] = make([]byte, n)
-				for i := range want[j] {
-					want[j][i] = dst[j][i] ^ product(coeffs[j], src[i])
-				}
-			}
-			addMul4(dst[0], dst[1], dst[2], dst[3], src, coeffs[0], coeffs[1], coeffs[2], coeffs[3])
-			for j := range dst {
-				if !bytes.Equal(dst[j], want[j]) {
-					t.Fatalf("%s: addMul4 lane %d by %d over %d bytes differs from the field", name, j, coeffs[j], n)
-				}
-			}
-		}
-		for n := 0; n <= 140; n++ {
 			const ks = 9
 			stride := n + 17
 			srcSlab := everyByte(rng, ks*stride)
@@ -311,48 +258,6 @@ func TestAddMulAndScaleAtEveryLength(t *testing.T) {
 			}
 		}
 	})
-}
-
-func TestCoeffStreamsMatchSliceGenerators(t *testing.T) {
-	rng := rand.New(rand.NewSource(99))
-	for trial := 0; trial < 100; trial++ {
-		seed := rng.Uint32()
-		n := rng.Intn(600)
-		wantX := genCoeffs(seed, n)
-		gx := newXorshiftCoeffStream(seed)
-		for i := 0; i < n; i++ {
-			if got := gx.next(); got != wantX[i] {
-				t.Fatalf("xorshift seed %#x idx %d: got %#02x, want %#02x", seed, i, got, wantX[i])
-			}
-		}
-		wantM := genCoeffsMixed(seed, n)
-		gm := newMixedCoeffStream(seed)
-		for i := 0; i < n; i++ {
-			if got := gm.next(); got != wantM[i] {
-				t.Fatalf("mixed seed %#x idx %d: got %#02x, want %#02x", seed, i, got, wantM[i])
-			}
-		}
-		s0, s1, s2, s3 := seed, rng.Uint32(), rng.Uint32(), rng.Uint32()
-		buf := make([]byte, 4*n)
-		fillXorshiftCoeffs4(s0, s1, s2, s3, n, buf)
-		wx := [4][]byte{genCoeffs(s0, n), genCoeffs(s1, n), genCoeffs(s2, n), genCoeffs(s3, n)}
-		for i := 0; i < n; i++ {
-			for j := 0; j < 4; j++ {
-				if buf[4*i+j] != wx[j][i] {
-					t.Fatalf("fillXorshiftCoeffs4 n=%d i=%d j=%d: got %#02x, want %#02x", n, i, j, buf[4*i+j], wx[j][i])
-				}
-			}
-		}
-		fillMixedCoeffs4(s0, s1, s2, s3, n, buf)
-		wm := [4][]byte{genCoeffsMixed(s0, n), genCoeffsMixed(s1, n), genCoeffsMixed(s2, n), genCoeffsMixed(s3, n)}
-		for i := 0; i < n; i++ {
-			for j := 0; j < 4; j++ {
-				if buf[4*i+j] != wm[j][i] {
-					t.Fatalf("fillMixedCoeffs4 n=%d i=%d j=%d: got %#02x, want %#02x", n, i, j, buf[4*i+j], wm[j][i])
-				}
-			}
-		}
-	}
 }
 
 // The coefficients of a seed are what the plain loop makes of it, byte for
@@ -379,7 +284,6 @@ func TestMixedCoefficientsAreTheLoopsOwn(t *testing.T) {
 	}
 	zeros := 0
 	var fillBuf [600]byte
-	var quadBuf [4 * 600]byte
 	for seed := uint32(0); seed < 20000; seed++ {
 		n := int(seed%600) + 1
 		want := loop(seed, n)
@@ -389,24 +293,6 @@ func TestMixedCoefficientsAreTheLoopsOwn(t *testing.T) {
 		fillCoeffsMixed(seed, fillBuf[:n])
 		if !bytes.Equal(fillBuf[:n], want) {
 			t.Fatalf("fillCoeffsMixed seed %d, n=%d mismatch", seed, n)
-		}
-		g := newMixedCoeffStream(seed)
-		for i := 0; i < n; i++ {
-			if c := g.next(); c != want[i] {
-				t.Fatalf("mixedCoeffStream seed %d, n=%d idx %d: got %#02x, want %#02x", seed, n, i, c, want[i])
-			}
-		}
-		if seed%4 == 0 {
-			w0 := want
-			w1 := loop(seed+1, n)
-			w2 := loop(seed+2, n)
-			w3 := loop(seed+3, n)
-			fillMixedCoeffs4(seed, seed+1, seed+2, seed+3, n, quadBuf[:4*n])
-			for i := 0; i < n; i++ {
-				if quadBuf[4*i] != w0[i] || quadBuf[4*i+1] != w1[i] || quadBuf[4*i+2] != w2[i] || quadBuf[4*i+3] != w3[i] {
-					t.Fatalf("fillMixedCoeffs4 seed %d n=%d idx %d mismatch", seed, n, i)
-				}
-			}
 		}
 		zeros += bytes.Count(want, []byte{1})
 	}

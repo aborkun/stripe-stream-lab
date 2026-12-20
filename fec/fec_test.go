@@ -271,3 +271,79 @@ func TestExactlyEnoughRepairsDecode(t *testing.T) {
 		}
 	}
 }
+
+func TestEncoderReuseAcrossGenerations(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261220))
+	for _, mixed := range []bool{false, true} {
+		enc := NewEncoder()
+		enc.Mixed = mixed
+		// Exercise shrinking, growing, odd-length, and single-repair generations
+		// on a reused Encoder, verifying capacity isolation and exact recovery.
+		gens := []struct {
+			k, maxLen, r int
+		}{
+			{16, 1201, 5},
+			{8, 17, 1},
+			{32, 601, 12},
+			{5, 1, 2},
+			{40, 1400, 19},
+			{12, 63, 3},
+		}
+		type savedGen struct {
+			srcs  [][]byte
+			metas []RepairMeta
+			coded [][]byte
+		}
+		var history []savedGen
+		for gIdx, g := range gens {
+			srcs := make([][]byte, g.k)
+			for i := range srcs {
+				srcs[i] = make([]byte, 1+rng.Intn(g.maxLen))
+				rng.Read(srcs[i])
+				enc.AddSource(srcs[i])
+			}
+			metas, coded := enc.Seal(g.r)
+			if len(metas) != g.r || len(coded) != g.r {
+				t.Fatalf("mixed=%v gen %d: got %d/%d repairs, want %d", mixed, gIdx, len(metas), len(coded), g.r)
+			}
+			for i, c := range coded {
+				if cap(c) != len(c) {
+					t.Fatalf("mixed=%v gen %d repair %d: cap=%d != len=%d (not isolated)", mixed, gIdx, i, cap(c), len(c))
+				}
+			}
+			// Appending to coded[0] must not corrupt coded[1].
+			if len(coded) > 1 {
+				snap := bytes.Clone(coded[1])
+				_ = append(coded[0], 0xDE, 0xAD, 0xBE, 0xEF)
+				if !bytes.Equal(coded[1], snap) {
+					t.Fatalf("mixed=%v gen %d: append to coded[0] corrupted coded[1]", mixed, gIdx)
+				}
+			}
+			history = append(history, savedGen{srcs: srcs, metas: metas, coded: coded})
+		}
+		// Decode every earlier generation AFTER later generations reused enc.curSlab.
+		for gIdx, h := range history {
+			dec := NewDecoder(0)
+			lost := min(len(h.metas), len(h.srcs))
+			if lost > 2 {
+				lost = 2
+			}
+			got := make(map[int][]byte)
+			for i := lost; i < len(h.srcs); i++ {
+				for _, r := range dec.AddSource(h.metas[0].Gen, i, h.srcs[i]) {
+					got[r.Idx] = r.Payload
+				}
+			}
+			for r := range h.metas {
+				for _, rec := range dec.AddRepair(h.metas[r], h.coded[r]) {
+					got[rec.Idx] = rec.Payload
+				}
+			}
+			for i, s := range h.srcs {
+				if !bytes.Equal(got[i], s) {
+					t.Fatalf("mixed=%v gen %d: source %d not recovered after reuse", mixed, gIdx, i)
+				}
+			}
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 // symLenHdr is the per-symbol length prefix used inside the coded representation
@@ -61,10 +62,11 @@ type Encoder struct {
 	gen             uint32
 	curSlab         []byte // contiguous length-prefixed sources padded to curStride
 	curStride       int    // 64B-aligned stride per source in curSlab
-	curCount        int    // number of sources currently in curSlab
-	curMaxLen       int    // max (symLenHdr + len(payload)) in the open generation
-	curPayloadBytes int    // sum of len(payload) in the open generation
-	coeffs          []byte // reusable 4*k coefficient buffer for encodeRepairs
+	curCount        int      // number of sources currently in curSlab
+	curMaxLen       int      // max (symLenHdr + len(payload)) in the open generation
+	curPayloadBytes int      // sum of len(payload) in the open generation
+	coeffs          []byte   // reusable coefficient slab for encodeRepairs
+	srcs            [][]byte // reusable source row view for encodeRepairs (cleared after each call)
 
 	keepGens, keepBytes int           // retention bounds; keepGens 0 turns retention off
 	keepAge             time.Duration // and how long a sealed generation stays of use (0: no limit)
@@ -307,69 +309,106 @@ func repairSeed(gen uint32, r int) uint32 {
 
 // encodeRepairs builds n repairs starting at repair index firstR for a
 // generation whose k sources are laid out contiguously in srcSlab at stride
-// srcStride (length-prefixed and zero-padded). Groups of four run in a single
-// register-blocked addMul4Batch call.
+// srcStride (length-prefixed and zero-padded). All repairs run through addSum,
+// sharing source reads across up to four destinations per SIMD pass.
 func (e *Encoder) encodeRepairs(gen uint32, firstR, n int, srcSlab []byte, srcStride, k, E int, mixed bool) ([]RepairMeta, [][]byte) {
-	rowBytes := rowStride(E)
+	rowBytes := wide(E)
 	metas := make([]RepairMeta, n)
 	coded := make([][]byte, n)
-	slab := make([]byte, n*rowBytes)
+	slab := make([]byte, n*rowBytes+63)
+	base := align64Off(slab)
 
-	var coeffs []byte
-	if n >= 4 {
-		need := 4 * k
-		if cap(e.coeffs) < need {
-			e.coeffs = make([]byte, need)
-		}
-		coeffs = e.coeffs[:need]
+	var dstsStack [32][]byte
+	var csStack [32][]byte
+	var dsts, cs [][]byte
+	if n <= len(dstsStack) {
+		dsts = dstsStack[:n]
+		cs = csStack[:n]
+	} else {
+		dsts = make([][]byte, n)
+		cs = make([][]byte, n)
 	}
 
-	r := 0
-	for ; r+4 <= n; r += 4 {
-		s0 := repairSeed(gen, firstR+r)
-		s1 := repairSeed(gen, firstR+r+1)
-		s2 := repairSeed(gen, firstR+r+2)
-		s3 := repairSeed(gen, firstR+r+3)
-		metas[r] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: s0, Mixed: mixed}
-		metas[r+1] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: s1, Mixed: mixed}
-		metas[r+2] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: s2, Mixed: mixed}
-		metas[r+3] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: s3, Mixed: mixed}
-
-		if mixed {
-			fillMixedCoeffs4(s0, s1, s2, s3, k, coeffs)
-		} else {
-			fillXorshiftCoeffs4(s0, s1, s2, s3, k, coeffs)
+	var srcsStack [64][]byte
+	var srcs [][]byte
+	if k <= len(srcsStack) {
+		srcs = srcsStack[:k]
+	} else {
+		if cap(e.srcs) < k {
+			e.srcs = make([][]byte, k)
 		}
-
-		base := r * rowBytes
-		d0 := slab[base : base+rowBytes]
-		d1 := slab[base+rowBytes : base+2*rowBytes]
-		d2 := slab[base+2*rowBytes : base+3*rowBytes]
-		d3 := slab[base+3*rowBytes : base+4*rowBytes]
-		addMul4Batch(d0, d1, d2, d3, srcSlab, srcStride, k, rowBytes, coeffs)
-
-		coded[r] = slab[base : base+E : base+E]
-		coded[r+1] = slab[base+rowBytes : base+rowBytes+E : base+rowBytes+E]
-		coded[r+2] = slab[base+2*rowBytes : base+2*rowBytes+E : base+2*rowBytes+E]
-		coded[r+3] = slab[base+3*rowBytes : base+3*rowBytes+E : base+3*rowBytes+E]
+		srcs = e.srcs[:k]
 	}
-	for ; r < n; r++ {
+	for i, off := 0, 0; i < k; i, off = i+1, off+srcStride {
+		srcs[i] = srcSlab[off : off+E : off+rowBytes]
+	}
+
+	cStride := (k + 7) &^ 7
+	needCoeffs := n * cStride
+	if cap(e.coeffs) < needCoeffs {
+		e.coeffs = make([]byte, needCoeffs)
+	}
+	cAll := e.coeffs[:needCoeffs]
+
+	for r := 0; r < n; r++ {
 		seed := repairSeed(gen, firstR+r)
 		metas[r] = RepairMeta{Gen: gen, K: uint16(k), E: uint16(E), Seed: seed, Mixed: mixed}
-		base := r * rowBytes
-		d := slab[base : base+rowBytes]
-		if mixed {
-			g := newMixedCoeffStream(seed)
-			for i, off := 0, 0; i < k; i, off = i+1, off+srcStride {
-				addMul(d, srcSlab[off:off+rowBytes], g.next())
-			}
-		} else {
-			g := newXorshiftCoeffStream(seed)
-			for i, off := 0, 0; i < k; i, off = i+1, off+srcStride {
-				addMul(d, srcSlab[off:off+rowBytes], g.next())
+		off := base + r*rowBytes
+		dsts[r] = slab[off : off+E : off+rowBytes]
+		cs[r] = cAll[r*cStride : r*cStride+k]
+		coded[r] = slab[off : off+E : off+E]
+	}
+	if mixed {
+		for r := 0; r < n; r++ {
+			fillCoeffsMixed(metas[r].Seed, cs[r])
+		}
+	} else {
+		// Advance 4 independent xorshift chains in parallel to hide the 3-op
+		// serial dependency latency while writing directly to row-major cs[r].
+		r := 0
+		for ; r+4 <= n; r += 4 {
+			a0 := uint64(metas[r].Seed)<<1 | 1
+			a1 := uint64(metas[r+1].Seed)<<1 | 1
+			a2 := uint64(metas[r+2].Seed)<<1 | 1
+			a3 := uint64(metas[r+3].Seed)<<1 | 1
+			o0, o1, o2, o3 := cs[r], cs[r+1], cs[r+2], cs[r+3]
+			for i := 0; i < k; i++ {
+				a0 ^= a0 << 13
+				a0 ^= a0 >> 7
+				a0 ^= a0 << 17
+				a1 ^= a1 << 13
+				a1 ^= a1 >> 7
+				a1 ^= a1 << 17
+				a2 ^= a2 << 13
+				a2 ^= a2 >> 7
+				a2 ^= a2 << 17
+				a3 ^= a3 << 13
+				a3 ^= a3 >> 7
+				a3 ^= a3 << 17
+				c0, c1, c2, c3 := byte(a0), byte(a1), byte(a2), byte(a3)
+				if c0 == 0 {
+					c0 = 1
+				}
+				if c1 == 0 {
+					c1 = 1
+				}
+				if c2 == 0 {
+					c2 = 1
+				}
+				if c3 == 0 {
+					c3 = 1
+				}
+				o0[i], o1[i], o2[i], o3[i] = c0, c1, c2, c3
 			}
 		}
-		coded[r] = slab[base : base+E : base+E]
+		for ; r < n; r++ {
+			fillCoeffs(metas[r].Seed, cs[r])
+		}
+	}
+
+	addSum(dsts, srcs, cs)
+	if k > len(srcsStack) {
+		clear(srcs)
 	}
 	return metas, coded
 }
@@ -971,9 +1010,12 @@ func (rg *retiredGen) take(idx int) bool {
 // (each row of length >= 2*m, zero-padded to 2*m+64) and returns w[i][m:2*m],
 // or nil if a is singular.
 func invertInto(w [][]byte, m int) [][]byte {
+	kr := best
 	luAlign := 1
-	if kr := best; kr != nil && kr.block4 > 1 {
-		luAlign = kr.block4
+	if kr != nil && kr.sum {
+		luAlign = kr.sumUnit
+	} else if kr != nil && kr.block > 1 {
+		luAlign = kr.block
 	}
 	for col := 0; col < m; col++ {
 		sel := col
@@ -989,26 +1031,48 @@ func invertInto(w [][]byte, m int) [][]byte {
 		rem := 2*m - 1 - col
 		remPad := (rem + luAlign - 1) &^ (luAlign - 1)
 		pivTail := w[col][col+1 : col+1+remPad]
-		var rows [4][]byte
-		var cf [4]byte
-		cnt := 0
-		for i := 0; i < m; i++ {
-			if i == col {
-				continue
-			}
-			if f := w[i][col]; f != 0 {
-				w[i][col] = 0
-				rows[cnt] = w[i][col+1 : col+1+remPad]
-				cf[cnt] = f
-				cnt++
-				if cnt == 4 {
-					addMul4(rows[0], rows[1], rows[2], rows[3], pivTail, cf[0], cf[1], cf[2], cf[3])
-					cnt = 0
+		if kr != nil && kr.sum && remPad > 0 {
+			var rows [4][]byte
+			var cf [4]byte
+			cnt := 0
+			pivPtr := unsafe.SliceData(pivTail)
+			for i := 0; i < m; i++ {
+				if i == col {
+					continue
+				}
+				if f := w[i][col]; f != 0 {
+					w[i][col] = 0
+					rows[cnt] = w[i][col+1 : col+1+remPad]
+					cf[cnt] = f
+					cnt++
+					if cnt == 4 {
+						if kr.sumUnit < 64 {
+							sumPtrArch(kr, 4,
+								unsafe.SliceData(rows[0]), unsafe.SliceData(rows[1]),
+								unsafe.SliceData(rows[2]), unsafe.SliceData(rows[3]),
+								&pivPtr, 1, remPad, &cf[0], nil, 0)
+						} else {
+							srcs1 := [1][]byte{pivTail}
+							cs4 := [4][]byte{cf[0:1], cf[1:2], cf[2:3], cf[3:4]}
+							sumRuns(kr, rows[:], srcs1[:], cs4[:], 0)
+						}
+						cnt = 0
+					}
 				}
 			}
-		}
-		for t := 0; t < cnt; t++ {
-			addMul(rows[t], pivTail, cf[t])
+			for t := 0; t < cnt; t++ {
+				addMul(rows[t], pivTail, cf[t])
+			}
+		} else {
+			for i := 0; i < m; i++ {
+				if i == col {
+					continue
+				}
+				if f := w[i][col]; f != 0 {
+					w[i][col] = 0
+					addMul(w[i][col+1:col+1+remPad], pivTail, f)
+				}
+			}
 		}
 	}
 	for i := range w {

@@ -12,8 +12,6 @@ package fec
 // mulAdd and mul take slices of equal length, a multiple of block and not
 // empty (a kernel whose block is 1 takes any length). mulAdd does
 // dst[i] ^= c*src[i]; mul does dst[i] = c*src[i], and dst may be src.
-// mulAdd4 takes five slices of equal length, a multiple of block4 and not
-// empty, and computes d0..d3[i] ^= c0..c3*src[i] in a single pass over src.
 // mulAdd4Batch computes d0..d3[0:rowBytes] ^= sum_{i=0..k-1} coeffs[i*4+j] *
 // srcBase[i*srcStride : i*srcStride+rowBytes] for j in 0..3 with dst0..3 held
 // live in SIMD registers across all k sources; rowBytes is a positive multiple
@@ -21,7 +19,6 @@ package fec
 type kernel struct {
 	name         string
 	block        int // a power of two
-	block4       int // a power of two
 	block4Batch  int // a power of two
 	sum          bool
 	sumUnit      int   // minimum byte multiple for sumPtr (64 for gfni512, 32 for gfni/avx2, 16 for avx128/ssse3/neon)
@@ -31,7 +28,6 @@ type kernel struct {
 	why          string // when not usable: what the processor lacks
 	mulAdd       func(dst, src []byte, c byte)
 	mul          func(dst, src []byte, c byte)
-	mulAdd4      func(d0, d1, d2, d3, src []byte, c0, c1, c2, c3 byte)
 	mulAdd4Batch func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte)
 }
 

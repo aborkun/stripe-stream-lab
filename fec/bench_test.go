@@ -68,19 +68,6 @@ func BenchmarkMatrixAddMul620B(b *testing.B) {
 	}
 }
 
-func BenchmarkMatrixAddMul4_640B(b *testing.B) {
-	src := make([]byte, 640)
-	d0, d1, d2, d3 := make([]byte, 640), make([]byte, 640), make([]byte, 640), make([]byte, 640)
-	rand.New(rand.NewSource(2)).Read(src)
-	b.SetBytes(4 * 640)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		c := byte(i) | 1
-		addMul4(d0, d1, d2, d3, src, c, c^0x55, c^0xaa, c^0x33)
-	}
-}
-
 func BenchmarkMatrixBlockRepair(b *testing.B) {
 	rng := rand.New(rand.NewSource(3))
 	const k = 512
@@ -142,28 +129,31 @@ func BenchmarkMatrixRebuild(b *testing.B) {
 }
 
 func BenchmarkMatrixSealReuse(b *testing.B) {
-	b.Run("K32R12", func(b *testing.B) {
-		rng := rand.New(rand.NewSource(4))
-		srcs := make([][]byte, 32)
-		for i := range srcs {
-			srcs[i] = make([]byte, 1200)
-			rng.Read(srcs[i])
-		}
-		enc := NewEncoder()
-		for _, s := range srcs {
-			enc.AddSource(s)
-		}
-		enc.Seal(12)
-		b.SetBytes(int64(32 * 1200))
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
+	for _, tc := range [][2]int{{32, 12}, {64, 16}, {128, 32}} {
+		k, r := tc[0], tc[1]
+		b.Run(fmt.Sprintf("K%dR%d", k, r), func(b *testing.B) {
+			rng := rand.New(rand.NewSource(int64(4 + k)))
+			srcs := make([][]byte, k)
+			for i := range srcs {
+				srcs[i] = make([]byte, 1200)
+				rng.Read(srcs[i])
+			}
+			enc := NewEncoder()
 			for _, s := range srcs {
 				enc.AddSource(s)
 			}
-			enc.Seal(12)
-		}
-	})
+			enc.Seal(r)
+			b.SetBytes(int64(k * 1200))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				for _, s := range srcs {
+					enc.AddSource(s)
+				}
+				enc.Seal(r)
+			}
+		})
+	}
 }
 
 // BenchmarkStripeHalf1201 mirrors 1201-byte half-packet stripe coding (601B/600B
