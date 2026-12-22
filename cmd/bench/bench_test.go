@@ -94,6 +94,7 @@ func TestSimBidirAsymmetricRun(t *testing.T) {
 		revRTTExtra: 40 * time.Millisecond,
 		streams:     1,
 		tailRepair:  true,
+		fwdOWD:      true,
 		mtu:         1300,
 		warmup:      300 * time.Millisecond,
 		dur:         600 * time.Millisecond,
@@ -113,5 +114,9 @@ func TestSimBidirAsymmetricRun(t *testing.T) {
 	}
 	if res.RevRTTExtraMs != 40.0 {
 		t.Fatalf("expected RevRTTExtraMs=40.0, got %v", res.RevRTTExtraMs)
+	}
+	if !res.RecvClockOWD || !res.UseFwdOWD || res.FwdQueueSamples == 0 || res.RecvRateMbps <= 0 {
+		t.Fatalf("expected fwd-owd telemetry populated: recvClock=%v useFwd=%v samples=%d recvRate=%.2f",
+			res.RecvClockOWD, res.UseFwdOWD, res.FwdQueueSamples, res.RecvRateMbps)
 	}
 }

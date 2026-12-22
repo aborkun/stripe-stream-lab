@@ -53,6 +53,8 @@ type benchOpts struct {
 	stripeMax      int
 	codec          string
 	tailRepair     bool
+	recvClockOWD   bool
+	fwdOWD         bool
 	sendmmsg       bool
 	gso            bool
 	streamWinMB    int
@@ -146,6 +148,15 @@ type benchResult struct {
 	RPCP95Ms float64 `json:"rpc_p95_ms,omitempty"`
 	RPCP99Ms float64 `json:"rpc_p99_ms,omitempty"`
 
+	RecvClockOWD    bool    `json:"recv_clock_owd,omitempty"`
+	UseFwdOWD       bool    `json:"use_fwd_owd,omitempty"`
+	FwdQueueP50Ms   float64 `json:"fwd_queue_p50_ms,omitempty"`
+	FwdQueueMaxMs   float64 `json:"fwd_queue_max_ms,omitempty"`
+	FwdQueueSamples uint64  `json:"fwd_queue_samples,omitempty"`
+	FwdQueueInvalid uint64  `json:"fwd_queue_invalid,omitempty"`
+	RecvRateMbps    float64 `json:"recv_rate_mbps,omitempty"`
+	SendRateMbps    float64 `json:"send_rate_mbps,omitempty"`
+
 	LinkSockDrop     *uint64 `json:"link_sock_drop,omitempty"`
 	LinkQueueP50Ms   float64 `json:"link_queue_p50_ms,omitempty"`
 	LinkQueueP95Ms   float64 `json:"link_queue_p95_ms,omitempty"`
@@ -218,6 +229,8 @@ func main() {
 		stripeMax      = flag.Int("stripe-max", 0, "override stream.Config.MaxStripe (0 = 256)")
 		codec          = flag.String("codec", "auto", "FEC stripe codec: half|full|h12|auto")
 		tailRepair     = flag.Bool("tail-repair", true, "enable stream.Config.TailRepair")
+		recvClockOWD   = flag.Bool("recv-clock", false, "emit fTallyClock (0x11) for receiver-clock forward OWD & delivery-rate observation (requires both peers to understand fTallyClock)")
+		fwdOWD         = flag.Bool("fwd-owd", false, "feed receiver-clock forward-only OWD queue and delivery rate into BBR (implies -recv-clock; emits fTallyClock 0x11, requires peer support)")
 		sendmmsg       = flag.Bool("sendmmsg", benchio.DefaultSendMmsg, "batch UDP socket writes with Linux sendmmsg (udp mode)")
 		gso            = flag.Bool("gso", benchio.DefaultGSO, "coalesce equal-sized UDP packets with Linux UDP_SEGMENT (udp mode)")
 		streamWinMB    = flag.Int("stream-win", 0, "per-stream receive window in MiB (0 = auto max(8, 3*BDP))")
@@ -270,6 +283,8 @@ func main() {
 		stripeMax:      *stripeMax,
 		codec:          strings.ToLower(strings.TrimSpace(*codec)),
 		tailRepair:     *tailRepair,
+		recvClockOWD:   *recvClockOWD || *fwdOWD,
+		fwdOWD:         *fwdOWD,
 		sendmmsg:       *sendmmsg,
 		gso:            *gso,
 		streamWinMB:    swMB,
@@ -787,6 +802,16 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 		RankDeficient:      sv1.RankDeficient - sv0.RankDeficient,
 		StripesExtraRepair: sv1.StripesExtraRepair - sv0.StripesExtraRepair,
 	}
+	if opts.recvClockOWD || opts.fwdOWD {
+		res.RecvClockOWD = true
+		res.UseFwdOWD = opts.fwdOWD
+		res.FwdQueueP50Ms = float64(cl1.FwdQueueP50) / float64(time.Millisecond)
+		res.FwdQueueMaxMs = float64(cl1.FwdQueueMax) / float64(time.Millisecond)
+		res.FwdQueueSamples = cl1.FwdQueueSamples - cl0.FwdQueueSamples
+		res.FwdQueueInvalid = cl1.FwdQueueInvalid - cl0.FwdQueueInvalid
+		res.RecvRateMbps = cl1.RecvRate * 8 / 1e6
+		res.SendRateMbps = cl1.SendRate * 8 / 1e6
+	}
 	if opts.revRate > 0 {
 		res.RevRateMbps = opts.revRate
 	}
@@ -876,6 +901,8 @@ func makeStreamConfig(client bool, opts benchOpts, winRateMbps float64, effectiv
 		ConnWindow:        cw,
 		SendBuffer:        int(sw),
 		TailRepair:        opts.tailRepair,
+		RecvClockOWD:      opts.recvClockOWD || opts.fwdOWD,
+		UseFwdOWD:         opts.fwdOWD,
 		AsyncRebuild:      opts.asyncRebuild,
 		RebuildWorkers:    opts.rebuildWorkers,
 		MaxStripe:         opts.stripeMax,

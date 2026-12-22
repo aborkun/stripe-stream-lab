@@ -56,6 +56,8 @@ type splitOpts struct {
 	stripeMax      int
 	codec          string
 	tailRepair     bool
+	recvClockOWD   bool
+	fwdOWD         bool
 	sendmmsg       bool
 	gso            bool
 	streamWinMB    int
@@ -199,6 +201,16 @@ type splitResult struct {
 	StripeRepairP50Ms  float64 `json:"stripe_repair_p50_ms,omitempty"`
 	StripeRepairP95Ms  float64 `json:"stripe_repair_p95_ms,omitempty"`
 	StripeRepairP99Ms  float64 `json:"stripe_repair_p99_ms,omitempty"`
+
+	// Receiver-clock forward OWD telemetry (populated when -recv-clock or -fwd-owd).
+	RecvClockOWD    bool    `json:"recv_clock_owd,omitempty"`
+	UseFwdOWD       bool    `json:"use_fwd_owd,omitempty"`
+	FwdQueueP50Ms   float64 `json:"fwd_queue_p50_ms,omitempty"`
+	FwdQueueMaxMs   float64 `json:"fwd_queue_max_ms,omitempty"`
+	FwdQueueSamples uint64  `json:"fwd_queue_samples,omitempty"`
+	FwdQueueInvalid uint64  `json:"fwd_queue_invalid,omitempty"`
+	RecvRateMbps    float64 `json:"recv_rate_mbps,omitempty"`
+	SendRateMbps    float64 `json:"send_rate_mbps,omitempty"`
 }
 
 // ---- IPC messages between coordinator and child processes ----
@@ -219,16 +231,22 @@ type roleBatchReport struct {
 }
 
 type txReport struct {
-	WallSec      float64         `json:"wall_sec"`
-	UserSec      float64         `json:"user_sec"`
-	SysSec       float64         `json:"sys_sec"`
-	SentBytes    uint64          `json:"sent_bytes"`
-	SentPackets  uint64          `json:"sent_packets"`
-	RepairsSent  uint64          `json:"repairs_sent"`
-	PTOs         uint64          `json:"ptos"`
-	RevRecvBytes int64           `json:"rev_recv_bytes"`
-	RevRebuilt   uint64          `json:"rev_rebuilt"`
-	Batch        roleBatchReport `json:"batch"`
+	WallSec         float64         `json:"wall_sec"`
+	UserSec         float64         `json:"user_sec"`
+	SysSec          float64         `json:"sys_sec"`
+	SentBytes       uint64          `json:"sent_bytes"`
+	SentPackets     uint64          `json:"sent_packets"`
+	RepairsSent     uint64          `json:"repairs_sent"`
+	PTOs            uint64          `json:"ptos"`
+	RevRecvBytes    int64           `json:"rev_recv_bytes"`
+	RevRebuilt      uint64          `json:"rev_rebuilt"`
+	FwdQueueP50Ms   float64         `json:"fwd_queue_p50_ms,omitempty"`
+	FwdQueueMaxMs   float64         `json:"fwd_queue_max_ms,omitempty"`
+	FwdQueueSamples uint64          `json:"fwd_queue_samples,omitempty"`
+	FwdQueueInvalid uint64          `json:"fwd_queue_invalid,omitempty"`
+	RecvRateMbps    float64         `json:"recv_rate_mbps,omitempty"`
+	SendRateMbps    float64         `json:"send_rate_mbps,omitempty"`
+	Batch           roleBatchReport `json:"batch"`
 }
 
 type rxReport struct {
@@ -303,6 +321,8 @@ func main() {
 		stripeMax      = flag.Int("stripe-max", 0, "override stream.Config.MaxStripe (0 = 256)")
 		codec          = flag.String("codec", "auto", "FEC stripe codec: half|full|h12|auto")
 		tailRepair     = flag.Bool("tail-repair", true, "enable stream.Config.TailRepair")
+		recvClockOWD   = flag.Bool("recv-clock", false, "emit fTallyClock (0x11) for receiver-clock forward OWD & delivery-rate observation (requires both peers to understand fTallyClock)")
+		fwdOWD         = flag.Bool("fwd-owd", false, "feed receiver-clock forward-only OWD queue and delivery rate into BBR (implies -recv-clock; emits fTallyClock 0x11, requires peer support)")
 		sendmmsg       = flag.Bool("sendmmsg", benchio.DefaultSendMmsg, "batch UDP socket writes with Linux sendmmsg")
 		gso            = flag.Bool("gso", benchio.DefaultGSO, "coalesce equal-sized UDP packets with Linux UDP_SEGMENT")
 		streamWinMB    = flag.Int("stream-win", 0, "per-stream receive window in MiB (0 = auto max(8, 3*BDP))")
@@ -349,6 +369,8 @@ func main() {
 		stripeMax:      *stripeMax,
 		codec:          strings.ToLower(strings.TrimSpace(*codec)),
 		tailRepair:     *tailRepair,
+		recvClockOWD:   *recvClockOWD || *fwdOWD,
+		fwdOWD:         *fwdOWD,
 		sendmmsg:       *sendmmsg,
 		gso:            *gso,
 		streamWinMB:    *streamWinMB,
@@ -638,6 +660,8 @@ func buildChildArgs(opts splitOpts, role, target string, rateMbps, loss float64,
 		fmt.Sprintf("-bidir=%v", opts.bidir),
 		fmt.Sprintf("-async-rebuild=%v", opts.asyncRebuild),
 		fmt.Sprintf("-tail-repair=%v", opts.tailRepair),
+		fmt.Sprintf("-recv-clock=%v", opts.recvClockOWD || opts.fwdOWD),
+		fmt.Sprintf("-fwd-owd=%v", opts.fwdOWD),
 		fmt.Sprintf("-sendmmsg=%v", opts.sendmmsg),
 		fmt.Sprintf("-gso=%v", opts.gso),
 		fmt.Sprintf("-stripe-stats=%v", opts.stripeStats),
@@ -948,6 +972,16 @@ func assembleResult(
 		StripeRepairP95Ms:   rxRep.StripeRepairP95Ms,
 		StripeRepairP99Ms:   rxRep.StripeRepairP99Ms,
 	}
+	if opts.recvClockOWD || opts.fwdOWD {
+		res.RecvClockOWD = true
+		res.UseFwdOWD = opts.fwdOWD
+		res.FwdQueueP50Ms = txRep.FwdQueueP50Ms
+		res.FwdQueueMaxMs = txRep.FwdQueueMaxMs
+		res.FwdQueueSamples = txRep.FwdQueueSamples
+		res.FwdQueueInvalid = txRep.FwdQueueInvalid
+		res.RecvRateMbps = txRep.RecvRateMbps
+		res.SendRateMbps = txRep.SendRateMbps
+	}
 	if opts.revRate > 0 {
 		res.RevRateMbps = opts.revRate
 	}
@@ -1010,6 +1044,8 @@ func makeChildStreamConfig(client bool, opts splitOpts, rateMbps float64, seed i
 		ConnWindow:        cw,
 		SendBuffer:        int(sw),
 		TailRepair:        opts.tailRepair,
+		RecvClockOWD:      opts.recvClockOWD || opts.fwdOWD,
+		UseFwdOWD:         opts.fwdOWD,
 		AsyncRebuild:      opts.asyncRebuild,
 		RebuildWorkers:    opts.rebuildWorkers,
 		MaxStripe:         opts.stripeMax,
@@ -1519,6 +1555,14 @@ func runTXChild(opts splitOpts, rateMbps, _ float64, seed int64) error {
 					GSOPkts:       bcDiff.GSOPkts,
 					GSOFallbacks:  bcDiff.GSOFallbacks,
 				},
+			}
+			if opts.recvClockOWD || opts.fwdOWD {
+				rep.FwdQueueP50Ms = float64(st1.FwdQueueP50) / float64(time.Millisecond)
+				rep.FwdQueueMaxMs = float64(st1.FwdQueueMax) / float64(time.Millisecond)
+				rep.FwdQueueSamples = st1.FwdQueueSamples - st0.FwdQueueSamples
+				rep.FwdQueueInvalid = st1.FwdQueueInvalid - st0.FwdQueueInvalid
+				rep.RecvRateMbps = st1.RecvRate * 8 / 1e6
+				rep.SendRateMbps = st1.SendRate * 8 / 1e6
 			}
 			raw, _ := json.Marshal(rep)
 			_ = emitEvent(&stdoutMu, childEvent{Event: "result", Result: raw})

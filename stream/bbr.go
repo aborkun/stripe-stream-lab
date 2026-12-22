@@ -81,6 +81,13 @@ type bbr struct {
 	startupLoss      float64 // lowest loss seen in a startup round, to keep startup growing under random loss
 	startupLossRound uint64  // round from which startupLoss is in effect
 	startupLossFull  bool
+
+	// revQueue is a smoothed estimate of excess reverse-path delay
+	// (max(rtt - fwdQueue - minRTT, 0)) when forward-only OWD is active.
+	// Adding 1x bw*revQueue to cwnd keeps the forward pipe full while
+	// reports wait in a congested reverse queue without inflating on
+	// forward queues.
+	revQueue time.Duration
 }
 
 // phaseFate counts the bytes sent under one gain that arrived and were lost.
@@ -156,19 +163,29 @@ type rateSample struct {
 	priorDelivered uint64  // delivered when the newest acknowledged packet was sent
 	appLimited     bool
 	rtt            time.Duration // 0 when none
+	out            time.Duration // minRTT + fwdQueue when useFwdOWD is true; 0 otherwise
+	rawRTT         time.Duration // hold-subtracted RTT for reverse-queue estimation; 0 skips revQueue update
+	fwdQueue       time.Duration // forward-only OWD queue; valid when useFwdOWD is true
+	useFwdOWD      bool          // feed forward-only queue and reverse-delay compensation into BBR
 }
 
 // onAck folds in a report: delivered is the connection's delivered bytes after it,
 // inflight the bytes still unacknowledged.
 func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int) {
-	if rs.rtt > 0 && (b.roundMinRTT == 0 || rs.rtt < b.roundMinRTT) {
-		b.roundMinRTT = rs.rtt
+	qRTT := rs.rtt
+	if rs.useFwdOWD && rs.out > 0 {
+		qRTT = rs.out
+	}
+	if qRTT > 0 && (b.roundMinRTT == 0 || qRTT < b.roundMinRTT) {
+		b.roundMinRTT = qRTT
 	}
 	if rs.priorDelivered >= b.nextRoundAt {
 		b.round++
 		b.nextRoundAt = delivered
 		b.checkFullPipe(rs)
-		b.checkStartupQueue()
+		if !rs.useFwdOWD || !rs.appLimited {
+			b.checkStartupQueue()
+		}
 		b.roundMinRTT = 0
 		f := b.roundFate
 		b.prevRound, b.lastRound = b.lastRound, 0
@@ -212,10 +229,23 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 	stale := b.minRTT > 0 && now.Sub(b.minAt) > minRTTWindow
 	if rs.rtt > 0 {
 		if b.minRTT == 0 || rs.rtt <= b.minRTT || (stale && rs.appLimited && b.mode != bbrProbeRTT) {
+			if b.minRTT > 0 && rs.rtt > b.minRTT {
+				b.revQueue = 0
+			}
 			b.minRTT, b.minAt = rs.rtt, now
 		}
 		if b.mode == bbrProbeRTT && !b.probeRTTUntil.IsZero() && (b.probeRTTMin == 0 || rs.rtt < b.probeRTTMin) {
 			b.probeRTTMin = rs.rtt
+		}
+		if !rs.useFwdOWD {
+			b.revQueue = 0
+		} else if rs.rawRTT > 0 && b.minRTT > 0 {
+			rq := max(rs.rawRTT-rs.fwdQueue-b.minRTT, 0)
+			if b.revQueue == 0 {
+				b.revQueue = rq
+			} else {
+				b.revQueue += (rq - b.revQueue) / 8
+			}
 		}
 	}
 	switch b.mode {
@@ -224,7 +254,7 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 			b.mode, b.pacingGain, b.cwndGain = bbrDrain, 1/bbrHighGain, bbrHighGain
 		}
 	case bbrDrain:
-		if inflight <= int(float64(b.bdp())*b.lossFactor()) {
+		if inflight <= int(float64(b.drainTarget())*b.lossFactor()) {
 			b.enterProbeBW(now)
 		}
 	case bbrProbeBW:
@@ -245,6 +275,7 @@ func (b *bbr) onAck(now time.Time, delivered uint64, rs rateSample, inflight int
 		} else if !b.probeRTTUntil.IsZero() && b.round > b.probeRTTFrom && now.After(b.probeRTTUntil) {
 			if b.probeRTTMin > 0 {
 				b.minRTT = b.probeRTTMin // the path with this sender's share out of it: longer than it was, if it is
+				b.revQueue = 0
 			}
 			b.minAt = now
 			if b.filled {
@@ -268,6 +299,7 @@ func (b *bbr) onIdle(now time.Time) {
 	}
 	if b.probeRTTMin > 0 {
 		b.minRTT, b.minAt = b.probeRTTMin, now
+		b.revQueue = 0
 	}
 	if b.filled {
 		b.enterProbeBW(now)
@@ -657,6 +689,16 @@ func (b *bbr) advanceCycle(now time.Time, inflight int) {
 
 func (b *bbr) bdp() int { return b.bdpGain(1) }
 
+func (b *bbr) revFlight() int {
+	bw := b.bw.get()
+	if bw == 0 || b.revQueue <= 0 {
+		return 0
+	}
+	return int(bw * b.revQueue.Seconds())
+}
+
+func (b *bbr) drainTarget() int { return b.bdp() + b.revFlight() }
+
 func (b *bbr) bdpGain(g float64) int {
 	bw := b.bw.get()
 	if bw == 0 || b.minRTT == 0 {
@@ -672,7 +714,7 @@ func (b *bbr) cwnd() int {
 		// minimum shows, without the near-stop of a window of four packets.
 		return max(minCwndPackets*b.mss, b.bdpGain(0.5))
 	}
-	w := int(float64(b.bdpGain(b.cwndGain))*b.lossFactor()) + 3*b.mss
+	w := int(float64(b.bdpGain(b.cwndGain)+b.revFlight())*b.lossFactor()) + 3*b.mss
 	if b.bw.get() == 0 || (!b.pathSampled && w < b.initCwnd) {
 		// An estimate made only of application-limited samples says how
 		// fast the sender was, not the path: until one sample has measured

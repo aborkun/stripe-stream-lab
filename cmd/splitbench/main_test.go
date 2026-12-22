@@ -126,6 +126,7 @@ func TestSplitbenchThreeProcessUDP(t *testing.T) {
 		"-warmup", "400ms",
 		"-dur", "800ms",
 		"-gso=true",
+		"-fwd-owd=true",
 		"-json",
 	)
 	out, err := cmd.CombinedOutput()
@@ -136,6 +137,10 @@ func TestSplitbenchThreeProcessUDP(t *testing.T) {
 	var res splitResult
 	if err := json.Unmarshal(out, &res); err != nil {
 		t.Fatalf("unmarshal splitbench json: %v\nraw:\n%s", err, string(out))
+	}
+	if !res.RecvClockOWD || !res.UseFwdOWD || res.FwdQueueSamples == 0 || res.RecvRateMbps <= 0 {
+		t.Fatalf("expected splitbench fwd-owd telemetry: recvClock=%v useFwd=%v samples=%d recvRate=%.2f",
+			res.RecvClockOWD, res.UseFwdOWD, res.FwdQueueSamples, res.RecvRateMbps)
 	}
 	if res.Mode != "split" {
 		t.Fatalf("mode = %q, want split", res.Mode)

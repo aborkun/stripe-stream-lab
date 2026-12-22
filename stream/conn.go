@@ -107,6 +107,21 @@ type Config struct {
 	// FECHalf uses legacy two-half dense (F=2, fRepair); FECH12 forces Hybrid12
 	// for all multi-packet stripes (k >= 2; k == 1 stays full-packet dense).
 	FECMode FECMode
+	// RecvClockOWD enables receiver-clock forward OWD and delivery-rate
+	// measurement by emitting extended TALLY reports (fTallyClock, 0x11)
+	// carrying the receiver's monotonic arrival timestamp and byte total at
+	// largest. Both peers must understand fTallyClock (negotiated out-of-band,
+	// same as FECMode/fRepairH12): enabling RecvClockOWD or UseFwdOWD
+	// unilaterally against an older peer that rejects frame type 0x11 drops
+	// packets carrying reports. When UseFwdOWD is false, measurements are
+	// exposed in Stats for parallel observation without changing BBR behavior.
+	// When both are false, legacy fTally (0x0D) frames are sent for full wire
+	// compatibility.
+	RecvClockOWD bool
+	// UseFwdOWD feeds receiver-clock forward-only OWD queue and delivery rate
+	// into BBR instead of sender-clock RTT/ACK intervals. Implies RecvClockOWD
+	// and requires peer support for fTallyClock (0x11).
+	UseFwdOWD bool
 	// OnStripeRecovered, when set, is called on the receiver's loop goroutine
 	// each time a stripe with missing original packets is rebuilt via FEC.
 	OnStripeRecovered func(StripeRecovery)
@@ -150,6 +165,9 @@ func (c *Config) defaults() {
 	}
 	if c.MaxStripe <= 0 || c.MaxStripe > stripeMax {
 		c.MaxStripe = stripeMax
+	}
+	if c.UseFwdOWD {
+		c.RecvClockOWD = true
 	}
 	c.FECMode = normalizeFECMode(c.FECMode)
 	if c.RebuildWorkers > 0 {
@@ -240,6 +258,30 @@ type Conn struct {
 	appLimitedUntil uint64
 	cc              *bbr
 	nextSend        time.Time
+
+	// Receiver-clock forward OWD and delivery-rate tracking (tally.go).
+	owdEpoch        time.Time
+	owdMin          owdMinFilter
+	owdResetPN      uint64 // highest PN sent at last clockBad reset; pre-reset packets only re-anchor
+	farRecvAt       time.Duration
+	farTopBytes     uint64
+	farTopSentAt    time.Time
+	farHasClock     bool
+	farIdleBase     bool
+	lastRealRecvAt  time.Duration
+	hasRealRecvAt   bool
+	fwdQueue        time.Duration
+	fwdQueueP50     time.Duration
+	fwdQueueMax     time.Duration
+	fwdQueueSamples uint64
+	fwdQueueInvalid uint64
+	fwdQueueRing    [64]time.Duration
+	fwdQueuePos     int
+	fwdQueueCount   int
+	obsRecvBW       maxFilter
+	obsSendBW       maxFilter
+	lastRecvRate    float64
+	lastSendRate    float64
 
 	elicitedNoAk int
 	ackThresh    int           // acknowledge after this many packets that ask for one (the peer's fAckFreq)
@@ -443,10 +485,15 @@ type sentPacket struct {
 	size         int
 	frames       []sentFrame
 	inlineFrames [2]sentFrame
-	delivered    uint64
-	deliveredAt  time.Time
-	firstSentAt  time.Time
-	appLimited   bool
+	delivered     uint64
+	deliveredAt   time.Time
+	firstSentAt   time.Time
+	recvDelivered uint64        // farTopBytes baseline when sent
+	recvAt        time.Duration // receiver clock baseline when sent
+	recvSentAt    time.Time     // sender clock of that baseline (or send time on idle)
+	recvClocked   bool          // recvAt is valid
+	recvIdle      bool          // recvAt came from an idle owdMin estimate
+	appLimited    bool
 	phase        uint8 // the congestion controller's, when it was sent
 	cycle        uint8 // and its gain cycle (bbr.cycleID)
 
@@ -498,6 +545,7 @@ func newConn(cfg Config) *Conn {
 		dumpReq:     make(chan chan string),
 		lastRecv:    time.Now(),
 		codecs:      defaultCodecs,
+		owdMin:      owdMinFilter{window: owdWindow},
 	}
 	if cfg.Client {
 		c.nextID = 1
@@ -592,6 +640,11 @@ func (c *Conn) dump(now time.Time) string {
 		}
 	}
 	fmt.Fprintf(&b, "bbr round %d filled %v app-limited until %d (delivered %d)\n", c.cc.round, c.cc.filled, c.appLimitedUntil, c.delivered)
+	if c.fwdQueueSamples > 0 || c.fwdQueueInvalid > 0 {
+		fmt.Fprintf(&b, "owd fwdQueue %v (p50 %v max %v n=%d invalid=%d) recvBW %.0f sendBW %.0f revQueue %v useFwdOWD %v\n",
+			c.fwdQueue, c.fwdQueueP50, c.fwdQueueMax, c.fwdQueueSamples, c.fwdQueueInvalid,
+			c.obsRecvBW.get(), c.obsSendBW.get(), c.cc.revQueue, c.cfg.UseFwdOWD)
+	}
 	fmt.Fprintf(&b, "pn %d inflight %d cwnd %d unacked %d srtt %v minrtt %v pto#%d probes %d ping %v bbr %d bw %.0f nextSend %v lastRecv %v ago lossTime %v ackDue %v ctrl %d conn sent %d/%d recv %d/%d",
 		c.pn, c.inflight, c.cc.cwnd(), len(c.unacked), c.srtt, c.minRTT, c.ptoCount, c.probesDue, c.pingDue, c.cc.mode, c.cc.bw.get(),
 		c.nextSend.Sub(now), now.Sub(c.lastRecv), !c.arr.settleDue().IsZero(), !c.ackDue.IsZero(), len(c.ctrl), c.connSent, c.connPeerMax, c.connRecvd, c.connRecvMax)
@@ -723,6 +776,17 @@ type Stats struct {
 	// "waiting" (for a round trip and more to send than the initial window),
 	// "jumped", "validated", "retreated" or "not used: ...".
 	Resume string
+	// Receiver-clock forward-only OWD and delivery-rate parallel observation
+	// (populated when Config.RecvClockOWD or Config.UseFwdOWD is enabled).
+	FwdQueue        time.Duration // most recent valid forward-only OWD queue
+	FwdQueueP50     time.Duration // median of recent valid forward-only OWD queue samples
+	FwdQueueMax     time.Duration // maximum valid forward-only OWD queue observed
+	FwdQueueSamples uint64        // count of valid forward-only OWD samples
+	FwdQueueInvalid uint64        // count of rejected OWD/clock samples (clock jump, invalid delta)
+	RecvRate        float64       // receiver-clock delivery rate (bytes/sec, windowed max over bwRounds)
+	SendRate        float64       // sender-clock delivery rate (bytes/sec, windowed max over bwRounds)
+	LastRecvRate    float64       // most recent valid receiver-clock rate sample (bytes/sec)
+	LastSendRate    float64       // most recent valid sender-clock rate sample (bytes/sec)
 }
 
 // Stats reads the estimates as the connection last published them.
@@ -747,7 +811,11 @@ func (c *Conn) publish() {
 		Turns: c.turns, Flushes: c.flushes,
 		Mode: c.cc.mode.String(), PacingRate: c.cc.pacingRate(c.srtt), LossFactor: c.cc.lossFactor(),
 		LossBelow: c.cc.lossDown, LossAt: c.cc.lossUp, Overdriven: c.cc.congested, Knee: c.cc.knee, PathRTT: c.cc.minRTT,
-		PacketLoss: c.loss.share}
+		PacketLoss: c.loss.share,
+		FwdQueue: c.fwdQueue, FwdQueueP50: c.fwdQueueP50, FwdQueueMax: c.fwdQueueMax,
+		FwdQueueSamples: c.fwdQueueSamples, FwdQueueInvalid: c.fwdQueueInvalid,
+		RecvRate: c.obsRecvBW.get(), SendRate: c.obsSendBW.get(),
+		LastRecvRate: c.lastRecvRate, LastSendRate: c.lastSendRate}
 	if c.cc.fateRuns > 0 {
 		st.Loss = c.cc.lossDown
 	}
@@ -778,13 +846,20 @@ func (c *Conn) run() {
 		select {
 		case p := <-c.in:
 			c.turns[0]++
+			// Count packets already queued BEFORE reading the clock so
+			// preemption between time.Now() and len(c.in) cannot backdate
+			// newly arriving packets into an earlier timestamp; packets
+			// dequeued after this batch read a fresh clock.
+			pending := len(c.in)
 			now := time.Now()
 			c.onPacket(p, now)
 			for i := 0; i < 256; i++ { // take what else is waiting before replying
 				select {
 				case p := <-c.in:
-					// It was here by now: the clock read again would only add
-					// to its round trip the time the others took.
+					if i >= pending {
+						pending = i + 1 + len(c.in)
+						now = time.Now()
+					}
 					c.onPacket(p, now)
 					continue
 				default:
@@ -853,7 +928,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	of, index := memberOf(pn, frames)
 	for i := range frames {
 		switch frames[i].typ {
-		case fTally, fMember, fSeen:
+		case fTally, fTallyClock, fMember, fSeen:
 		case fRepair, fRepairFull, fRepairH12:
 			eliciting, repair = true, &frames[i]
 		default:
@@ -959,7 +1034,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time, owner *stripeDecodeResult
 	for i := range frames {
 		f := &frames[i]
 		switch f.typ {
-		case fTally:
+		case fTally, fTallyClock:
 			c.onTally(f.tally, now)
 		case fGone:
 			c.cfg.Logf("stream: the far end has no connection this one was talking to: closing")
@@ -1702,8 +1777,21 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	c.emit(now, pn, b, tb)
 	c.pingDue = false
 	c.lastSendAt = now
+	if c.owdEpoch.IsZero() {
+		c.owdEpoch = now
+	}
 	if c.inflight == 0 {
 		c.firstSentAt, c.deliveredAt = now, now
+		c.farTopBytes = c.delivered
+		c.farTopSentAt = now
+		if d, ok := c.owdMin.min(now); ok && !now.Before(c.owdEpoch) {
+			c.farRecvAt = now.Sub(c.owdEpoch) + d
+			c.farHasClock = true
+			c.farIdleBase = true
+		} else {
+			c.farHasClock = false
+			c.farIdleBase = false
+		}
 	}
 	// A packet with neither data nor a repair in it (a ping, a window update)
 	// was not sent because there was something to send: what its delivery
@@ -1720,7 +1808,10 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	limited := c.appLimitedUntil > 0 || !carries || c.cc.mode == bbrProbeRTT
 	p := c.allocSentPacket()
 	*p = sentPacket{pn: pn, at: now, size: len(b), delivered: c.delivered,
-		deliveredAt: c.deliveredAt, firstSentAt: c.firstSentAt, appLimited: limited,
+		deliveredAt: c.deliveredAt, firstSentAt: c.firstSentAt,
+		recvDelivered: c.farTopBytes, recvAt: c.farRecvAt, recvSentAt: c.farTopSentAt,
+		recvClocked: c.farHasClock, recvIdle: c.farIdleBase,
+		appLimited: limited,
 		phase: c.crPhaseNow(limited), cycle: c.cc.cycleID(limited), mark: mark}
 	if rep != nil {
 		p.st, p.repair = rep, true

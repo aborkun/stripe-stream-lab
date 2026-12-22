@@ -3,6 +3,8 @@
 package stream
 
 import (
+	"math"
+	"slices"
 	"sort"
 	"time"
 )
@@ -34,17 +36,27 @@ const (
 	// lets high-BDP (2+ Gbps) lossy paths use the full packet budget instead
 	// of truncating early.
 	maxStripesNamed = 512
+
+	// owdWindow is one bucket of the two-bucket windowed minimum for
+	// forward-only one-way delay (total retention 1..2 windows = 10..20s).
+	owdWindow = 10 * time.Second
+	// owdJumpSlack is the slack above rawRTT beyond which an apparent forward
+	// OWD queue is physically impossible without a receiver clock step jump.
+	owdJumpSlack = 50 * time.Millisecond
 )
 
 // tally is what a report says.
 type tally struct {
-	largest uint64 // the largest number that has arrived
-	delay   uint64 // microseconds since it did
-	settled uint64 // below this number nothing more is waited for
-	next    uint64 // every number below this one, from the watermark up, is there: arrived or rebuilt
-	missing uint64 // numbers below settled that have not arrived, of all there have been
-	bytes   uint64 // of the packets that arrived, all there have been
-	ahead   uint64 // and of those at or above settled
+	largest  uint64 // the largest number that has arrived
+	delay    uint64 // microseconds since it did
+	settled  uint64 // below this number nothing more is waited for
+	next     uint64 // every number below this one, from the watermark up, is there: arrived or rebuilt
+	missing  uint64 // numbers below settled that have not arrived, of all there have been
+	bytes    uint64 // of the packets that arrived, all there have been
+	ahead    uint64 // and of those at or above settled
+	recvAtUs uint64 // receiver monotonic clock at largest arrival (us since receiver epoch); valid when hasClock
+	topBytes uint64 // cumulative arrived bytes at the moment largest arrived; valid when hasClock
+	hasClock bool   // true when encoded/decoded as fTallyClock
 	// The stripes it has something of and does not know to be whole, from
 	// the one next is in, oldest first; with more, there are others after
 	// the last named, of which nothing is said.
@@ -62,16 +74,32 @@ type heldStripe struct {
 
 // appendTally writes a report.
 //
-//	TALLY  = 0x0D | largest uv | delay uv | largest+1-settled uv | largest+1-next uv |
-//	         missing uv | bytes uv | ahead uv | 2n+more uv | n stripes
-//	stripe = gap uv | 0                        whole
-//	       | gap uv | packets+1 uv | repairs uv
+//	TALLY       = 0x0D | largest uv | delay uv | largest+1-settled uv | largest+1-next uv |
+//	              missing uv | bytes uv | ahead uv | 2n+more uv | n stripes
+//	TALLY_CLOCK = 0x11 | largest uv | delay uv | largest+1-settled uv | largest+1-next uv |
+//	              missing uv | bytes uv | ahead uv | recvAtUs uv | lateBytes uv | 2n+more uv | n stripes
+//	stripe      = gap uv | 0                        whole
+//	            | gap uv | packets+1 uv | repairs uv
 //
 // gap is largest less the stripe's first packet for the first stripe, and
 // for the others the first packet less that of the stripe before.
+// lateBytes = bytes - topBytes (>= 0) is the bytes of out-of-order packets
+// that arrived after largest, so topBytes is recovered exactly without
+// pairing late bytes with largest's earlier arrival timestamp.
 func appendTally(b []byte, t *tally) []byte {
-	b = putUv(putUv(putUv(putUv(append(b, fTally), t.largest), t.delay), t.largest+1-t.settled), t.largest+1-t.next)
+	typ := byte(fTally)
+	if t.hasClock {
+		typ = fTallyClock
+	}
+	b = putUv(putUv(putUv(putUv(append(b, typ), t.largest), t.delay), t.largest+1-t.settled), t.largest+1-t.next)
 	b = putUv(putUv(putUv(b, t.missing), t.bytes), t.ahead)
+	if t.hasClock {
+		var lateBytes uint64
+		if t.bytes >= t.topBytes {
+			lateBytes = t.bytes - t.topBytes
+		}
+		b = putUv(putUv(b, t.recvAtUs), lateBytes)
+	}
 	n := uint64(len(t.stripes)) << 1
 	if t.more {
 		n |= 1
@@ -94,12 +122,14 @@ func appendTally(b []byte, t *tally) []byte {
 	return b
 }
 
-// readTally reads what appendTally wrote, or nil.
+// readTally reads what appendTally wrote (legacy fTally), or nil.
 func readTally(r *reader) *tally {
-	return readTallyInto(r, nil)
+	return readTallyInto(r, nil, false)
 }
 
-func readTallyInto(r *reader, dst *tally) *tally {
+const maxDurationUs = math.MaxInt64 / uint64(time.Microsecond)
+
+func readTallyInto(r *reader, dst *tally, clocked bool) *tally {
 	t := dst
 	if t == nil {
 		t = &tally{}
@@ -109,6 +139,15 @@ func readTallyInto(r *reader, dst *tally) *tally {
 	t.largest, t.delay = r.uv(), r.uv()
 	settled, next := r.uv(), r.uv()
 	t.missing, t.bytes, t.ahead = r.uv(), r.uv(), r.uv()
+	if clocked {
+		t.recvAtUs = r.uv()
+		lateBytes := r.uv()
+		if r.err != nil || lateBytes > t.bytes || t.recvAtUs > maxDurationUs {
+			return nil
+		}
+		t.topBytes = t.bytes - lateBytes
+		t.hasClock = true
+	}
 	n := r.uv()
 	count := int(n >> 1)
 	if r.err != nil || settled > t.largest+1 || next > t.largest+1 || count > maxStripesNamed {
@@ -152,15 +191,17 @@ func readTallyInto(r *reader, dst *tally) *tally {
 
 // arrivals is the receiver's account of the numbered packets.
 type arrivals struct {
-	top     uint64    // the largest number that has arrived
-	topAt   time.Time // and when
-	settled uint64    // below this nothing more is waited for
-	next    uint64    // every number below this, from the watermark up, is here (Conn.recvNext)
-	sizes   []uint16  // from settled up: the size of each number that has arrived, 0 for one that has not
-	open    int       // how many of those have not
-	missing uint64    // numbers the settled mark passed that had not arrived, less those that came after all
-	bytes   uint64    // of all that arrived
-	ahead   uint64    // of those at or above settled
+	top      uint64    // the largest number that has arrived
+	topAt    time.Time // and when
+	topBytes uint64    // cumulative arrived bytes at the moment top arrived
+	epoch    time.Time // receiver monotonic clock zero (first arrival)
+	settled  uint64    // below this nothing more is waited for
+	next     uint64    // every number below this, from the watermark up, is here (Conn.recvNext)
+	sizes    []uint16  // from settled up: the size of each number that has arrived, 0 for one that has not
+	open     int       // how many of those have not
+	missing  uint64    // numbers the settled mark passed that had not arrived, less those that came after all
+	bytes    uint64    // of all that arrived
+	ahead    uint64    // of those at or above settled
 
 	// Each number that was the largest when it arrived, and when: the last
 	// arrivalSpan or so. The settled mark has gone past the first `past`.
@@ -182,6 +223,9 @@ func (a *arrivals) lateness() time.Duration { return max(a.late, a.lateWas) }
 // add counts a packet that arrived. fresh says that it is not known to have
 // been here before, which below the settled mark only the caller can tell.
 func (a *arrivals) add(pn uint64, size int, now time.Time, fresh bool) {
+	if a.epoch.IsZero() {
+		a.epoch = now
+	}
 	if a.settled == 0 {
 		a.settled = 1 // packets are numbered from 1
 	}
@@ -222,7 +266,7 @@ func (a *arrivals) add(pn uint64, size int, now time.Time, fresh bool) {
 		a.lateWas, a.late, a.lateIn = a.late, 0, 0
 	}
 	if pn > a.top || a.topAt.IsZero() {
-		a.top, a.topAt = pn, now
+		a.top, a.topAt, a.topBytes = pn, now, a.bytes
 		a.tops = append(a.tops, topMark{pn, now})
 		if len(a.tops) >= 2*arrivalSpan {
 			drop := len(a.tops) - arrivalSpan
@@ -331,8 +375,14 @@ func (c *Conn) appendReportBounded(b []byte, now time.Time, maxBytes int) []byte
 	// brought it and could not be kept. The report says no more than next's
 	// place among what did arrive.
 	next := c.recvNext()
-	t := tally{largest: a.top, delay: uint64(now.Sub(a.topAt) / time.Microsecond), settled: a.settled, next: min(next, a.top+1),
+	delay := max(now.Sub(a.topAt), 0)
+	t := tally{largest: a.top, delay: uint64(delay / time.Microsecond), settled: a.settled, next: min(next, a.top+1),
 		missing: a.missing, bytes: a.bytes, ahead: a.ahead}
+	if c.cfg.RecvClockOWD && !a.epoch.IsZero() && !a.topAt.Before(a.epoch) {
+		t.recvAtUs = uint64(a.topAt.Sub(a.epoch) / time.Microsecond)
+		t.topBytes = a.topBytes
+		t.hasClock = true
+	}
 	c.setsBelow(next)
 	limit := min(len(c.sets), maxStripesNamed)
 	var named [maxStripesNamed]heldStripe
@@ -346,6 +396,9 @@ func (c *Conn) appendReportBounded(b []byte, now time.Time, maxBytes int) []byte
 		baseLen := 1 + uvLen(t.largest) + uvLen(t.delay) +
 			uvLen(t.largest+1-t.settled) + uvLen(t.largest+1-t.next) +
 			uvLen(t.missing) + uvLen(t.bytes) + uvLen(t.ahead)
+		if t.hasClock {
+			baseLen += uvLen(t.recvAtUs) + uvLen(t.bytes-t.topBytes)
+		}
 		used := 0
 		prev := t.largest
 		for i := 0; i < limit; i++ {
@@ -381,6 +434,95 @@ func (c *Conn) appendReportBounded(b []byte, now time.Time, maxBytes int) []byte
 	t.more = n < len(c.sets)
 	t.stripes = named[:n]
 	return appendTally(b, &t)
+}
+
+// ---- forward-only OWD filter ----
+
+// owdMinFilter tracks the minimum one-way delay (recvAt - sendAt) over the
+// last 1..2 windows (10..20s). Unlike a simple rotation-only two-bucket
+// filter, every sample records when its bucket minimum was observed so stale
+// buckets expire strictly after 2*window even across long idle gaps or
+// sudden path delay shifts.
+type owdMinFilter struct {
+	window    time.Duration
+	cur, prev time.Duration
+	curAt     time.Time // start of current bucket
+	curMinAt  time.Time // when cur achieved its minimum
+	prevMinAt time.Time // when prev achieved its minimum
+	haveCur   bool
+	havePrev  bool
+}
+
+func (w *owdMinFilter) reset() {
+	win := w.window
+	*w = owdMinFilter{window: win}
+}
+
+func (w *owdMinFilter) expire(now time.Time) {
+	if !w.haveCur {
+		return
+	}
+	if w.window <= 0 {
+		w.window = owdWindow
+	}
+	if now.Before(w.curAt) || now.Before(w.curMinAt) {
+		w.reset()
+		return
+	}
+	if w.havePrev && (now.Before(w.prevMinAt) || now.Sub(w.prevMinAt) >= 2*w.window) {
+		w.havePrev = false
+	}
+	if now.Sub(w.curMinAt) >= 2*w.window {
+		w.reset()
+	}
+}
+
+func (w *owdMinFilter) add(v time.Duration, now time.Time) time.Duration {
+	if w.window <= 0 {
+		w.window = owdWindow
+	}
+	w.expire(now)
+	if !w.haveCur {
+		w.cur, w.curAt, w.curMinAt, w.haveCur = v, now, now, true
+	} else if now.Sub(w.curAt) >= w.window {
+		w.prev, w.prevMinAt, w.havePrev = w.cur, w.curMinAt, true
+		w.cur, w.curAt, w.curMinAt = v, now, now
+	} else if v <= w.cur {
+		w.cur, w.curMinAt = v, now
+	}
+	if w.havePrev && w.prev < w.cur {
+		return w.prev
+	}
+	return w.cur
+}
+
+func (w *owdMinFilter) min(now time.Time) (time.Duration, bool) {
+	w.expire(now)
+	if !w.haveCur {
+		return 0, false
+	}
+	if w.havePrev && w.prev < w.cur {
+		return w.prev, true
+	}
+	return w.cur, true
+}
+
+func (c *Conn) recordFwdQueue(q time.Duration) {
+	c.fwdQueue = q
+	c.fwdQueueSamples++
+	if q > c.fwdQueueMax {
+		c.fwdQueueMax = q
+	}
+	c.fwdQueueRing[c.fwdQueuePos] = q
+	c.fwdQueuePos = (c.fwdQueuePos + 1) % len(c.fwdQueueRing)
+	if c.fwdQueueCount < len(c.fwdQueueRing) {
+		c.fwdQueueCount++
+	}
+	var sorted [len(c.fwdQueueRing)]time.Duration
+	s := sorted[:c.fwdQueueCount]
+	copy(s, c.fwdQueueRing[:c.fwdQueueCount])
+	slices.Sort(s)
+	c.fwdQueueP50 = s[(len(s)-1)/2]
 }
 
 // ---- the sender's reading of it ----
@@ -429,8 +571,12 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 			// half a millisecond): a round trip all the same.
 			sample = time.Microsecond
 		}
-		c.updateRTT(sample, time.Duration(t.delay)*time.Microsecond)
-		c.crRTT(sample)
+		rawHold := time.Duration(math.MaxInt64)
+		if t.delay <= maxDurationUs {
+			rawHold = time.Duration(t.delay) * time.Microsecond
+		}
+		rawRTT := max(sample-rawHold, time.Microsecond)
+		c.updateRTT(sample, rawHold)
 		rs.rtt = c.latestRTT
 		if c.minRTT > 0 && c.latestRTT > 8*c.minRTT+20*time.Millisecond {
 			c.note("rtt sample %v for pn %d (held %dus, min %v)", c.latestRTT, t.largest, t.delay, c.minRTT)
@@ -444,11 +590,114 @@ func (c *Conn) onTally(t *tally, now time.Time) {
 		if floor <= 0 {
 			floor = time.Millisecond
 		}
+		var sendRate float64
 		if interval >= floor/2 && interval > 0 && c.delivered > p.delivered {
-			rs.rate = float64(c.delivered-p.delivered) / interval.Seconds()
+			sendRate = float64(c.delivered-p.delivered) / interval.Seconds()
+			if c.cfg.RecvClockOWD || t.hasClock {
+				c.lastSendRate = sendRate
+				if !p.appLimited || sendRate > c.obsSendBW.get() {
+					c.obsSendBW.update(c.cc.round, sendRate)
+				}
+			}
 		}
+		rs.rate = sendRate
 		rs.priorDelivered = p.delivered
 		rs.appLimited = p.appLimited
+
+		// Receiver-clock forward-only OWD and delivery rate (parallel
+		// observation always when t.hasClock; fed into BBR when UseFwdOWD).
+		var fwdOut time.Duration
+		var hasFwdOWD bool
+		var recvClocked bool
+		var recvRate float64
+		clockBad := false
+		if t.hasClock {
+			recvAt := time.Duration(t.recvAtUs) * time.Microsecond
+			if c.owdEpoch.IsZero() {
+				c.owdEpoch = p.at
+			}
+			sendAt := p.at.Sub(c.owdEpoch)
+			if sendAt < 0 || (c.hasRealRecvAt && recvAt < c.lastRealRecvAt) {
+				clockBad = true
+			}
+			owd := recvAt - sendAt
+			if !clockBad {
+				if prevMin, ok := c.owdMin.min(now); ok && owd-prevMin > rawRTT+owdJumpSlack {
+					clockBad = true
+				}
+			}
+			if clockBad {
+				c.fwdQueueInvalid++
+				c.owdMin.reset()
+				c.owdResetPN = c.pn
+				c.cc.revQueue = 0
+				if sendAt < 0 {
+					c.owdEpoch = p.at
+				}
+				c.farHasClock = false
+				c.farIdleBase = false
+				c.hasRealRecvAt = false
+			} else {
+				minOWD := c.owdMin.add(owd, now)
+				fwdQ := owd - minOWD
+				c.recordFwdQueue(fwdQ)
+				hasFwdOWD = true
+				base := c.cc.minRTT
+				if base == 0 || c.latestRTT < base {
+					base = c.latestRTT
+				}
+				fwdOut = base + fwdQ
+				// Packets already in flight at the last clockBad reset carry a
+				// pre-reset recvAt snapshot and must only re-anchor, never emit
+				// a cross-epoch delivery-rate sample.
+				recvClocked = p.recvClocked && t.largest > c.owdResetPN
+				if recvClocked {
+					dRecv := recvAt - p.recvAt
+					dSend := p.at.Sub(p.recvSentAt)
+					if dSend < 0 || (!p.recvIdle && dRecv < 0) {
+						c.fwdQueueInvalid++
+					} else {
+						if dRecv < 0 {
+							dRecv = 0 // idle baseline overestimated minOWD slightly due to jitter
+						}
+						rInterval := max(dRecv, dSend)
+						if rInterval >= floor/2 && rInterval > 0 && t.topBytes > p.recvDelivered {
+							recvRate = float64(t.topBytes-p.recvDelivered) / rInterval.Seconds()
+							c.lastRecvRate = recvRate
+							if !p.appLimited || recvRate > c.obsRecvBW.get() {
+								c.obsRecvBW.update(c.cc.round, recvRate)
+							}
+						}
+					}
+				}
+				c.farRecvAt = recvAt
+				c.farTopBytes = t.topBytes
+				c.farTopSentAt = p.at
+				c.farHasClock = true
+				c.farIdleBase = false
+				c.lastRealRecvAt = recvAt
+				c.hasRealRecvAt = true
+			}
+		}
+
+		if c.cfg.UseFwdOWD && hasFwdOWD {
+			rs.useFwdOWD = true
+			rs.fwdQueue = c.fwdQueue
+			rs.out = fwdOut
+			// Use hold-subtracted rawRTT for reverse-queue compensation, skipping
+			// abnormally large peer hold delays so scheduler stalls or delayed
+			// reports cannot inflate cwnd/drainTarget.
+			if rawHold <= min(c.cfg.MaxAckDelay, 25*time.Millisecond) ||
+				(rawHold <= rawRTT && rawHold <= max(2*c.minRTT, 100*time.Millisecond)) {
+				rs.rawRTT = rawRTT
+			}
+			c.crRTT(fwdOut)
+		} else {
+			c.crRTT(sample)
+		}
+		if c.cfg.UseFwdOWD && t.hasClock && (clockBad || recvClocked) {
+			rs.rate = recvRate
+		}
 	}
 	if c.appLimitedUntil > 0 && c.delivered > c.appLimitedUntil {
 		c.appLimitedUntil = 0

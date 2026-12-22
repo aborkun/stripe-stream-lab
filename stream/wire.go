@@ -49,6 +49,7 @@ const (
 	fWindows    = 0x0E // how far ahead of its reader the sender of this lets a stream be sent, and all streams together: said once
 	fGone       = 0x0F // the receiver has been talking to another connection: its report named a packet the sender never sent
 	fRepairH12  = 0x10 // full-packet Hybrid12 repair (F=1): first, span, k, rowID:u32, len, coded
+	fTallyClock = 0x11 // TALLY extended with receiver monotonic arrival timestamp (us) and lateBytes delta (tally.go)
 
 	flagFIN = 0x01
 )
@@ -292,7 +293,9 @@ func ownPart(p []byte) []byte {
 }
 
 // isReport says that a frame is of what arrived at its sender.
-func isReport(typ byte) bool { return typ == fTally || typ == fSeen || typ == fGone }
+func isReport(typ byte) bool {
+	return typ == fTally || typ == fTallyClock || typ == fSeen || typ == fGone
+}
 
 // parseFrames reads frames to the end of r, onto out: reports and nothing
 // else in a packet's reports, and none of them in the rest.
@@ -325,7 +328,12 @@ func parseFrames(r *reader, out []frame, reports bool, tbuf *tally) ([]frame, er
 			f.addr = string(r.bytes(n))
 		case fPing, fGone:
 		case fTally:
-			if f.tally = readTallyInto(r, tbuf); f.tally == nil {
+			if f.tally = readTallyInto(r, tbuf, false); f.tally == nil {
+				return nil, errShort
+			}
+			tbuf = nil // use scratch at most once per packet
+		case fTallyClock:
+			if f.tally = readTallyInto(r, tbuf, true); f.tally == nil {
 				return nil, errShort
 			}
 			tbuf = nil // use scratch at most once per packet
