@@ -43,6 +43,7 @@ type benchOpts struct {
 	revLoss        float64 // < 0 means inherit forward loss
 	revRTTExtra    time.Duration
 	revQueue       time.Duration // <= 0 means inherit forward queue
+	sockBuf        int
 	streams        int
 	rpc            bool
 	rpcBytes       int
@@ -144,6 +145,12 @@ type benchResult struct {
 	RPCP50Ms float64 `json:"rpc_p50_ms,omitempty"`
 	RPCP95Ms float64 `json:"rpc_p95_ms,omitempty"`
 	RPCP99Ms float64 `json:"rpc_p99_ms,omitempty"`
+
+	LinkSockDrop     *uint64 `json:"link_sock_drop,omitempty"`
+	LinkQueueP50Ms   float64 `json:"link_queue_p50_ms,omitempty"`
+	LinkQueueP95Ms   float64 `json:"link_queue_p95_ms,omitempty"`
+	LinkQueueMaxMs   float64 `json:"link_queue_max_ms,omitempty"`
+	LinkLossBurstMax uint64  `json:"link_loss_burst_max,omitempty"`
 }
 
 type linkDirParams struct {
@@ -200,7 +207,8 @@ func main() {
 		revRate        = flag.Float64("rev-rate", 0, "reverse link rate override in Mbps (0 = inherit forward -rate)")
 		revLoss        = flag.Float64("rev-loss", -1, "reverse packet loss override in [0, 1) (< 0 = inherit forward -loss)")
 		revRTTExtra    = flag.Duration("rev-rtt-extra", 0, "extra one-way delay added to the reverse direction (e.g. 80ms)")
-		revQueue       = flag.Duration("rev-queue", 0, "reverse FIFO queue depth override in sim mode (0 = inherit -queue)")
+		revQueue       = flag.Duration("rev-queue", 0, "reverse FIFO queue depth override (0 = inherit -queue)")
+		sockBuf        = flag.Int("sock-buf", 16<<20, "UDP socket SO_RCVBUF/SO_SNDBUF request in bytes for netem-udp (0 = 16 MiB, <0 = OS default)")
 		streams        = flag.Int("streams", 1, "number of concurrent bulk streams (0 = RPC-only)")
 		rpc            = flag.Bool("rpc", false, "run concurrent short-flow RPC probes and report P50/P95/P99 latency")
 		rpcBytes       = flag.Int("rpc-bytes", 16<<10, "RPC response payload size in bytes")
@@ -252,6 +260,7 @@ func main() {
 		revLoss:        *revLoss,
 		revRTTExtra:    *revRTTExtra,
 		revQueue:       *revQueue,
+		sockBuf:        *sockBuf,
 		streams:        *streams,
 		rpc:            *rpc,
 		rpcBytes:       *rpcBytes,
@@ -409,6 +418,7 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	var (
 		cl, sv             *stream.Conn
 		clCounts, svCounts *benchio.BatchCounters
+		linkStats          func() netem.Stats
 		cleanup            func()
 		err                error
 
@@ -437,7 +447,7 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	case "sim":
 		cl, sv, cleanup = setupSimPair(opts, fwd, rev, winRateMbps, effectiveRTT, seed, onRec)
 	case "udp":
-		cl, sv, clCounts, svCounts, cleanup, err = setupUDPPair(opts, fwd, rev, winRateMbps, effectiveRTT, seed, onRec)
+		cl, sv, clCounts, svCounts, linkStats, cleanup, err = setupUDPPair(opts, fwd, rev, winRateMbps, effectiveRTT, seed, onRec)
 		if err != nil {
 			return benchResult{}, err
 		}
@@ -601,6 +611,10 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	cl0 := cl.Stats()
 	sv0 := sv.Stats()
 	bc0 := clCounts.Snap()
+	var ns0 netem.Stats
+	if linkStats != nil {
+		ns0 = linkStats()
+	}
 
 	// Optional concurrent short-flow RPC prober during measurement window.
 	var (
@@ -663,6 +677,10 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	sv1 := sv.Stats()
 	bc1 := clCounts.Snap()
 	svbc1 := svCounts.Snap()
+	var ns1 netem.Stats
+	if linkStats != nil {
+		ns1 = linkStats()
+	}
 
 	close(rpcDone)
 	close(stop)
@@ -781,6 +799,20 @@ func runCase(opts benchOpts, rateMbps, loss float64, seed int64) (benchResult, e
 	}
 	if opts.revQueue > 0 {
 		res.RevQueueMs = float64(opts.revQueue) / float64(time.Millisecond)
+	}
+	if linkStats != nil {
+		subU64 := func(a, b uint64) uint64 {
+			if b >= a {
+				return b - a
+			}
+			return 0
+		}
+		sockDrop := subU64(ns0.Up.SockDrop, ns1.Up.SockDrop) + subU64(ns0.Down.SockDrop, ns1.Down.SockDrop)
+		res.LinkSockDrop = &sockDrop
+		res.LinkQueueP50Ms = float64(ns1.Up.QueueP50) / float64(time.Millisecond)
+		res.LinkQueueP95Ms = float64(ns1.Up.QueueP95) / float64(time.Millisecond)
+		res.LinkQueueMaxMs = float64(ns1.Up.QueueMax) / float64(time.Millisecond)
+		res.LinkLossBurstMax = ns1.Up.LossBurst.MaxRun
 	}
 	if opts.bidir {
 		revMbps := float64(revRxDelta*8) / (wall.Seconds() * 1e6)
@@ -1091,49 +1123,62 @@ func setupSimPair(opts benchOpts, fwd, rev linkDirParams, winRateMbps float64, e
 
 // ---- Mode 2: real UDP sockets through netem-udp ----
 
-func setupUDPPair(opts benchOpts, fwd, rev linkDirParams, winRateMbps float64, effectiveRTT time.Duration, seed int64, onRec func(stream.StripeRecovery)) (*stream.Conn, *stream.Conn, *benchio.BatchCounters, *benchio.BatchCounters, func(), error) {
+func setupUDPPair(opts benchOpts, fwd, rev linkDirParams, winRateMbps float64, effectiveRTT time.Duration, seed int64, onRec func(stream.StripeRecovery)) (*stream.Conn, *stream.Conn, *benchio.BatchCounters, *benchio.BatchCounters, func() netem.Stats, func(), error) {
 	srvSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
-		return nil, nil, nil, nil, nil, fmt.Errorf("listen server udp: %w", err)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("listen server udp: %w", err)
 	}
-	_ = srvSock.SetReadBuffer(8 << 20)
-	_ = srvSock.SetWriteBuffer(8 << 20)
+	if opts.sockBuf > 0 {
+		_ = srvSock.SetReadBuffer(opts.sockBuf)
+		_ = srvSock.SetWriteBuffer(opts.sockBuf)
+	} else if opts.sockBuf == 0 {
+		_ = srvSock.SetReadBuffer(16 << 20)
+		_ = srvSock.SetWriteBuffer(16 << 20)
+	}
 
 	rm := netem.RateModeShaper
 	if opts.rateMode == "policer" {
 		rm = netem.RateModePolicer
 	}
 	emu, err := netem.Start(netem.Config{
-		ListenAddr: "127.0.0.1:0",
-		TargetAddr: srvSock.LocalAddr().String(),
-		UpDelay:    fwd.delay,
-		DownDelay:  rev.delay,
-		UpJitter:   opts.jitter,
-		DownJitter: opts.jitter,
-		UpLoss:     fwd.loss,
-		DownLoss:   rev.loss,
-		LossCorr:   opts.lossCorr,
-		UpMbps:     fwd.rateMbps,
-		DownMbps:   rev.rateMbps,
-		QueueDepth: fwd.queue,
-		RateMode:   rm,
-		BurstBytes: opts.burstBytes,
-		DropFirst:  opts.dropFirst,
-		Seed:       seed,
+		ListenAddr:     "127.0.0.1:0",
+		TargetAddr:     srvSock.LocalAddr().String(),
+		UpDelay:        fwd.delay,
+		DownDelay:      rev.delay,
+		UpJitter:       opts.jitter,
+		DownJitter:     opts.jitter,
+		UpLoss:         fwd.loss,
+		DownLoss:       rev.loss,
+		LossCorr:       opts.lossCorr,
+		UpMbps:         fwd.rateMbps,
+		DownMbps:       rev.rateMbps,
+		QueueDepth:     fwd.queue,
+		UpQueueDepth:   fwd.queue,
+		DownQueueDepth: rev.queue,
+		RateMode:       rm,
+		BurstBytes:     opts.burstBytes,
+		DropFirst:      opts.dropFirst,
+		SocketBuf:      opts.sockBuf,
+		Seed:           seed,
 	})
 	if err != nil {
 		_ = srvSock.Close()
-		return nil, nil, nil, nil, nil, fmt.Errorf("start netem-udp: %w", err)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("start netem-udp: %w", err)
 	}
 
 	cliSock, err := net.DialUDP("udp4", nil, emu.Addr())
 	if err != nil {
 		_ = emu.Close()
 		_ = srvSock.Close()
-		return nil, nil, nil, nil, nil, fmt.Errorf("dial client udp: %w", err)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("dial client udp: %w", err)
 	}
-	_ = cliSock.SetReadBuffer(8 << 20)
-	_ = cliSock.SetWriteBuffer(8 << 20)
+	if opts.sockBuf > 0 {
+		_ = cliSock.SetReadBuffer(opts.sockBuf)
+		_ = cliSock.SetWriteBuffer(opts.sockBuf)
+	} else if opts.sockBuf == 0 {
+		_ = cliSock.SetReadBuffer(16 << 20)
+		_ = cliSock.SetWriteBuffer(16 << 20)
+	}
 
 	var (
 		peerAddr atomic.Pointer[net.UDPAddr]
@@ -1146,14 +1191,14 @@ func setupUDPPair(opts benchOpts, fwd, rev linkDirParams, winRateMbps float64, e
 		_ = cliSock.Close()
 		_ = emu.Close()
 		_ = srvSock.Close()
-		return nil, nil, nil, nil, nil, fmt.Errorf("init client sender: %w", err)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("init client sender: %w", err)
 	}
 	svSend, svBatch, err := benchio.MakeUDPSender(srvSock, opts.sendmmsg, opts.gso, svCounts, peerAddr.Load)
 	if err != nil {
 		_ = cliSock.Close()
 		_ = emu.Close()
 		_ = srvSock.Close()
-		return nil, nil, nil, nil, nil, fmt.Errorf("init server sender: %w", err)
+		return nil, nil, nil, nil, nil, nil, fmt.Errorf("init server sender: %w", err)
 	}
 
 	cl := stream.New(makeStreamConfig(true, opts, winRateMbps, effectiveRTT, seed, clSend, clBatch, nil))
@@ -1199,7 +1244,7 @@ func setupUDPPair(opts benchOpts, fwd, rev linkDirParams, winRateMbps float64, e
 		_ = emu.Close()
 		wg.Wait()
 	}
-	return cl, sv, clCounts, svCounts, cleanup, nil
+	return cl, sv, clCounts, svCounts, emu.Stats, cleanup, nil
 }
 
 // ---- helpers ----

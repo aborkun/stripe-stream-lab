@@ -48,6 +48,8 @@ type splitOpts struct {
 	revRate        float64
 	revLoss        float64 // < 0 means inherit forward loss
 	revRTTExtra    time.Duration
+	revQueue       time.Duration // <= 0 means inherit forward queue
+	sockBuf        int
 	streams        int
 	asyncRebuild   bool
 	rebuildWorkers int
@@ -86,6 +88,7 @@ type splitResult struct {
 	RevRateMbps    float64  `json:"rev_rate_mbps,omitempty"`
 	RevLossPct     *float64 `json:"rev_loss_pct,omitempty"`
 	RevRTTExtraMs  float64  `json:"rev_rtt_extra_ms,omitempty"`
+	RevQueueMs     float64  `json:"rev_queue_ms,omitempty"`
 	Streams        int      `json:"streams"`
 	AsyncRebuild   bool     `json:"async_rebuild"`
 	RebuildWorkers int      `json:"rebuild_workers"`
@@ -142,14 +145,19 @@ type splitResult struct {
 	CPUStealPct         float64 `json:"cpu_steal_pct"`
 
 	// Link emulator counters.
-	LinkUpRxPkts     uint64 `json:"link_up_rx_pkts"`
-	LinkUpTxPkts     uint64 `json:"link_up_tx_pkts"`
-	LinkUpLossDrop   uint64 `json:"link_up_loss_drop"`
-	LinkUpQueueDrop  uint64 `json:"link_up_queue_drop"`
-	LinkDownRxPkts   uint64 `json:"link_down_rx_pkts"`
-	LinkDownTxPkts   uint64 `json:"link_down_tx_pkts"`
-	LinkDownLossDrop uint64 `json:"link_down_loss_drop"`
-	LinkDownQueueDrp uint64 `json:"link_down_queue_drop"`
+	LinkUpRxPkts     uint64  `json:"link_up_rx_pkts"`
+	LinkUpTxPkts     uint64  `json:"link_up_tx_pkts"`
+	LinkUpLossDrop   uint64  `json:"link_up_loss_drop"`
+	LinkUpQueueDrop  uint64  `json:"link_up_queue_drop"`
+	LinkDownRxPkts   uint64  `json:"link_down_rx_pkts"`
+	LinkDownTxPkts   uint64  `json:"link_down_tx_pkts"`
+	LinkDownLossDrop uint64  `json:"link_down_loss_drop"`
+	LinkDownQueueDrp uint64  `json:"link_down_queue_drop"`
+	LinkSockDrop     uint64  `json:"link_sock_drop"`
+	LinkQueueP50Ms   float64 `json:"link_queue_p50_ms,omitempty"`
+	LinkQueueP95Ms   float64 `json:"link_queue_p95_ms,omitempty"`
+	LinkQueueMaxMs   float64 `json:"link_queue_max_ms,omitempty"`
+	LinkLossBurstMax uint64  `json:"link_loss_burst_max,omitempty"`
 
 	// Top-level TX batch/GSO counters (matching cmd/bench field names).
 	SendMmsg       bool    `json:"sendmmsg"`
@@ -261,6 +269,11 @@ type linkReport struct {
 	DownTxPkts    uint64  `json:"down_tx_pkts"`
 	DownLossDrop  uint64  `json:"down_loss_drop"`
 	DownQueueDrop uint64  `json:"down_queue_drop"`
+	SockDrop      uint64  `json:"sock_drop"`
+	QueueP50Ms    float64 `json:"queue_p50_ms"`
+	QueueP95Ms    float64 `json:"queue_p95_ms"`
+	QueueMaxMs    float64 `json:"queue_max_ms"`
+	LossBurstMax  uint64  `json:"loss_burst_max"`
 }
 
 func main() {
@@ -282,6 +295,8 @@ func main() {
 		revRate        = flag.Float64("rev-rate", 0, "reverse link rate override in Mbps (0 = inherit forward -rate)")
 		revLoss        = flag.Float64("rev-loss", -1, "reverse packet loss override in [0, 1) (< 0 = inherit forward -loss)")
 		revRTTExtra    = flag.Duration("rev-rtt-extra", 0, "extra one-way delay added to the reverse direction")
+		revQueue       = flag.Duration("rev-queue", 0, "reverse FIFO queue depth override (0 = inherit -queue)")
+		sockBuf        = flag.Int("sock-buf", 16<<20, "UDP socket SO_RCVBUF/SO_SNDBUF request in bytes for netem-udp (0 = 16 MiB, <0 = OS default)")
 		streams        = flag.Int("streams", 1, "number of concurrent bulk streams")
 		asyncRebuild   = flag.Bool("async-rebuild", false, "enable stream.Config.AsyncRebuild")
 		rebuildWorkers = flag.Int("rebuild-workers", 0, "number of concurrent background FEC decode workers (>0 implies -async-rebuild)")
@@ -326,6 +341,8 @@ func main() {
 		revRate:        *revRate,
 		revLoss:        *revLoss,
 		revRTTExtra:    *revRTTExtra,
+		revQueue:       *revQueue,
+		sockBuf:        *sockBuf,
 		streams:        *streams,
 		asyncRebuild:   async,
 		rebuildWorkers: workers,
@@ -366,6 +383,9 @@ func main() {
 	}
 	if opts.rtt/2+opts.revRTTExtra < 0 {
 		fatalf("invalid -rev-rtt-extra %v", opts.revRTTExtra)
+	}
+	if opts.revQueue < 0 {
+		fatalf("invalid -rev-queue %v", opts.revQueue)
 	}
 
 	var err error
@@ -601,6 +621,8 @@ func buildChildArgs(opts splitOpts, role, target string, rateMbps, loss float64,
 		"-rev-rate", strconv.FormatFloat(opts.revRate, 'f', -1, 64),
 		"-rev-loss", strconv.FormatFloat(opts.revLoss, 'f', -1, 64),
 		"-rev-rtt-extra", opts.revRTTExtra.String(),
+		"-rev-queue", opts.revQueue.String(),
+		"-sock-buf", strconv.Itoa(opts.sockBuf),
 		"-streams", strconv.Itoa(opts.streams),
 		"-rebuild-workers", strconv.Itoa(opts.rebuildWorkers),
 		"-stripe-max", strconv.Itoa(opts.stripeMax),
@@ -887,6 +909,11 @@ func assembleResult(
 		LinkDownTxPkts:      linkRep.DownTxPkts,
 		LinkDownLossDrop:    linkRep.DownLossDrop,
 		LinkDownQueueDrp:    linkRep.DownQueueDrop,
+		LinkSockDrop:        linkRep.SockDrop,
+		LinkQueueP50Ms:      linkRep.QueueP50Ms,
+		LinkQueueP95Ms:      linkRep.QueueP95Ms,
+		LinkQueueMaxMs:      linkRep.QueueMaxMs,
+		LinkLossBurstMax:    linkRep.LossBurstMax,
 		SendMmsg:            opts.sendmmsg,
 		GSO:                 opts.gso,
 		BatchCalls:          txRep.Batch.BatchCalls,
@@ -930,6 +957,9 @@ func assembleResult(
 	}
 	if opts.revRTTExtra != 0 {
 		res.RevRTTExtraMs = float64(opts.revRTTExtra) / float64(time.Millisecond)
+	}
+	if opts.revQueue > 0 {
+		res.RevQueueMs = float64(opts.revQueue) / float64(time.Millisecond)
 	}
 	if opts.bidir {
 		revMbps := float64(revRxBytes*8) / (txWall * 1e6)
@@ -1000,8 +1030,13 @@ func runRXChild(opts splitOpts, rateMbps, _ float64, seed int64) error {
 	if err != nil {
 		return fmt.Errorf("listen udp: %w", err)
 	}
-	_ = srvSock.SetReadBuffer(8 << 20)
-	_ = srvSock.SetWriteBuffer(8 << 20)
+	if opts.sockBuf > 0 {
+		_ = srvSock.SetReadBuffer(opts.sockBuf)
+		_ = srvSock.SetWriteBuffer(opts.sockBuf)
+	} else if opts.sockBuf == 0 {
+		_ = srvSock.SetReadBuffer(16 << 20)
+		_ = srvSock.SetWriteBuffer(16 << 20)
+	}
 
 	var (
 		peerAddr atomic.Pointer[net.UDPAddr]
@@ -1232,24 +1267,31 @@ func runLinkChild(opts splitOpts, rateMbps, loss float64, seed int64) error {
 	if revLoss < 0 {
 		revLoss = loss
 	}
+	revQueue := opts.revQueue
+	if revQueue <= 0 {
+		revQueue = opts.queue
+	}
 
 	emu, err := netem.Start(netem.Config{
-		ListenAddr: "127.0.0.1:0",
-		TargetAddr: opts.target,
-		UpDelay:    opts.rtt / 2,
-		DownDelay:  opts.rtt/2 + opts.revRTTExtra,
-		UpJitter:   opts.jitter,
-		DownJitter: opts.jitter,
-		UpLoss:     loss,
-		DownLoss:   revLoss,
-		LossCorr:   opts.lossCorr,
-		UpMbps:     rateMbps,
-		DownMbps:   revRate,
-		QueueDepth: opts.queue,
-		RateMode:   rm,
-		BurstBytes: opts.burstBytes,
-		DropFirst:  opts.dropFirst,
-		Seed:       seed,
+		ListenAddr:     "127.0.0.1:0",
+		TargetAddr:     opts.target,
+		UpDelay:        opts.rtt / 2,
+		DownDelay:      opts.rtt/2 + opts.revRTTExtra,
+		UpJitter:       opts.jitter,
+		DownJitter:     opts.jitter,
+		UpLoss:         loss,
+		DownLoss:       revLoss,
+		LossCorr:       opts.lossCorr,
+		UpMbps:         rateMbps,
+		DownMbps:       revRate,
+		QueueDepth:     opts.queue,
+		UpQueueDepth:   opts.queue,
+		DownQueueDepth: revQueue,
+		RateMode:       rm,
+		BurstBytes:     opts.burstBytes,
+		DropFirst:      opts.dropFirst,
+		SocketBuf:      opts.sockBuf,
+		Seed:           seed,
 	})
 	if err != nil {
 		return fmt.Errorf("start netem-udp: %w", err)
@@ -1283,18 +1325,29 @@ func runLinkChild(opts splitOpts, rateMbps, loss float64, seed int64) error {
 			}
 			u1, s1, _ := benchio.ProcessCPUTimeSplit()
 			ns1 := emu.Stats()
+			subU64 := func(a, b uint64) uint64 {
+				if b >= a {
+					return b - a
+				}
+				return 0
+			}
 			rep := linkReport{
 				WallSec:       wall.Seconds(),
 				UserSec:       (u1 - u0).Seconds(),
 				SysSec:        (s1 - s0).Seconds(),
-				UpRxPkts:      ns1.Up.RxPkts - ns0.Up.RxPkts,
-				UpTxPkts:      ns1.Up.TxPkts - ns0.Up.TxPkts,
-				UpLossDrop:    ns1.Up.LossDrop - ns0.Up.LossDrop,
-				UpQueueDrop:   ns1.Up.QueueDrop - ns0.Up.QueueDrop,
-				DownRxPkts:    ns1.Down.RxPkts - ns0.Down.RxPkts,
-				DownTxPkts:    ns1.Down.TxPkts - ns0.Down.TxPkts,
-				DownLossDrop:  ns1.Down.LossDrop - ns0.Down.LossDrop,
-				DownQueueDrop: ns1.Down.QueueDrop - ns0.Down.QueueDrop,
+				UpRxPkts:      subU64(ns0.Up.RxPkts, ns1.Up.RxPkts),
+				UpTxPkts:      subU64(ns0.Up.TxPkts, ns1.Up.TxPkts),
+				UpLossDrop:    subU64(ns0.Up.LossDrop, ns1.Up.LossDrop),
+				UpQueueDrop:   subU64(ns0.Up.QueueDrop, ns1.Up.QueueDrop),
+				DownRxPkts:    subU64(ns0.Down.RxPkts, ns1.Down.RxPkts),
+				DownTxPkts:    subU64(ns0.Down.TxPkts, ns1.Down.TxPkts),
+				DownLossDrop:  subU64(ns0.Down.LossDrop, ns1.Down.LossDrop),
+				DownQueueDrop: subU64(ns0.Down.QueueDrop, ns1.Down.QueueDrop),
+				SockDrop:      subU64(ns0.Up.SockDrop, ns1.Up.SockDrop) + subU64(ns0.Down.SockDrop, ns1.Down.SockDrop),
+				QueueP50Ms:    float64(ns1.Up.QueueP50) / float64(time.Millisecond),
+				QueueP95Ms:    float64(ns1.Up.QueueP95) / float64(time.Millisecond),
+				QueueMaxMs:    float64(ns1.Up.QueueMax) / float64(time.Millisecond),
+				LossBurstMax:  ns1.Up.LossBurst.MaxRun,
 			}
 			raw, _ := json.Marshal(rep)
 			_ = emitEvent(&stdoutMu, childEvent{Event: "result", Result: raw})
@@ -1324,8 +1377,13 @@ func runTXChild(opts splitOpts, rateMbps, _ float64, seed int64) error {
 	if err != nil {
 		return fmt.Errorf("dial udp %s: %w", raddr, err)
 	}
-	_ = cliSock.SetReadBuffer(8 << 20)
-	_ = cliSock.SetWriteBuffer(8 << 20)
+	if opts.sockBuf > 0 {
+		_ = cliSock.SetReadBuffer(opts.sockBuf)
+		_ = cliSock.SetWriteBuffer(opts.sockBuf)
+	} else if opts.sockBuf == 0 {
+		_ = cliSock.SetReadBuffer(16 << 20)
+		_ = cliSock.SetWriteBuffer(16 << 20)
+	}
 
 	counts := &benchio.BatchCounters{}
 	clSend, clBatch, err := benchio.MakeUDPSender(cliSock, opts.sendmmsg, opts.gso, counts, nil)

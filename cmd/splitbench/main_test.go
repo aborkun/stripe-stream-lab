@@ -52,13 +52,18 @@ func TestAssembleResultMetrics(t *testing.T) {
 		Rebuilt:     2500,
 	}
 	link := linkReport{
-		WallSec:     2.0,
-		UserSec:     0.16,
-		SysSec:      0.08,
-		UpRxPkts:    20000,
-		UpTxPkts:    16000,
-		UpLossDrop:  4000,
-		UpQueueDrop: 0,
+		WallSec:      2.0,
+		UserSec:      0.16,
+		SysSec:       0.08,
+		UpRxPkts:     20000,
+		UpTxPkts:     16000,
+		UpLossDrop:   4000,
+		UpQueueDrop:  0,
+		SockDrop:     2,
+		QueueP50Ms:   12.5,
+		QueueP95Ms:   42.0,
+		QueueMaxMs:   60.0,
+		LossBurstMax: 5,
 	}
 	snmp0 := benchio.UDPSnmp{RcvbufErrors: 10, SndbufErrors: 5, InErrors: 10}
 	snmp1 := benchio.UDPSnmp{RcvbufErrors: 13, SndbufErrors: 6, InErrors: 13}
@@ -91,6 +96,10 @@ func TestAssembleResultMetrics(t *testing.T) {
 	}
 	if res.GSOPkts != 19000 || math.Abs(res.PktsPerSyscall-40.0) > 1e-6 {
 		t.Fatalf("GSO=%d PktsPerSyscall=%.2f, want 19000 and 40.0", res.GSOPkts, res.PktsPerSyscall)
+	}
+	if res.LinkSockDrop != 2 || res.LinkQueueP50Ms != 12.5 || res.LinkQueueP95Ms != 42.0 || res.LinkQueueMaxMs != 60.0 || res.LinkLossBurstMax != 5 {
+		t.Fatalf("unexpected v2 link telemetry: sockDrop=%d q=%.1f/%.1f/%.1f burst=%d",
+			res.LinkSockDrop, res.LinkQueueP50Ms, res.LinkQueueP95Ms, res.LinkQueueMaxMs, res.LinkLossBurstMax)
 	}
 }
 

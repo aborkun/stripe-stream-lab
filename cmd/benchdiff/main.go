@@ -59,6 +59,7 @@ type benchRow struct {
 
 	UDPRcvbufErrors uint64  `json:"udp_rcvbuf_errors"`
 	UDPSndbufErrors uint64  `json:"udp_sndbuf_errors"`
+	LinkSockDrop    uint64  `json:"link_sock_drop"`
 	CPUStealPct     float64 `json:"cpu_steal_pct"`
 }
 
@@ -113,35 +114,37 @@ type cpuSplitStats struct {
 }
 
 type scenarioSummary struct {
-	key             scenarioKey
-	Scenario        string        `json:"scenario"`
-	Pairs           int           `json:"pairs"`
-	Bidir           bool          `json:"bidir,omitempty"`
-	HasSplitCPU     bool          `json:"has_split_cpu,omitempty"`
-	BeforeGoodput   distStats     `json:"before_goodput_mbps"`
-	AfterGoodput    distStats     `json:"after_goodput_mbps"`
-	PairedDeltaPct  float64       `json:"paired_median_delta_pct"`
-	Wins            int           `json:"wins"`
-	BeforeRevMed    float64       `json:"before_rev_goodput_mbps,omitempty"`
-	AfterRevMed     float64       `json:"after_rev_goodput_mbps,omitempty"`
-	RevDeltaPct     float64       `json:"rev_paired_median_delta_pct,omitempty"`
-	RevWins         int           `json:"rev_wins,omitempty"`
-	BeforePTOSum    uint64        `json:"before_pto_sum"`
-	AfterPTOSum     uint64        `json:"after_pto_sum"`
-	BeforeWireMed   float64       `json:"before_wire_ratio"`
-	AfterWireMed    float64       `json:"after_wire_ratio"`
-	BeforeCPU       cpuSplitStats `json:"before_cpu"`
-	AfterCPU        cpuSplitStats `json:"after_cpu"`
-	BeforeTXCPU     cpuSplitStats `json:"before_tx_cpu,omitempty"`
-	AfterTXCPU      cpuSplitStats `json:"after_tx_cpu,omitempty"`
-	BeforeRXCPU     cpuSplitStats `json:"before_rx_cpu,omitempty"`
-	AfterRXCPU      cpuSplitStats `json:"after_rx_cpu,omitempty"`
-	BeforeUDPRcvErr uint64        `json:"before_udp_rcvbuf_errors,omitempty"`
-	BeforeUDPSndErr uint64        `json:"before_udp_sndbuf_errors,omitempty"`
-	AfterUDPRcvErr  uint64        `json:"after_udp_rcvbuf_errors,omitempty"`
-	AfterUDPSndErr  uint64        `json:"after_udp_sndbuf_errors,omitempty"`
-	BeforeMaxSteal  float64       `json:"before_max_steal_pct,omitempty"`
-	AfterMaxSteal   float64       `json:"after_max_steal_pct,omitempty"`
+	key                scenarioKey
+	Scenario           string        `json:"scenario"`
+	Pairs              int           `json:"pairs"`
+	Bidir              bool          `json:"bidir,omitempty"`
+	HasSplitCPU        bool          `json:"has_split_cpu,omitempty"`
+	BeforeGoodput      distStats     `json:"before_goodput_mbps"`
+	AfterGoodput       distStats     `json:"after_goodput_mbps"`
+	PairedDeltaPct     float64       `json:"paired_median_delta_pct"`
+	Wins               int           `json:"wins"`
+	BeforeRevMed       float64       `json:"before_rev_goodput_mbps,omitempty"`
+	AfterRevMed        float64       `json:"after_rev_goodput_mbps,omitempty"`
+	RevDeltaPct        float64       `json:"rev_paired_median_delta_pct,omitempty"`
+	RevWins            int           `json:"rev_wins,omitempty"`
+	BeforePTOSum       uint64        `json:"before_pto_sum"`
+	AfterPTOSum        uint64        `json:"after_pto_sum"`
+	BeforeWireMed      float64       `json:"before_wire_ratio"`
+	AfterWireMed       float64       `json:"after_wire_ratio"`
+	BeforeCPU          cpuSplitStats `json:"before_cpu"`
+	AfterCPU           cpuSplitStats `json:"after_cpu"`
+	BeforeTXCPU        cpuSplitStats `json:"before_tx_cpu,omitempty"`
+	AfterTXCPU         cpuSplitStats `json:"after_tx_cpu,omitempty"`
+	BeforeRXCPU        cpuSplitStats `json:"before_rx_cpu,omitempty"`
+	AfterRXCPU         cpuSplitStats `json:"after_rx_cpu,omitempty"`
+	BeforeUDPRcvErr    uint64        `json:"before_udp_rcvbuf_errors,omitempty"`
+	BeforeUDPSndErr    uint64        `json:"before_udp_sndbuf_errors,omitempty"`
+	AfterUDPRcvErr     uint64        `json:"after_udp_rcvbuf_errors,omitempty"`
+	AfterUDPSndErr     uint64        `json:"after_udp_sndbuf_errors,omitempty"`
+	BeforeLinkSockDrop uint64        `json:"before_link_sock_drop,omitempty"`
+	AfterLinkSockDrop  uint64        `json:"after_link_sock_drop,omitempty"`
+	BeforeMaxSteal     float64       `json:"before_max_steal_pct,omitempty"`
+	AfterMaxSteal      float64       `json:"after_max_steal_pct,omitempty"`
 }
 
 type diffReport struct {
@@ -487,6 +490,7 @@ func summarizeScenario(k scenarioKey, label string, pairs []seedPair) scenarioSu
 		hasSplitCPU               bool
 		bRcvErr, bSndErr          uint64
 		aRcvErr, aSndErr          uint64
+		bSockDrop, aSockDrop      uint64
 		bMaxSteal, aMaxSteal      float64
 	)
 
@@ -533,32 +537,36 @@ func summarizeScenario(k scenarioKey, label string, pairs []seedPair) scenarioSu
 		bSndErr += p.before.UDPSndbufErrors
 		aRcvErr += p.after.UDPRcvbufErrors
 		aSndErr += p.after.UDPSndbufErrors
+		bSockDrop += p.before.LinkSockDrop
+		aSockDrop += p.after.LinkSockDrop
 		bMaxSteal = max(bMaxSteal, p.before.CPUStealPct)
 		aMaxSteal = max(aMaxSteal, p.after.CPUStealPct)
 	}
 
 	s := scenarioSummary{
-		key:             k,
-		Scenario:        label,
-		Pairs:           n,
-		Bidir:           k.bidir && len(bRevGP) > 0,
-		HasSplitCPU:     hasSplitCPU,
-		BeforeGoodput:   calcDist(bGP),
-		AfterGoodput:    calcDist(aGP),
-		PairedDeltaPct:  median(deltas),
-		Wins:            wins,
-		BeforePTOSum:    bPTOs,
-		AfterPTOSum:     aPTOs,
-		BeforeWireMed:   median(bWire),
-		AfterWireMed:    median(aWire),
-		BeforeCPU:       cpuSplitStats{User: median(bUser), Sys: median(bSys)},
-		AfterCPU:        cpuSplitStats{User: median(aUser), Sys: median(aSys)},
-		BeforeUDPRcvErr: bRcvErr,
-		BeforeUDPSndErr: bSndErr,
-		AfterUDPRcvErr:  aRcvErr,
-		AfterUDPSndErr:  aSndErr,
-		BeforeMaxSteal:  bMaxSteal,
-		AfterMaxSteal:   aMaxSteal,
+		key:                k,
+		Scenario:           label,
+		Pairs:              n,
+		Bidir:              k.bidir && len(bRevGP) > 0,
+		HasSplitCPU:        hasSplitCPU,
+		BeforeGoodput:      calcDist(bGP),
+		AfterGoodput:       calcDist(aGP),
+		PairedDeltaPct:     median(deltas),
+		Wins:               wins,
+		BeforePTOSum:       bPTOs,
+		AfterPTOSum:        aPTOs,
+		BeforeWireMed:      median(bWire),
+		AfterWireMed:       median(aWire),
+		BeforeCPU:          cpuSplitStats{User: median(bUser), Sys: median(bSys)},
+		AfterCPU:           cpuSplitStats{User: median(aUser), Sys: median(aSys)},
+		BeforeUDPRcvErr:    bRcvErr,
+		BeforeUDPSndErr:    bSndErr,
+		AfterUDPRcvErr:     aRcvErr,
+		AfterUDPSndErr:     aSndErr,
+		BeforeLinkSockDrop: bSockDrop,
+		AfterLinkSockDrop:  aSockDrop,
+		BeforeMaxSteal:     bMaxSteal,
+		AfterMaxSteal:      aMaxSteal,
 	}
 	if s.HasSplitCPU {
 		s.BeforeTXCPU = cpuSplitStats{User: median(bTXU), Sys: median(bTXS)}
@@ -622,6 +630,7 @@ func formatMarkdown(w io.Writer, rep diffReport) {
 	showBidir := false
 	showSplitCPU := false
 	var bRcv, bSnd, aRcv, aSnd uint64
+	var bSockDrop, aSockDrop uint64
 	var bSteal, aSteal float64
 	for _, s := range rep.Scenarios {
 		if s.Bidir {
@@ -634,6 +643,8 @@ func formatMarkdown(w io.Writer, rep diffReport) {
 		bSnd += s.BeforeUDPSndErr
 		aRcv += s.AfterUDPRcvErr
 		aSnd += s.AfterUDPSndErr
+		bSockDrop += s.BeforeLinkSockDrop
+		aSockDrop += s.AfterLinkSockDrop
 		bSteal = max(bSteal, s.BeforeMaxSteal)
 		aSteal = max(aSteal, s.AfterMaxSteal)
 	}
@@ -706,10 +717,17 @@ func formatMarkdown(w io.Writer, rep diffReport) {
 			rep.BeforeLabel, rep.UnmatchedBefore, rep.AfterLabel, rep.UnmatchedAfter,
 			rep.BeforeLabel, rep.DuplicateBefore, rep.AfterLabel, rep.DuplicateAfter)
 	}
-	if bRcv > 0 || bSnd > 0 || aRcv > 0 || aSnd > 0 || bSteal >= 1.0 || aSteal >= 1.0 {
-		fmt.Fprintf(w, "\n_Host diagnostics: UDP buf errors (rcv/snd) %s=%d/%d, %s=%d/%d; max CPU steal %s=%.2f%%, %s=%.2f%%._\n",
-			rep.BeforeLabel, bRcv, bSnd, rep.AfterLabel, aRcv, aSnd,
-			rep.BeforeLabel, bSteal, rep.AfterLabel, aSteal)
+	if bRcv > 0 || bSnd > 0 || aRcv > 0 || aSnd > 0 || bSockDrop > 0 || aSockDrop > 0 || bSteal >= 1.0 || aSteal >= 1.0 {
+		var parts []string
+		parts = append(parts, fmt.Sprintf("UDP buf errors (rcv/snd) %s=%d/%d, %s=%d/%d",
+			rep.BeforeLabel, bRcv, bSnd, rep.AfterLabel, aRcv, aSnd))
+		if bSockDrop > 0 || aSockDrop > 0 {
+			parts = append(parts, fmt.Sprintf("link_sock_drop %s=%d, %s=%d",
+				rep.BeforeLabel, bSockDrop, rep.AfterLabel, aSockDrop))
+		}
+		parts = append(parts, fmt.Sprintf("max CPU steal %s=%.2f%%, %s=%.2f%%",
+			rep.BeforeLabel, bSteal, rep.AfterLabel, aSteal))
+		fmt.Fprintf(w, "\n_Host diagnostics: %s._\n", strings.Join(parts, "; "))
 	}
 }
 

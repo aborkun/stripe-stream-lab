@@ -126,3 +126,24 @@ func TestCompareRowsBidirAndIgnoreCodec(t *testing.T) {
 		}
 	}
 }
+
+func TestLinkSockDropDiagnosticsFootnote(t *testing.T) {
+	beforeJSONL := `{"mode":"split","rate_mode":"fifo","codec":"auto","seed":1,"rate_mbps":200,"rtt_ms":100,"loss_pct":20,"goodput_mbps":140,"wire_ratio":1.30,"link_sock_drop":7}`
+	afterJSONL := `{"mode":"split","rate_mode":"fifo","codec":"auto","seed":1,"rate_mbps":200,"rtt_ms":100,"loss_pct":20,"goodput_mbps":150,"wire_ratio":1.28,"link_sock_drop":0}`
+
+	before, err := readRows(strings.NewReader(beforeJSONL))
+	if err != nil {
+		t.Fatalf("read before: %v", err)
+	}
+	after, err := readRows(strings.NewReader(afterJSONL))
+	if err != nil {
+		t.Fatalf("read after: %v", err)
+	}
+	rep := compareRows(before, after, diffOpts{beforeLabel: "Before", afterLabel: "After"})
+	var buf bytes.Buffer
+	formatMarkdown(&buf, rep)
+	md := buf.String()
+	if !strings.Contains(md, "link_sock_drop Before=7, After=0") {
+		t.Fatalf("expected link_sock_drop in diagnostics footnote, got:\n%s", md)
+	}
+}
