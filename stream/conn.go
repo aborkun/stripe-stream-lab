@@ -110,7 +110,11 @@ type Config struct {
 	// OnStripeRecovered, when set, is called on the receiver's loop goroutine
 	// each time a stripe with missing original packets is rebuilt via FEC.
 	OnStripeRecovered func(StripeRecovery)
-	Logf              func(string, ...any)
+	// RandSeed seeds the connection's internal PRNG (used for BBR ProbeBW
+	// initial cycle phase selection). Zero selects a wall-clock seed; any
+	// non-zero value makes the control-loop phase sequence deterministic.
+	RandSeed int64
+	Logf     func(string, ...any)
 }
 
 // StripeRecovery describes the receiver-side recovery outcome of one FEC-rebuilt stripe.
@@ -504,7 +508,7 @@ func newConn(cfg Config) *Conn {
 	if mss < 1200 {
 		mss = 1200 // not known yet: a typical path's
 	}
-	c.cc = newBBR(mss)
+	c.cc = newBBRSeeded(mss, cfg.RandSeed)
 	c.ackThresh, c.ackDelay = ackEvery, cfg.MaxAckDelay
 	c.crStart(cfg.Resume)
 	return c

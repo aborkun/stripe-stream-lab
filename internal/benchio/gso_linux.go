@@ -2,7 +2,7 @@
 
 //go:build linux && (amd64 || arm64)
 
-package main
+package benchio
 
 import (
 	"errors"
@@ -18,16 +18,18 @@ import (
 )
 
 const (
-	defaultGSO  = false
+	DefaultGSO  = false
 	maxGSOSegs  = 44
 	maxGSOBytes = 65507 // IPv4 max UDP payload (65535 - 20 IP - 8 UDP)
 )
 
-type gsoSender struct {
+// GSOSender coalesces compatible UDP packet runs using Linux UDP_SEGMENT (GSO)
+// with zero-loss permanent fallback to MMSGSender when unsupported.
+type GSOSender struct {
 	sk       *net.UDPConn
 	raw      syscall.RawConn
-	mmsg     *mmsgSender
-	counts   *batchCounters
+	mmsg     *MMSGSender
+	counts   *BatchCounters
 	disabled atomic.Bool
 
 	mu      sync.Mutex
@@ -46,20 +48,21 @@ type gsoSender struct {
 	sendMsgFn func(fd int, p, oob []byte, to unix.Sockaddr, flags int) (int, error)
 }
 
-func newGSOSender(sk *net.UDPConn, mmsg *mmsgSender, counts *batchCounters) (*gsoSender, error) {
+// NewGSOSender initializes a reusable zero-alloc UDP_SEGMENT sender for sk.
+func NewGSOSender(sk *net.UDPConn, mmsg *MMSGSender, counts *BatchCounters) (*GSOSender, error) {
 	raw, err := sk.SyscallConn()
 	if err != nil {
 		return nil, err
 	}
 	if mmsg == nil {
-		mmsg, err = newMMSGSender(sk, counts)
+		mmsg, err = NewMMSGSender(sk, counts)
 		if err != nil {
 			return nil, err
 		}
 	}
 	oobLen := unix.CmsgSpace(2)
 	cmsgOff := unix.CmsgLen(0)
-	s := &gsoSender{
+	s := &GSOSender{
 		sk:      sk,
 		raw:     raw,
 		mmsg:    mmsg,
@@ -88,7 +91,7 @@ func isGSOFallbackErr(err error) bool {
 		errors.Is(err, unix.EPERM)
 }
 
-func (s *gsoSender) writeLocked(fd uintptr) bool {
+func (s *GSOSender) writeLocked(fd uintptr) bool {
 	for {
 		var (
 			n   int
@@ -113,7 +116,7 @@ func (s *gsoSender) writeLocked(fd uintptr) bool {
 	}
 }
 
-func (s *gsoSender) sendGSORunLocked(payload []byte, segSize uint16) error {
+func (s *GSOSender) sendGSORunLocked(payload []byte, segSize uint16) error {
 	*(*uint16)(unsafe.Pointer(&s.oob[s.cmsgOff])) = segSize
 	s.payload = payload
 	s.sendErr = nil
@@ -126,7 +129,8 @@ func (s *gsoSender) sendGSORunLocked(payload []byte, segSize uint16) error {
 	return sendErr
 }
 
-func (s *gsoSender) sendBatch(ps [][]byte, peer *net.UDPAddr) error {
+// SendBatch transmits ps using UDP_SEGMENT GSO where eligible and sendmmsg otherwise.
+func (s *GSOSender) SendBatch(ps [][]byte, peer *net.UDPAddr) error {
 	if len(ps) == 0 {
 		return nil
 	}

@@ -2,7 +2,7 @@
 
 //go:build windows
 
-package main
+package benchio
 
 import (
 	"time"
@@ -10,12 +10,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func processCPUTime() (time.Duration, error) {
-	u, s, err := processCPUTimeSplit()
+// ProcessCPUTime returns total process user+kernel CPU time.
+func ProcessCPUTime() (time.Duration, error) {
+	u, s, err := ProcessCPUTimeSplit()
 	return u + s, err
 }
 
-func processCPUTimeSplit() (time.Duration, time.Duration, error) {
+// ProcessCPUTimeSplit returns process user and kernel CPU time via GetProcessTimes.
+func ProcessCPUTimeSplit() (time.Duration, time.Duration, error) {
 	var creation, exit, kernel, user windows.Filetime
 	if err := windows.GetProcessTimes(windows.CurrentProcess(), &creation, &exit, &kernel, &user); err != nil {
 		return 0, 0, err

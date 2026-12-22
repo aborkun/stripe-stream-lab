@@ -2,7 +2,7 @@
 
 //go:build linux && (amd64 || arm64)
 
-package main
+package benchio
 
 import (
 	"fmt"
@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	defaultSendMmsg = true
+	DefaultSendMmsg = true
 	sendmmsgChunk   = 64
 )
 
@@ -27,25 +27,27 @@ type mmsghdr struct {
 	_   uint32
 }
 
-type mmsgSender struct {
+// MMSGSender batches UDP datagram transmissions via Linux sendmmsg(2).
+type MMSGSender struct {
 	raw     syscall.RawConn
 	mu      sync.Mutex
 	msgs    [sendmmsgChunk]mmsghdr
 	iovs    [sendmmsgChunk]unix.Iovec
 	sa      unix.RawSockaddrInet4
-	counts  *batchCounters
+	counts  *BatchCounters
 	writeFn func(uintptr) bool
 	off     int
 	n       int
 	sendErr error
 }
 
-func newMMSGSender(sk *net.UDPConn, counts *batchCounters) (*mmsgSender, error) {
+// NewMMSGSender initializes a reusable zero-alloc sendmmsg sender for sk.
+func NewMMSGSender(sk *net.UDPConn, counts *BatchCounters) (*MMSGSender, error) {
 	raw, err := sk.SyscallConn()
 	if err != nil {
 		return nil, err
 	}
-	s := &mmsgSender{raw: raw, counts: counts}
+	s := &MMSGSender{raw: raw, counts: counts}
 	s.sa.Family = unix.AF_INET
 	for i := range s.msgs {
 		s.msgs[i].Hdr.Iov = &s.iovs[i]
@@ -55,7 +57,7 @@ func newMMSGSender(sk *net.UDPConn, counts *batchCounters) (*mmsgSender, error) 
 	return s, nil
 }
 
-func (s *mmsgSender) writeLocked(fd uintptr) bool {
+func (s *MMSGSender) writeLocked(fd uintptr) bool {
 	for s.off < s.n {
 		r1, _, errno := unix.Syscall6(
 			unix.SYS_SENDMMSG,
@@ -98,7 +100,8 @@ func htons(v uint16) uint16 {
 
 var zeroByte byte
 
-func (s *mmsgSender) sendBatch(ps [][]byte, peer *net.UDPAddr) error {
+// SendBatch transmits ps in sendmmsg chunks of up to 64 datagrams.
+func (s *MMSGSender) SendBatch(ps [][]byte, peer *net.UDPAddr) error {
 	if len(ps) == 0 {
 		return nil
 	}
@@ -109,7 +112,7 @@ func (s *mmsgSender) sendBatch(ps [][]byte, peer *net.UDPAddr) error {
 	return s.sendChunks(ps, peer)
 }
 
-func (s *mmsgSender) sendChunks(ps [][]byte, peer *net.UDPAddr) error {
+func (s *MMSGSender) sendChunks(ps [][]byte, peer *net.UDPAddr) error {
 	if len(ps) == 0 {
 		return nil
 	}

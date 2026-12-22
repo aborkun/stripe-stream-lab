@@ -2,7 +2,7 @@
 
 //go:build linux && (amd64 || arm64)
 
-package main
+package benchio
 
 import (
 	"bytes"
@@ -120,10 +120,10 @@ func runGSODeliveryCheck(t *testing.T, connected bool) {
 	defer rx.Close()
 	defer tx.Close()
 
-	var counts batchCounters
-	sender, err := newGSOSender(tx, nil, &counts)
+	var counts BatchCounters
+	sender, err := NewGSOSender(tx, nil, &counts)
 	if err != nil {
-		t.Fatalf("newGSOSender: %v", err)
+		t.Fatalf("NewGSOSender: %v", err)
 	}
 
 	// 1. 50 x 1300B -> 2 GSO runs (44 + 6)
@@ -147,14 +147,14 @@ func runGSODeliveryCheck(t *testing.T, connected bool) {
 
 	verifyPacketsDelivered(t, rx, expected, func() error {
 		for _, b := range batches {
-			if err := sender.sendBatch(b, peer); err != nil {
+			if err := sender.SendBatch(b, peer); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
 
-	st := counts.snap()
+	st := counts.Snap()
 	if st.GSOFallbacks != 0 {
 		t.Fatalf("connected=%v unexpected GSOFallbacks=%d (does loopback support UDP_SEGMENT?)", connected, st.GSOFallbacks)
 	}
@@ -181,15 +181,15 @@ func runGSODeliveryCheck(t *testing.T, connected bool) {
 	steady := makeSizedBatch(append(makeUniformSizes(16, 1300), 512), 9000)
 	buf := make([]byte, 4096)
 	allocs := testing.AllocsPerRun(50, func() {
-		if err := sender.sendBatch(steady, peer); err != nil {
-			t.Fatalf("alloc test sendBatch: %v", err)
+		if err := sender.SendBatch(steady, peer); err != nil {
+			t.Fatalf("alloc test SendBatch: %v", err)
 		}
 		for range steady {
 			_, _ = rx.Read(buf)
 		}
 	})
 	if allocs != 0 {
-		t.Fatalf("connected=%v GSO sendBatch allocs/run = %.1f, want 0", connected, allocs)
+		t.Fatalf("connected=%v GSO SendBatch allocs/run = %.1f, want 0", connected, allocs)
 	}
 }
 
@@ -218,10 +218,10 @@ func TestGSOFallbackZeroLoss(t *testing.T) {
 			defer rx.Close()
 			defer tx.Close()
 
-			var counts batchCounters
-			sender, err := newGSOSender(tx, nil, &counts)
+			var counts BatchCounters
+			sender, err := NewGSOSender(tx, nil, &counts)
 			if err != nil {
-				t.Fatalf("newGSOSender: %v", err)
+				t.Fatalf("NewGSOSender: %v", err)
 			}
 
 			// Allow first GSO run (44 pkts) to succeed, then fail the second run (6 pkts)
@@ -239,10 +239,10 @@ func TestGSOFallbackZeroLoss(t *testing.T) {
 			expected := append(append([][]byte(nil), b1...), b2...)
 
 			verifyPacketsDelivered(t, rx, expected, func() error {
-				if err := sender.sendBatch(b1, peer); err != nil {
+				if err := sender.SendBatch(b1, peer); err != nil {
 					return err
 				}
-				return sender.sendBatch(b2, peer)
+				return sender.SendBatch(b2, peer)
 			})
 
 			if !sender.disabled.Load() {
@@ -251,7 +251,7 @@ func TestGSOFallbackZeroLoss(t *testing.T) {
 			if got := calls.Load(); got != 2 {
 				t.Fatalf("sendMsgFn calls = %d, want 2 (must not retry GSO after disable)", got)
 			}
-			st := counts.snap()
+			st := counts.Snap()
 			if st.GSOFallbacks != 1 {
 				t.Fatalf("GSOFallbacks = %d, want 1", st.GSOFallbacks)
 			}

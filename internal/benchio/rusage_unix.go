@@ -2,7 +2,7 @@
 
 //go:build unix
 
-package main
+package benchio
 
 import (
 	"time"
@@ -10,12 +10,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func processCPUTime() (time.Duration, error) {
-	u, s, err := processCPUTimeSplit()
+// ProcessCPUTime returns total process user+sys CPU time.
+func ProcessCPUTime() (time.Duration, error) {
+	u, s, err := ProcessCPUTimeSplit()
 	return u + s, err
 }
 
-func processCPUTimeSplit() (user, sys time.Duration, err error) {
+// ProcessCPUTimeSplit returns process user and system CPU time via getrusage(2).
+func ProcessCPUTimeSplit() (user, sys time.Duration, err error) {
 	var ru unix.Rusage
 	if err := unix.Getrusage(unix.RUSAGE_SELF, &ru); err != nil {
 		return 0, 0, err

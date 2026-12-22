@@ -347,3 +347,59 @@ func TestAStaleShortestRoundTripIsMeasuredNotAssumed(t *testing.T) {
 		t.Fatal("a sample as short as the minimum, and ProbeRTT all the same")
 	}
 }
+
+func TestBBRDeterministicRandSeed(t *testing.T) {
+	const seed int64 = 4242
+	start := time.Unix(1_700_000_000, 0)
+
+	collect := func(b *bbr, n int) []int {
+		seq := make([]int, n)
+		for i := range seq {
+			b.enterProbeBW(start.Add(time.Duration(i) * time.Second))
+			if b.cycleIdx < 2 || b.cycleIdx >= len(probeBWGains) {
+				t.Fatalf("step %d: cycleIdx=%d out of [2, %d)", i, b.cycleIdx, len(probeBWGains))
+			}
+			seq[i] = b.cycleIdx
+		}
+		return seq
+	}
+
+	b1 := newBBRSeeded(1200, seed)
+	b2 := newBBRSeeded(1200, seed)
+	seq1 := collect(b1, 32)
+	seq2 := collect(b2, 32)
+	for i := range seq1 {
+		if seq1[i] != seq2[i] {
+			t.Fatalf("seeded BBR mismatch at step %d: %d vs %d", i, seq1[i], seq2[i])
+		}
+	}
+
+	// Verify Config.RandSeed wires identically into Conn.cc.
+	c1 := newConn(Config{Client: true, RandSeed: seed})
+	c2 := newConn(Config{Client: true, RandSeed: seed})
+	cseq1 := collect(c1.cc, 32)
+	cseq2 := collect(c2.cc, 32)
+	for i := range seq1 {
+		if cseq1[i] != seq1[i] || cseq2[i] != seq1[i] {
+			t.Fatalf("Config.RandSeed mismatch at step %d: conn1=%d conn2=%d want=%d", i, cseq1[i], cseq2[i], seq1[i])
+		}
+	}
+
+	// Different non-zero seed produces a different cycle sequence.
+	bOther := newBBRSeeded(1200, seed+99991)
+	other := collect(bOther, 32)
+	same := true
+	for i := range seq1 {
+		if seq1[i] != other[i] {
+			same = false
+			break
+		}
+	}
+	if same {
+		t.Fatalf("distinct seeds produced identical 32-step ProbeBW cycleIdx sequence: %v", seq1)
+	}
+
+	// Zero seed falls back to wall-clock seeding and produces valid indices.
+	cZero := newConn(Config{Client: true, RandSeed: 0})
+	_ = collect(cZero.cc, 8)
+}

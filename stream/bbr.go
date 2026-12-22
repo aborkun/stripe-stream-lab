@@ -134,7 +134,14 @@ func (m bbrMode) String() string {
 var probeBWGains = [8]float64{1.25, 0.75, 1, 1, 1, 1, 1, 1}
 
 func newBBR(mss int) *bbr {
-	b := &bbr{mss: mss, initCwnd: initCwndPackets * mss, rng: rand.New(rand.NewSource(time.Now().UnixNano()))}
+	return newBBRSeeded(mss, 0)
+}
+
+func newBBRSeeded(mss int, seed int64) *bbr {
+	if seed == 0 {
+		seed = time.Now().UnixNano()
+	}
+	b := &bbr{mss: mss, initCwnd: initCwndPackets * mss, rng: rand.New(rand.NewSource(seed))}
 	b.enterStartup()
 	return b
 }

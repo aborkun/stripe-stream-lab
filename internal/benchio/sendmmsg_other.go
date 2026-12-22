@@ -2,22 +2,25 @@
 
 //go:build !(linux && (amd64 || arm64))
 
-package main
+package benchio
 
 import "net"
 
-const defaultSendMmsg = false
+const DefaultSendMmsg = false
 
-type mmsgSender struct {
+// MMSGSender falls back to per-packet UDP writes on non-Linux targets.
+type MMSGSender struct {
 	sk     *net.UDPConn
-	counts *batchCounters
+	counts *BatchCounters
 }
 
-func newMMSGSender(sk *net.UDPConn, counts *batchCounters) (*mmsgSender, error) {
-	return &mmsgSender{sk: sk, counts: counts}, nil
+// NewMMSGSender constructs a fallback sender on non-Linux platforms.
+func NewMMSGSender(sk *net.UDPConn, counts *BatchCounters) (*MMSGSender, error) {
+	return &MMSGSender{sk: sk, counts: counts}, nil
 }
 
-func (s *mmsgSender) sendBatch(ps [][]byte, peer *net.UDPAddr) error {
+// SendBatch writes each packet individually and updates batch counters.
+func (s *MMSGSender) SendBatch(ps [][]byte, peer *net.UDPAddr) error {
 	if len(ps) == 0 {
 		return nil
 	}

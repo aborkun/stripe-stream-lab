@@ -2,7 +2,7 @@
 
 //go:build linux && (amd64 || arm64)
 
-package main
+package benchio
 
 import (
 	"bytes"
@@ -66,10 +66,10 @@ func runBatchDeliveryCheck(t *testing.T, connected bool) {
 	defer tx.Close()
 	_ = tx.SetWriteBuffer(4 << 20)
 
-	var counts batchCounters
-	sender, err := newMMSGSender(tx, &counts)
+	var counts BatchCounters
+	sender, err := NewMMSGSender(tx, &counts)
 	if err != nil {
-		t.Fatalf("newMMSGSender: %v", err)
+		t.Fatalf("NewMMSGSender: %v", err)
 	}
 
 	sizes := []int{1, 17, 64, 150}
@@ -100,8 +100,8 @@ func runBatchDeliveryCheck(t *testing.T, connected bool) {
 	}()
 
 	for i, batch := range batches {
-		if err := sender.sendBatch(batch, peer); err != nil {
-			t.Fatalf("sendBatch(%d): %v", sizes[i], err)
+		if err := sender.SendBatch(batch, peer); err != nil {
+			t.Fatalf("SendBatch(%d): %v", sizes[i], err)
 		}
 	}
 	if err := <-readErr; err != nil {
@@ -133,7 +133,7 @@ func runBatchDeliveryCheck(t *testing.T, connected bool) {
 		t.Fatalf("unique packets delivered=%d want %d", len(seen), len(expected))
 	}
 
-	st := counts.snap()
+	st := counts.Snap()
 	if st.BatchCalls != int64(len(sizes)) {
 		t.Fatalf("BatchCalls=%d want %d", st.BatchCalls, len(sizes))
 	}
@@ -147,15 +147,15 @@ func runBatchDeliveryCheck(t *testing.T, connected bool) {
 	small := makeTestBatch(8, 9999)
 	buf := make([]byte, 4096)
 	allocs := testing.AllocsPerRun(50, func() {
-		if err := sender.sendBatch(small, peer); err != nil {
-			t.Fatalf("alloc test sendBatch: %v", err)
+		if err := sender.SendBatch(small, peer); err != nil {
+			t.Fatalf("alloc test SendBatch: %v", err)
 		}
 		for range small {
 			_, _ = rx.Read(buf)
 		}
 	})
 	if allocs != 0 {
-		t.Fatalf("connected=%v sendBatch allocs/run = %.1f, want 0", connected, allocs)
+		t.Fatalf("connected=%v SendBatch allocs/run = %.1f, want 0", connected, allocs)
 	}
 }
 
