@@ -16,7 +16,7 @@ func TestByteQueueAgainstASlice(t *testing.T) {
 	var ref []byte
 	next := byte(0)
 	for step := 0; step < 20000; step++ {
-		switch rng.Intn(4) {
+		switch rng.Intn(5) {
 		case 0:
 			p := make([]byte, rng.Intn(3*queueChunk/2))
 			for i := range p {
@@ -47,6 +47,14 @@ func TestByteQueueAgainstASlice(t *testing.T) {
 				t.Fatalf("step %d: read %d, want %d", step, m, want)
 			}
 			ref = ref[m:]
+		case 4:
+			n := rng.Intn(len(ref) + 2)
+			got := q.takeAppend([]byte("y"), n)
+			want := min(n, len(ref))
+			if len(got) != 1+want || got[0] != 'y' || !bytes.Equal(got[1:], ref[:want]) {
+				t.Fatalf("step %d: takeAppend(%d) differs", step, n)
+			}
+			ref = ref[want:]
 		}
 		if q.len() != len(ref) {
 			t.Fatalf("step %d: len %d, want %d", step, q.len(), len(ref))

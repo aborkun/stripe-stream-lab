@@ -276,8 +276,7 @@ func (s *Stream) sendLimit(left uint64) uint64 {
 // are the packet's now. A writer waiting for room is woken when the turn
 // ends (Conn.wakeWriters).
 func (s *Stream) takeBytes(b []byte, n uint64) []byte {
-	b = s.sendQ.appendAt(b, 0, int(n))
-	s.sendQ.discard(int(n))
+	b = s.sendQ.takeAppend(b, int(n))
 	s.sendNext += n
 	s.unacked += n
 	if !s.fed {
