@@ -443,7 +443,7 @@ func dump(t *testing.T, name string, c *Conn) {
 		s.mu.Lock()
 		t.Logf("  %s stream %d local %v addr %q: sent %d (%d not yet there) buf %d wclosed %v finSent %v finAcked %v peerMax %d open %v/%v | recv next %d high %d max %d fin %v/%d segs %d readBuf %d consumed %d err %v",
 			name, id, s.local, s.addr, s.sendNext, s.unacked, s.sendQ.len(), s.writeClosed, s.finSent, s.finAcked, s.peerMax, s.openSent, s.openAcked,
-			s.recvNext, s.recvHigh, s.recvMax, s.finRecv, s.recvFinOff, len(s.segs), s.readQ.len(), s.consumed, s.err)
+			s.recvNext, s.recvHigh, s.recvMax, s.finRecv, s.recvFinOff, s.segCount, s.readQ.len(), s.consumed, s.err)
 		s.mu.Unlock()
 	}
 }
@@ -815,8 +815,8 @@ func TestReassemblyOfOverlappingPieces(t *testing.T) {
 			c.onStreamData(s, uint64(p.off), data[p.off:p.end], p.end == len(data))
 		}
 		got := s.readQ.appendAt(nil, 0, s.readQ.len())
-		if !bytes.Equal(got, data) || len(s.segs) != 0 {
-			t.Fatalf("round %d: %d bytes delivered of %d, %d segments left", round, len(got), len(data), len(s.segs))
+		if !bytes.Equal(got, data) || s.segCount != 0 {
+			t.Fatalf("round %d: %d bytes delivered of %d, %d segments left", round, len(got), len(data), s.segCount)
 		}
 	}
 	// A retransmission that starts where a shorter piece did and goes further:

@@ -36,29 +36,32 @@ type Stream struct {
 	finAcked    bool
 	fed         bool // the turn under way took bytes from it (Conn.fed)
 	peerMax     uint64
-	peerTold    bool // the peer has said how far this stream may go (fMaxData), not only where streams begin
+	peerTold    bool   // the peer has said how far this stream may go (fMaxData), not only where streams begin
+	heardAt     uint64 // sendNext when the peer last said it (sendLimit)
 	openSent    bool
 	openAcked   bool
 	idExposed   bool // Conn.run-only: true once any frame naming this stream ID has been emitted
 
-	// Receiving: readQ holds bytes in order not yet read; segs, bytes that
-	// arrived ahead of a gap.
+	// Receiving: readQ holds bytes in order not yet read; segBlocks holds
+	// out-of-order segments ahead of a gap in sorted fixed-size blocks.
 	readQ      byteQueue
 	readClosed bool
 	consumed   uint64
 	recvNext   uint64
 	recvHigh   uint64
 	recvMax    uint64
+	// What the reader had read when this end last said how far the peer may
+	// send, and how far it reads before it says so again (queueWindowUpdates).
+	said, step uint64
 	// What the reader takes: the most it has read in one round trip, halved
 	// for each round trip since, and what it had read, and when, as the
 	// round trip now being counted began (readerPace).
 	pace       uint64
 	took       uint64
 	tookAt     time.Time
-	segs         []segment     // min-heap by offset
-	segSeen      []segOffEntry // open-addressed table for duplicate-offset dedup (allocated lazily)
-	segGen       uint32        // generation counter for O(1) clearing of segSeen
-	segSeenCount int
+	segBlocks  []segIndex // sorted blocks by minOff; blocks[i].maxOff < blocks[i+1].minOff
+	segCount   int        // total buffered out-of-order segments
+	segHint    int        // last accessed block index for O(1) interleaved inserts
 	finRecv    bool
 	recvFinOff uint64
 
@@ -75,7 +78,7 @@ type Stream struct {
 // newStream is called with the connection's mu held.
 func newStream(c *Conn, id uint64, addr string, local bool) *Stream {
 	s := &Stream{c: c, id: id, addr: addr, local: local,
-		peerMax: c.peerWindow, recvMax: c.cfg.StreamWindow}
+		peerMax: c.peerWindow, recvMax: c.cfg.StreamWindow, step: max(c.cfg.ConnWindow/windowStep, 1)}
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }
@@ -134,7 +137,7 @@ func (s *Stream) Read(p []byte) (int, error) {
 			if !s.resetRecv && !s.resetSent { // a reset stream's was counted when it was reset
 				s.consumed += uint64(n)
 			}
-			if s.recvLimit() >= s.recvMax+s.window()/windowStep {
+			if s.recvLimit() >= s.recvMax+s.window()/windowStep || s.consumed >= s.said+s.step {
 				s.c.signal() // time to let the peer send more
 			}
 			return n, nil
@@ -243,17 +246,30 @@ func (s *Stream) finQueued() bool { return s.writeClosed }
 
 func (s *Stream) finOff() uint64 { return s.sendNext + uint64(s.sendQ.len()) }
 
-func (s *Stream) hasSendable(connCredit bool) bool {
+// hasSendable: left is what the connection's credit has unspent.
+func (s *Stream) hasSendable(left uint64) bool {
 	if s.resetSent || s.resetRecv {
 		return false
 	}
 	if s.local && !s.openSent {
 		return true
 	}
-	if s.sendNext < s.finOff() && s.sendNext < s.peerMax && connCredit {
+	if s.sendNext < s.finOff() && s.sendNext < s.sendLimit(left) {
 		return true
 	}
 	return s.writeClosed && !s.finSent && s.sendNext == s.finOff()
+}
+
+// sendLimit is how far the stream may be sent, left being what the
+// connection's credit has unspent: as far as the peer lets it, and since
+// the peer last said so, no more than a quarter of what the other streams
+// leave. A peer speaks of a stream as its reader reads, and of one nobody
+// reads says nothing; what was let through for it stands, as the peer
+// cannot take it back. Each such stream, opened and never read or read
+// and then paused, takes a quarter of what is left at the most, and
+// however many there are the rest are still sent to.
+func (s *Stream) sendLimit(left uint64) uint64 {
+	return min(s.peerMax, s.sendNext+left, s.heardAt+(left+s.sendNext-s.heardAt)/4)
 }
 
 // takeBytes appends the next n bytes to send to b and lets go of them: they
@@ -273,13 +289,29 @@ func (s *Stream) takeBytes(b []byte, n uint64) []byte {
 
 func (s *Stream) consumedTotal() uint64 { return s.consumed }
 
+// releaseSegmentsLocked drops all buffered out-of-order segments and releases
+// their pooled blocks and ref-counted FEC decode buffers.
+func (s *Stream) releaseSegmentsLocked() {
+	for i := range s.segBlocks {
+		b := s.segBlocks[i].b
+		for j := b.head; j < b.tail; j++ {
+			b.segs[j].owner.put()
+			b.segs[j] = segment{}
+		}
+		b.head, b.tail = 0, 0
+		segBlockPool.Put(b)
+		s.segBlocks[i] = segIndex{}
+	}
+	s.segBlocks = nil
+	s.segCount = 0
+	s.segHint = 0
+}
+
 // writeOffLocked takes all that has arrived of a stream that is reset as read,
 // for the connection's window, and drops what waited behind a gap.
 func (s *Stream) writeOffLocked() {
 	s.consumed = max(s.consumed, s.recvHigh)
-	s.segs = nil
-	s.segSeen = nil
-	s.segSeenCount = 0
+	s.releaseSegmentsLocked()
 }
 
 // recvLimit is how far the peer may send: the stream's window beyond what
@@ -345,195 +377,236 @@ func (s *Stream) readerPace(now time.Time, rtt time.Duration) {
 	s.took, s.tookAt = s.consumed, now
 }
 
+const (
+	segBlockCap    = 64
+	borrowMinBytes = 256
+)
+
 // segment is bytes that arrived ahead of a gap, kept until the gap fills.
+// owner, when non-nil, holds a reference on a pooled FEC decode result backing b.
 type segment struct {
-	off uint64
-	b   []byte
+	off   uint64
+	b     []byte
+	owner *stripeDecodeResult
 }
 
-func segLess(a, b segment) bool {
-	return a.off < b.off || (a.off == b.off && len(a.b) > len(b.b))
+type segBlock struct {
+	head, tail int
+	segs       [segBlockCap]segment
 }
 
-type segOffEntry struct {
-	off uint64
-	len int32
-	gen uint32
+type segIndex struct {
+	minOff uint64
+	b      *segBlock
 }
 
-func segHash(off uint64, mask uint64) uint64 {
-	return ((off * 0x9e3779b97f4a7c15) >> 32) & mask
+var segBlockPool = sync.Pool{New: func() any { return new(segBlock) }}
+
+func getSegBlock() *segBlock {
+	b := segBlockPool.Get().(*segBlock)
+	b.head, b.tail = 0, 0
+	return b
 }
 
-func (s *Stream) resetSegSeen() {
-	if len(s.segSeen) == 0 {
+func makeSegment(off uint64, data []byte, owner *stripeDecodeResult) segment {
+	if len(data) >= borrowMinBytes {
+		if owner != nil {
+			owner.refs++
+		}
+		return segment{off: off, b: data, owner: owner}
+	}
+	return segment{off: off, b: append([]byte(nil), data...)}
+}
+
+// keepSegment keeps data at off in offset order: duplicate offsets keep only
+// strictly longer copies. Slices >= borrowMinBytes are borrowed without copying
+// (ref-counting owner when backed by a pooled FEC decode result).
+func (s *Stream) keepSegment(off uint64, data []byte, owner *stripeDecodeResult) {
+	nBlocks := len(s.segBlocks)
+	if nBlocks == 0 {
+		b := getSegBlock()
+		b.segs[0] = makeSegment(off, data, owner)
+		b.tail = 1
+		s.segBlocks = append(s.segBlocks, segIndex{minOff: off, b: b})
+		s.segCount = 1
+		s.segHint = 0
 		return
 	}
-	if len(s.segSeen) > 8192 {
-		s.segSeen = nil
-		s.segSeenCount = 0
+
+	// Fast path 1: strictly ascending append (common wire arrival order).
+	last := s.segBlocks[nBlocks-1].b
+	if off > last.segs[last.tail-1].off {
+		sg := makeSegment(off, data, owner)
+		if last.tail < segBlockCap {
+			last.segs[last.tail] = sg
+			last.tail++
+		} else {
+			nb := getSegBlock()
+			nb.segs[0] = sg
+			nb.tail = 1
+			s.segBlocks = append(s.segBlocks, segIndex{minOff: off, b: nb})
+			s.segHint = nBlocks
+		}
+		s.segCount++
 		return
 	}
-	s.segGen++
-	if s.segGen == 0 {
-		clear(s.segSeen)
-		s.segGen = 1
+
+	// Fast path 2: strictly descending prepend (reverse-order arrivals).
+	if off < s.segBlocks[0].minOff {
+		sg := makeSegment(off, data, owner)
+		first := s.segBlocks[0].b
+		if first.head > 0 {
+			first.head--
+			first.segs[first.head] = sg
+			s.segBlocks[0].minOff = off
+		} else {
+			nb := getSegBlock()
+			nb.head = segBlockCap - 1
+			nb.tail = segBlockCap
+			nb.segs[nb.head] = sg
+			s.segBlocks = append(s.segBlocks, segIndex{})
+			copy(s.segBlocks[1:], s.segBlocks)
+			s.segBlocks[0] = segIndex{minOff: off, b: nb}
+			s.segHint = 0
+		}
+		s.segCount++
+		return
 	}
-	s.segSeenCount = 0
+
+	// General case: off lies within [segBlocks[0].minOff, last.maxOff].
+	// Check segHint (and segHint+1) first for O(1) interleaved stripe rebuilds.
+	bi := -1
+	if h := s.segHint; h >= 0 && h < nBlocks && off >= s.segBlocks[h].minOff {
+		if h+1 == nBlocks || off < s.segBlocks[h+1].minOff {
+			bi = h
+		} else if h+1 < nBlocks && off >= s.segBlocks[h+1].minOff && (h+2 == nBlocks || off < s.segBlocks[h+2].minOff) {
+			bi = h + 1
+		}
+	}
+	if bi < 0 {
+		lo, hi := 0, nBlocks
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if s.segBlocks[mid].minOff <= off {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		bi = lo - 1
+	}
+	s.segHint = bi
+
+	b := s.segBlocks[bi].b
+	lo, hi := b.head, b.tail
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if b.segs[mid].off < off {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < b.tail && b.segs[lo].off == off {
+		if len(b.segs[lo].b) < len(data) {
+			oldOwner := b.segs[lo].owner
+			b.segs[lo] = makeSegment(off, data, owner)
+			oldOwner.put()
+		}
+		return
+	}
+
+	sg := makeSegment(off, data, owner)
+	if b.tail-b.head == segBlockCap {
+		const mid = segBlockCap / 2
+		nb := getSegBlock()
+		copy(nb.segs[:segBlockCap-mid], b.segs[mid:segBlockCap])
+		clear(b.segs[mid:segBlockCap])
+		b.tail = mid
+		nb.head = 0
+		nb.tail = segBlockCap - mid
+		s.segBlocks = append(s.segBlocks, segIndex{})
+		copy(s.segBlocks[bi+2:], s.segBlocks[bi+1:])
+		s.segBlocks[bi+1] = segIndex{minOff: nb.segs[0].off, b: nb}
+		if lo > mid {
+			b = nb
+			lo -= mid
+			bi++
+			s.segHint = bi
+		}
+	}
+
+	if b.tail < segBlockCap && (b.head == 0 || b.tail-lo <= lo-b.head) {
+		copy(b.segs[lo+1:b.tail+1], b.segs[lo:b.tail])
+		b.segs[lo] = sg
+		b.tail++
+	} else {
+		copy(b.segs[b.head-1:lo-1], b.segs[b.head:lo])
+		b.head--
+		b.segs[lo-1] = sg
+	}
+	s.segCount++
 }
 
-func (s *Stream) segSeenGrow(minCap int) {
-	newCap := len(s.segSeen) * 2
-	if newCap < minCap {
-		newCap = minCap
-	}
-	// If pruning already-delivered offsets (<= recvNext) leaves the table sparse,
-	// keep the current capacity instead of doubling needlessly.
-	if len(s.segSeen) >= minCap {
-		live := 0
-		gen := s.segGen
-		for i := range s.segSeen {
-			if s.segSeen[i].gen == gen && s.segSeen[i].off > s.recvNext {
-				live++
-			}
-		}
-		if live*4 < len(s.segSeen) {
-			newCap = len(s.segSeen)
-		}
-	}
-	tbl := make([]segOffEntry, newCap)
-	mask := uint64(newCap - 1)
-	gen := s.segGen
-	if gen == 0 {
-		gen = 1
-		s.segGen = 1
-	}
-	count := 0
-	for i := range s.segSeen {
-		e := s.segSeen[i]
-		if e.gen != gen || e.off <= s.recvNext {
-			continue
-		}
-		idx := segHash(e.off, mask)
-		for tbl[idx].gen == gen {
-			idx = (idx + 1) & mask
-		}
-		tbl[idx] = e
-		count++
-	}
-	s.segSeen = tbl
-	s.segSeenCount = count
-}
-
-func (s *Stream) segSeenCheckOrPut(off uint64, n int) bool {
-	if s.segSeenCount*2 >= len(s.segSeen) {
-		s.segSeenGrow(64)
-	}
-	tbl := s.segSeen
-	mask := uint64(len(tbl) - 1)
-	gen := s.segGen
-	idx := segHash(off, mask)
-	for {
-		e := &tbl[idx]
-		if e.gen != gen {
-			*e = segOffEntry{off: off, len: int32(n), gen: gen}
-			s.segSeenCount++
-			return true
-		}
-		if e.off == off {
-			if int(e.len) >= n {
-				return false
-			}
-			e.len = int32(n)
-			return true
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-// keepSegment keeps data at off in a min-heap ordered by offset: duplicate
-// offsets keep only strictly longer copies. When copyData is false and data is
-// large enough (>= 256 B) not to pin a packet for a tiny fragment, data is
-// borrowed directly from the immutable received packet without copying.
-func (s *Stream) keepSegment(off uint64, data []byte, copyData bool) {
-	const (
-		tableThreshold   = 16
-		borrowMinBytes   = 256
-	)
-	storeBytes := func(d []byte) []byte {
-		if !copyData && len(d) >= borrowMinBytes {
-			return d
-		}
-		return append([]byte(nil), d...)
-	}
-	if len(s.segSeen) == 0 {
-		for i := range s.segs {
-			if s.segs[i].off == off {
-				if len(s.segs[i].b) < len(data) {
-					s.segs[i].b = storeBytes(data)
-				}
-				return
-			}
-		}
-		if len(s.segs) >= tableThreshold {
-			if s.segGen == 0 {
-				s.segGen = 1
-			}
-			s.segSeenGrow(64)
-			for i := range s.segs {
-				s.segSeenCheckOrPut(s.segs[i].off, len(s.segs[i].b))
-			}
-		}
-	}
-	if len(s.segSeen) > 0 {
-		if !s.segSeenCheckOrPut(off, len(data)) {
-			return
-		}
-	}
-	sg := segment{off, storeBytes(data)}
-	i := len(s.segs)
-	s.segs = append(s.segs, sg)
-	for i > 0 {
-		p := (i - 1) >> 1
-		if !segLess(sg, s.segs[p]) {
-			break
-		}
-		s.segs[i] = s.segs[p]
-		i = p
-	}
-	s.segs[i] = sg
-}
-
-// popSegment removes and returns the lowest-offset segment from the min-heap.
-func (s *Stream) popSegment() segment {
-	top := s.segs[0]
-	last := len(s.segs) - 1
+func (s *Stream) retireFrontSegBlock(b *segBlock) {
+	b.head, b.tail = 0, 0
+	segBlockPool.Put(b)
+	last := len(s.segBlocks) - 1
 	if last == 0 {
-		s.segs[0] = segment{}
-		s.segs = s.segs[:0]
-		return top
+		s.segBlocks[0] = segIndex{}
+		s.segBlocks = s.segBlocks[:0]
+		if cap(s.segBlocks) > 256 {
+			s.segBlocks = nil
+		}
+		s.segHint = 0
+		return
 	}
-	x := s.segs[last]
-	s.segs[last] = segment{}
-	s.segs = s.segs[:last]
-	i := 0
-	for {
-		l := (i << 1) + 1
-		if l >= last {
-			break
-		}
-		c := l
-		if r := l + 1; r < last && segLess(s.segs[r], s.segs[l]) {
-			c = r
-		}
-		if !segLess(s.segs[c], x) {
-			break
-		}
-		s.segs[i] = s.segs[c]
-		i = c
+	copy(s.segBlocks, s.segBlocks[1:])
+	s.segBlocks[last] = segIndex{}
+	s.segBlocks = s.segBlocks[:last]
+	if s.segHint > 0 {
+		s.segHint--
 	}
-	s.segs[i] = x
-	return top
+}
+
+// popSegment removes and returns the lowest-offset segment.
+func (s *Stream) popSegment() segment {
+	b := s.segBlocks[0].b
+	sg := b.segs[b.head]
+	b.segs[b.head] = segment{}
+	b.head++
+	s.segCount--
+	if b.head == b.tail {
+		s.retireFrontSegBlock(b)
+	} else {
+		s.segBlocks[0].minOff = b.segs[b.head].off
+	}
+	return sg
+}
+
+// drainSegmentsLocked delivers buffered out-of-order segments now contiguous
+// with recvNext and releases any ref-counted FEC decode buffers they borrow.
+func (s *Stream) drainSegmentsLocked() {
+	for len(s.segBlocks) > 0 && s.segBlocks[0].minOff <= s.recvNext {
+		b := s.segBlocks[0].b
+		h, t := b.head, b.tail
+		for h < t && b.segs[h].off <= s.recvNext {
+			sg := &b.segs[h]
+			if e := sg.off + uint64(len(sg.b)); e > s.recvNext {
+				s.deliverLocked(sg.b[s.recvNext-sg.off:])
+			}
+			sg.owner.put()
+			*sg = segment{}
+			h++
+		}
+		s.segCount -= h - b.head
+		b.head = h
+		if h == t {
+			s.retireFrontSegBlock(b)
+		} else {
+			s.segBlocks[0].minOff = b.segs[h].off
+		}
+	}
 }
 
 // deliverLocked appends bytes that continue the stream in order.

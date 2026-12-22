@@ -281,3 +281,68 @@ func TestLateDataForAForgottenStreamIsTakenAsRead(t *testing.T) {
 		t.Fatalf("data for an unknown stream was taken as read: %d", c.connConsumedBase)
 	}
 }
+
+// Ten streams opened and never read cannot exhaust the connection window or
+// stall an active 11th stream on the same connection: sendLimit caps each
+// unread stream to a quarter of the remaining connection credit, and said/step
+// renews both stream and connection windows as the active stream reads.
+func TestUnreadStreamsDoNotStarveActiveStream(t *testing.T) {
+	const (
+		streamWin   = 256 << 10
+		connWin     = 4 * streamWin // 1 MiB
+		unreadBytes = 512 << 10     // > streamWin per unread stream
+		activeBytes = 3 * connWin   // 3 MiB: requires repeated window renewals
+	)
+	cl, sv, _, _ := pair(t, pathSpec{rate: 50e6 / 8, delay: 10 * time.Millisecond, queueLimit: 50 * time.Millisecond},
+		func(c *Config) { c.StreamWindow, c.ConnWindow = streamWin, connWin })
+
+	var unread []*Stream
+	for i := 0; i < 10; i++ {
+		s, err := cl.Open(fmt.Sprintf("unread:%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func(st *Stream) {
+			_, _ = st.Write(randomBytes(unreadBytes))
+			_ = st.CloseWrite()
+		}(s)
+		unread = append(unread, accept(t, sv, 2*time.Second))
+	}
+	// Let the 10 unread streams saturate their sendLimit share of connWin.
+	time.Sleep(400 * time.Millisecond)
+
+	var held uint64
+	for _, ss := range unread {
+		ss.mu.Lock()
+		held += ss.recvHigh - ss.consumed
+		ss.mu.Unlock()
+	}
+	if held == 0 || held >= connWin {
+		t.Fatalf("10 unread streams hold %d bytes of %d connWin (want 0 < held < connWin)", held, connWin)
+	}
+
+	// Open an active 11th stream and transfer 3x ConnWindow while all 10 remain unread.
+	active, err := cl.Open("active:11")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPayload := randomBytes(activeBytes)
+	go func() {
+		_, _ = active.Write(wantPayload)
+		_ = active.CloseWrite()
+	}()
+	activeRx := accept(t, sv, 5*time.Second)
+	_ = activeRx.SetReadDeadline(time.Now().Add(8 * time.Second))
+	got, err := io.ReadAll(activeRx)
+	if err != nil || len(got) != activeBytes {
+		t.Fatalf("active 11th stream delivered %d/%d bytes (err=%v) while 10 unread streams held %d/%d",
+			len(got), activeBytes, err, held, connWin)
+	}
+
+	// Reading one of the previously unread streams later resumes and completes it.
+	_ = unread[0].SetReadDeadline(time.Now().Add(5 * time.Second))
+	gotUnread, err := io.ReadAll(unread[0])
+	if err != nil || len(gotUnread) != unreadBytes {
+		t.Fatalf("resumed unread stream delivered %d/%d bytes (err=%v)", len(gotUnread), unreadBytes, err)
+	}
+}

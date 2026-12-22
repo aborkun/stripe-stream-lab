@@ -126,11 +126,11 @@ type StripeRecovery struct {
 }
 
 func (c *Config) defaults() {
-	if c.StreamWindow == 0 {
-		c.StreamWindow = defaultStreamWindow
-	}
 	if c.ConnWindow == 0 {
 		c.ConnWindow = defaultConnWindow
+	}
+	if c.StreamWindow == 0 {
+		c.StreamWindow = max(c.ConnWindow/4, 1)
 	}
 	if c.SendBuffer == 0 {
 		c.SendBuffer = 8 << 20
@@ -606,7 +606,7 @@ func (c *Conn) dump(now time.Time) string {
 		s.mu.Lock()
 		fmt.Fprintf(&b, "\n  stream %d local %v open %v/%v sent %d (%d not yet there) buf %d fin %v/%v/%v peerMax %d | recv next %d high %d max %d fin %v segs %d readBuf %d err %v",
 			id, s.local, s.openSent, s.openAcked, s.sendNext, s.unacked, s.sendQ.len(), s.writeClosed, s.finSent, s.finAcked, s.peerMax,
-			s.recvNext, s.recvHigh, s.recvMax, s.finRecv, len(s.segs), s.readQ.len(), s.err)
+			s.recvNext, s.recvHigh, s.recvMax, s.finRecv, s.segCount, s.readQ.len(), s.err)
 		s.mu.Unlock()
 	}
 	c.mu.Unlock()
@@ -837,7 +837,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	for nr < len(frames) && isReport(frames[nr].typ) {
 		nr++
 	}
-	c.onFrames(frames[:nr], now, false)
+	c.onFrames(frames[:nr], now, nil)
 	if frames = frames[nr:]; pn == 0 {
 		return
 	}
@@ -919,7 +919,7 @@ func (c *Conn) onPacket(p []byte, now time.Time) {
 	if dup {
 		return
 	}
-	c.onFrames(frames, now, false)
+	c.onFrames(frames, now, nil)
 	if isMember && len(c.sets) > 0 {
 		c.setsOnData(of, now)
 	}
@@ -938,21 +938,20 @@ func memberOf(pn uint64, frames []frame) (first uint64, index int) {
 
 // onRebuilt takes a packet rebuilt from repairs. It has reached this end,
 // but the path lost it: it is not acknowledged as one that arrived.
-// b may alias pooled FEC decoder memory that will be released when onRebuilt
-// returns, so onFrames copies any retained slices (copyData=true).
-func (c *Conn) onRebuilt(b []byte, now time.Time) {
+// owner, when non-nil, is a ref-counted pooled FEC decode result backing b.
+func (c *Conn) onRebuilt(b []byte, owner *stripeDecodeResult, now time.Time) {
 	var frameBuf [8]frame
 	pn, _, frames, err := parsePacketInto(b, frameBuf[:0], nil)
 	if err != nil || c.store.got(pn) || !c.store.put(pn, nil, 0, 0, false) { // its stripe is whole: where it was in it no longer matters
 		return
 	}
 	c.rebuilt++
-	c.onFrames(frames, now, true)
+	c.onFrames(frames, now, owner)
 }
 
-// onFrames acts on a packet's frames. copyData is true when frame data aliases
-// temporary decoder memory that must be copied before retention.
-func (c *Conn) onFrames(frames []frame, now time.Time, copyData bool) {
+// onFrames acts on a packet's frames. owner, when non-nil, backs the packet's
+// slices via a ref-counted pooled FEC decode result.
+func (c *Conn) onFrames(frames []frame, now time.Time, owner *stripeDecodeResult) {
 	for i := range frames {
 		f := &frames[i]
 		switch f.typ {
@@ -966,7 +965,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time, copyData bool) {
 				c.told = lossShare{share: float64(f.off) / float64(f.max), seen: int(min(f.max, lossSpan))}
 			}
 		case fRepair, fRepairFull, fRepairH12:
-			c.onRepair(f, now, copyData)
+			c.onRepair(f, now, owner != nil)
 		case fDatagram:
 			if s := c.peerStream(f.id); s != nil {
 				if s.pushDatagram(append([]byte(nil), f.data...)) {
@@ -982,7 +981,7 @@ func (c *Conn) onFrames(frames []frame, now time.Time, copyData bool) {
 			}
 		case fStream:
 			if s := c.peerStream(f.id); s != nil {
-				c.onStreamDataCopy(s, f.off, f.data, f.fin, copyData)
+				c.onStreamDataCopy(s, f.off, f.data, f.fin, owner)
 			} else {
 				c.lateData(f.id, f.off+uint64(len(f.data)))
 			}
@@ -1026,8 +1025,8 @@ func (c *Conn) onFrames(frames []frame, now time.Time, copyData bool) {
 				}
 			} else if s := c.stream(f.id); s != nil {
 				s.mu.Lock()
-				if f.max > s.peerMax || !s.peerTold {
-					s.peerMax = f.max
+				if f.max >= s.peerMax || !s.peerTold { // the same again: its reader has read on (queueWindowUpdates)
+					s.peerMax, s.heardAt = f.max, s.sendNext
 				}
 				s.peerTold = true
 				s.mu.Unlock()
@@ -1084,10 +1083,10 @@ func (c *Conn) peerStream(id uint64) *Stream {
 }
 
 func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
-	c.onStreamDataCopy(s, off, data, fin, false)
+	c.onStreamDataCopy(s, off, data, fin, nil)
 }
 
-func (c *Conn) onStreamDataCopy(s *Stream, off uint64, data []byte, fin, copyData bool) {
+func (c *Conn) onStreamDataCopy(s *Stream, off uint64, data []byte, fin bool, owner *stripeDecodeResult) {
 	end := off + uint64(len(data))
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1127,24 +1126,13 @@ func (c *Conn) onStreamDataCopy(s *Stream, off uint64, data []byte, fin, copyDat
 	}
 	if end > s.recvNext && len(data) > 0 {
 		if off > s.recvNext {
-			s.keepSegment(off, data, copyData) // ahead of a gap
+			s.keepSegment(off, data, owner) // ahead of a gap
 		} else {
 			s.deliverLocked(data[s.recvNext-off:])
 			// Pull in the kept segments the stream now reaches, in order of
 			// offset; retransmissions may cut the bytes differently than the
 			// first sending, so they can overlap what is delivered and each other.
-			for len(s.segs) > 0 && s.segs[0].off <= s.recvNext {
-				sg := s.popSegment()
-				if e := sg.off + uint64(len(sg.b)); e > s.recvNext {
-					s.deliverLocked(sg.b[s.recvNext-sg.off:])
-				}
-			}
-			if len(s.segs) == 0 {
-				if cap(s.segs) > 4096 {
-					s.segs = nil
-				}
-				s.resetSegSeen()
-			}
+			s.drainSegmentsLocked()
 		}
 	}
 	s.cond.Broadcast()
@@ -1404,9 +1392,10 @@ func (c *Conn) wantSendAt(now time.Time, mp int) bool {
 		return true
 	}
 	defer c.mu.Unlock()
+	left := c.creditLeft()
 	for _, s := range c.streams {
 		s.mu.Lock()
-		w := s.hasSendable(c.connPeerMax > c.connSent)
+		w := s.hasSendable(left)
 		s.mu.Unlock()
 		if w {
 			return true
@@ -1455,6 +1444,8 @@ func (c *Conn) sendAll(now time.Time) {
 		// second, and was taken for a measure of the path.
 		c.appLimitedUntil = max(c.appLimitedUntil, c.delivered+uint64(c.inflight)+waiting+1)
 	}
+	batched := c.cfg.SendBatch != nil
+	nowStale := false
 	for i := 0; i < 1024; i++ {
 		mp := c.cfg.MaxPacket()
 		if mp < minPacketBytes {
@@ -1462,6 +1453,10 @@ func (c *Conn) sendAll(now time.Time) {
 		}
 		probe := c.probesDue > 0
 		cwndOK := c.windowOpen(mp)
+		if nowStale && !probe && cwndOK && !c.paceMaySend(now) {
+			now = time.Now()
+			nowStale = false
+		}
 		if !probe && !(cwndOK && c.paceMaySend(now)) {
 			if c.ackNow {
 				c.sendPacket(now, mp, false) // a report alone, which neither window nor pacing holds back
@@ -1475,6 +1470,7 @@ func (c *Conn) sendAll(now time.Time) {
 			}
 			return // a report, or the pacing timer brings the loop back
 		}
+		prevFlushes := c.flushes
 		sent, eliciting := c.sendPacket(now, mp, true)
 		if !sent {
 			if cwndOK && !c.hasUnsent() {
@@ -1499,7 +1495,15 @@ func (c *Conn) sendAll(now time.Time) {
 			}
 			continue
 		}
-		now = time.Now()
+		// Refresh now on every unbatched send, immediately after a batch flush,
+		// or every 16 packets within a batch so sentPacket.at stays tight
+		// without a clock read per queued packet.
+		if !batched || c.flushes != prevFlushes || (i&15) == 15 {
+			now = time.Now()
+			nowStale = false
+		} else {
+			nowStale = true
+		}
 	}
 }
 
@@ -1712,6 +1716,10 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		phase: c.crPhaseNow(limited), cycle: c.cc.cycleID(limited), mark: mark}
 	if rep != nil {
 		p.st, p.repair = rep, true
+		if len(rep.reps) == 0 {
+			rep.repFirst = pn
+		}
+		rep.repLast = pn
 		rep.reps = append(rep.reps, p)
 		rep.poke = max(rep.poke-1, 0)
 		rep.repFly++
@@ -1840,12 +1848,21 @@ func (c *Conn) sendFailed(now time.Time, n int, err error) {
 
 // queueWindowUpdates raises what the peer may send as the application reads,
 // and counts what the streams hold unsent (backlog).
+//
+// A stream is spoken of again, with the same figure if its window has not
+// moved, once its reader has read an eighth of what unread bytes leave free
+// of the connection's window: between words its sender takes no more than
+// a quarter of what the other streams leave (Stream.sendLimit). The
+// connection's step is that eighth too: a step of all of it, with most of
+// it held by streams nobody read, was more than the rest could read, and
+// nothing was renewed.
 func (c *Conn) queueWindowUpdates(now time.Time) {
 	c.backlog = 0
 	rtt := c.srtt
 	if rtt == 0 {
 		rtt = c.cfg.InitialRTT
 	}
+	renew := max(c.free()/windowStep, 1) // by the last turn's count of what was read: no more than now
 	c.mu.Lock()
 	ss := c.streamSnap[:0]
 	for _, s := range c.streams {
@@ -1865,8 +1882,9 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 			c.backlog += s.finOff() - s.sendNext
 		}
 		s.readerPace(now, rtt)
-		if limit := s.recvLimit(); !s.finRecv && !s.resetRecv && !s.resetSent && limit >= s.recvMax+s.window()/windowStep {
-			s.recvMax = limit
+		s.step = renew
+		if limit := s.recvLimit(); !s.finRecv && !s.resetRecv && !s.resetSent && (limit >= s.recvMax+s.window()/windowStep || s.consumed >= s.said+s.step) {
+			s.recvMax, s.said = max(s.recvMax, limit), s.consumed
 			c.ctrl = append(c.ctrl, ctrlFrame{typ: fMaxData, id: s.id, max: s.recvMax})
 		}
 		s.mu.Unlock()
@@ -1885,11 +1903,20 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 	}
 	c.mu.Unlock()
 	c.connConsumed = c.connConsumedBase + consumed
-	if c.connConsumed+c.cfg.ConnWindow >= c.connRecvMax+c.cfg.ConnWindow/windowStep {
-		c.connRecvMax = c.connConsumed + c.cfg.ConnWindow
+	if next := c.connConsumed + c.cfg.ConnWindow; next >= c.connRecvMax+max(c.free()/windowStep, 1) {
+		c.connRecvMax = next
 		c.ctrl = append(c.ctrl, ctrlFrame{typ: fMaxData, id: 0, max: c.connRecvMax})
 	}
 }
+
+// free is what unread bytes leave of the connection's window.
+func (c *Conn) free() uint64 {
+	held := c.connRecvd - min(c.connConsumed, c.connRecvd)
+	return c.cfg.ConnWindow - min(held, c.cfg.ConnWindow)
+}
+
+// creditLeft is what the peer lets this end send, in all, and is unsent.
+func (c *Conn) creditLeft() uint64 { return c.connPeerMax - min(c.connSent, c.connPeerMax) }
 
 // minFrameNeed returns the minimum frame room needed so a large report does
 // not crowd out pending control, OPEN, or STREAM frames into a 0-frame packet.
@@ -1899,6 +1926,7 @@ func (c *Conn) minFrameNeed() int {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	left := c.creditLeft()
 	minNeed := 0
 	for _, s := range c.streams {
 		s.mu.Lock()
@@ -1908,7 +1936,7 @@ func (c *Conn) minFrameNeed() int {
 				if minNeed == 0 || n < minNeed {
 					minNeed = n
 				}
-			} else if s.hasSendable(c.connPeerMax > c.connSent) {
+			} else if s.hasSendable(left) {
 				n := 2 + uvLen(s.id) + uvLen(s.sendNext) + 2
 				if minNeed == 0 || n < minNeed {
 					minNeed = n
@@ -1930,8 +1958,9 @@ func (c *Conn) fill(b []byte, maxPacket, ownLimit, soloLimit int, frames []sentF
 			c.windowsDue = false
 		}
 	}
-	for len(c.ctrl) > 0 {
-		f := c.ctrl[0]
+	ctrlSent := 0
+	for ctrlSent < len(c.ctrl) {
+		f := c.ctrl[ctrlSent]
 		var nb []byte
 		switch f.typ {
 		case fMaxData:
@@ -1946,7 +1975,13 @@ func (c *Conn) fill(b []byte, maxPacket, ownLimit, soloLimit int, frames []sentF
 		}
 		b = nb
 		frames = append(frames, sentFrame{typ: f.typ, id: f.id, max: f.max, off: f.off, code: f.code})
-		c.ctrl = c.ctrl[1:]
+		ctrlSent++
+	}
+	if ctrlSent == len(c.ctrl) {
+		c.ctrl = c.ctrl[:0]
+	} else if ctrlSent > 0 {
+		copy(c.ctrl, c.ctrl[ctrlSent:])
+		c.ctrl = c.ctrl[:len(c.ctrl)-ctrlSent]
 	}
 	b, frames = c.fillDatagrams(b, maxPacket, ownLimit, soloLimit, frames)
 	c.mu.Lock()
@@ -2008,16 +2043,7 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket, ownLimit int, frames [
 	for {
 		var off, n uint64
 		fin := false
-		end := s.finOff()
-		limit := s.peerMax
-		if cl := s.sendNext + (c.connPeerMax - c.connSent); c.connPeerMax > c.connSent && cl < limit {
-			limit = cl
-		} else if c.connPeerMax <= c.connSent {
-			limit = s.sendNext
-		}
-		if end > limit {
-			end = limit
-		}
+		end := min(s.finOff(), s.sendLimit(c.creditLeft()))
 		room := streamMaxData(maxPacket-len(b), s.id, s.sendNext)
 		if room < 0 {
 			return b, frames

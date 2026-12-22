@@ -139,6 +139,28 @@ type stripeDecodeResult struct {
 	Deficit int  // >0 when rank-deficient; 0 when solved
 	Exact   bool // true when solved or Deficit is exact
 	release func()
+	refs    int // Conn.run-only refcount for zero-copy segment retention
+}
+
+// hold starts ref-counted ownership on Conn.run when release is non-nil;
+// returns nil when Packets are already independently heap-owned.
+func (r *stripeDecodeResult) hold() *stripeDecodeResult {
+	if r == nil || r.release == nil {
+		return nil
+	}
+	r.refs = 1
+	return r
+}
+
+// put decrements a Conn.run-owned reference and releases backing memory on zero.
+func (r *stripeDecodeResult) put() {
+	if r == nil {
+		return
+	}
+	r.refs--
+	if r.refs <= 0 {
+		r.Release()
+	}
 }
 
 // Release frees any pooled backing memory held by r. Safe to call on nil or

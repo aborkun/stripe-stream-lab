@@ -180,6 +180,167 @@ func TestCoveredAndStripeWantsEquivalence(t *testing.T) {
 	}
 }
 
+func stockCoveredF(p float64, f, need, srcs, reps int) float64 {
+	if need <= 0 && srcs == 0 {
+		return 1
+	}
+	if f*srcs+need <= 0 {
+		return 1
+	}
+	if p <= 0 {
+		if reps >= need {
+			return 1
+		}
+		return 0
+	}
+	if p >= 1 || reps < need {
+		return 0
+	}
+	atLeast := stockBinomRow(reps, 1-p)
+	sum := 0.0
+	for m := reps; m >= 0; m-- {
+		sum += atLeast[m]
+		atLeast[m] = sum
+	}
+	at := func(m int) float64 {
+		if m <= 0 {
+			return 1
+		}
+		if m > reps {
+			return 0
+		}
+		return atLeast[m]
+	}
+	if srcs == 0 {
+		return at(need)
+	}
+	chance := 0.0
+	for y, py := range stockBinomRow(srcs, p) {
+		if py > 0 {
+			chance += py * at(need+f*y)
+		}
+	}
+	return chance
+}
+
+func TestCoveredTargetFExhaustive(t *testing.T) {
+	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+
+	// 1. Direct coveredF accuracy vs exact stockCoveredF for f=1 and f=2,
+	// including small/large p, negative/zero/positive need, and n > binomTableMax.
+	for _, f := range []int{1, 2} {
+		for _, p := range []float64{0, 1e-6, 0.003, 0.02, 0.1, 0.2, 0.4, 0.5, 0.7, 0.9, 0.99, 1.0} {
+			for _, srcs := range []int{0, 1, 7, 64, 256} {
+				for _, need := range []int{-8, -1, 0, 1, 5, 40} {
+					for _, reps := range []int{0, 1, 5, 40, 180, 350} {
+						got := c.coveredF(p, f, need, srcs, reps)
+						want := stockCoveredF(p, f, need, srcs, reps)
+						if math.Abs(got-want) > 1e-12 {
+							t.Fatalf("coveredF mismatch f=%d p=%v need=%d srcs=%d reps=%d: got %.15g want %.15g (diff=%g)",
+								f, p, need, srcs, reps, got, want, math.Abs(got-want))
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Exact coveredTargetF parity across f=1 and f=2, standard and non-standard
+	// aims, extreme p, tight/loose limits, and n > binomTableMax fallback.
+	refTarget := func(p float64, f, need, srcs int, aim float64, limit int) int {
+		if limit <= 0 || (need <= 0 && srcs == 0) || f*srcs+need <= 0 {
+			return 0
+		}
+		if p <= 0 {
+			return min(max(need, 0), limit)
+		}
+		lo, hi := max(need, 0), limit
+		if lo >= hi {
+			return limit
+		}
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if c.coveredF(p, f, need, srcs, mid) >= aim {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		return lo
+	}
+
+	for _, f := range []int{1, 2} {
+		for _, p := range []float64{0, 1e-6, 0.005, 0.05, 0.15, 0.2, 0.35, 0.4, 0.5, 0.65, 0.8, 0.95, 1.0} {
+			for _, srcs := range []int{0, 1, 8, 64, 256} {
+				for _, need := range []int{-4, 0, 1, 10, 64} {
+					for _, aim := range []float64{0, 0.1, bulk, 0.75, sure, certain, 1.0} {
+						for _, limit := range []int{0, 1, 20, 4*max(srcs, 16) + 8} {
+							got := c.coveredTargetF(p, f, need, srcs, aim, limit)
+							want := refTarget(p, f, need, srcs, aim, limit)
+							if got != want {
+								t.Fatalf("coveredTargetF mismatch f=%d p=%v need=%d srcs=%d aim=%v limit=%d: got %d (P=%.15g) want %d (P=%.15g)",
+									f, p, need, srcs, aim, limit, got, c.coveredF(p, f, need, srcs, got), want, c.coveredF(p, f, need, srcs, want))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Large n exceeding binomTableMax (2048) fallback path.
+	for _, tc := range []struct {
+		p          float64
+		need, srcs int
+		aim        float64
+		limit      int
+	}{
+		{0.75, 0, 800, bulk, 4000},
+		{0.75, 0, 800, sure, 4000},
+		{0.80, 500, 0, certain, 4000},
+	} {
+		got := c.coveredTargetF(tc.p, 1, tc.need, tc.srcs, tc.aim, tc.limit)
+		want := refTarget(tc.p, 1, tc.need, tc.srcs, tc.aim, tc.limit)
+		if got != want {
+			t.Fatalf("large-n coveredTargetF mismatch %+v: got %d want %d", tc, got, want)
+		}
+	}
+}
+
+func BenchmarkCoveredTargetF(b *testing.B) {
+	cases := []struct {
+		name      string
+		f         int
+		p         float64
+		need, src int
+		aim       float64
+		limit     int
+	}{
+		{"F1_20pct_k256_bulk", 1, 0.20, 0, 256, bulk, 1032},
+		{"F1_40pct_k256_bulk", 1, 0.40, 0, 256, bulk, 1032},
+		{"F1_40pct_k256_sure", 1, 0.40, 0, 256, sure, 1032},
+		{"F1_40pct_need100_sure", 1, 0.40, 100, 0, sure, 1032},
+		{"F2_20pct_k256_bulk", 2, 0.20, 0, 256, bulk, 1032},
+		{"F2_40pct_k256_bulk", 2, 0.40, 0, 256, bulk, 1032},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+			b.ReportAllocs()
+			b.ResetTimer()
+			sink := 0
+			for i := 0; i < b.N; i++ {
+				// Vary p slightly on every iteration like continuous EWMA.
+				p := tc.p + float64(i&255)*1e-6
+				sink += c.coveredTargetF(p, tc.f, tc.need, tc.src, tc.aim, tc.limit)
+			}
+			if sink < 0 {
+				b.Fatal(sink)
+			}
+		})
+	}
+}
+
 func BenchmarkCovered(b *testing.B) {
 	cases := []struct {
 		name             string

@@ -575,8 +575,7 @@ func (c *Conn) stripesHeld(t *tally, now time.Time) {
 				c.stripeCount(s, named[0].packets, named[0].repairs, t.settled)
 			}
 		case s.first < t.settled && (!t.more || s.first < last):
-			below := sort.Search(len(s.members), func(i int) bool { return s.members[i].pn >= t.next })
-			c.stripeCount(s, below, 0, t.settled)
+			c.stripeCount(s, s.heard, 0, t.settled)
 		}
 	}
 	// A report cut short that speaks of stripes this end is done with was
@@ -597,8 +596,40 @@ func (c *Conn) stripesHeld(t *tally, now time.Time) {
 // up are on their way still, for all the sender knows.
 func (c *Conn) stripeCount(s *stripe, packets, repairs int, settled uint64) {
 	s.got, s.repGot = min(packets, s.k), repairs
-	s.fly = len(s.members) - sort.Search(len(s.members), func(i int) bool { return s.members[i].pn >= settled })
-	s.repFly = len(s.reps) - sort.Search(len(s.reps), func(i int) bool { return s.reps[i].pn >= settled })
+	nMem := len(s.members)
+	if nMem == 0 || s.first+s.span < settled {
+		s.memSettled = nMem
+		s.fly = 0
+	} else if s.first >= settled {
+		s.memSettled = 0
+		s.fly = nMem
+	} else {
+		if s.memSettled > nMem || (s.memSettled > 0 && s.members[s.memSettled-1].pn >= settled) {
+			s.memSettled = 0
+		}
+		for s.memSettled < nMem && s.members[s.memSettled].pn < settled {
+			s.memSettled++
+		}
+		s.fly = nMem - s.memSettled
+	}
+	nReps := len(s.reps)
+	if nReps == 0 {
+		s.repSettled, s.repFly = 0, 0
+	} else if (s.repLast > 0 && s.repLast < settled) || (s.repLast == 0 && s.reps[nReps-1].pn < settled) {
+		s.repSettled = nReps
+		s.repFly = 0
+	} else if (s.repFirst > 0 && s.repFirst >= settled) || (s.repFirst == 0 && s.reps[0].pn >= settled) {
+		s.repSettled = 0
+		s.repFly = nReps
+	} else {
+		if s.repSettled > nReps || (s.repSettled > 0 && s.reps[s.repSettled-1].pn >= settled) {
+			s.repSettled = 0
+		}
+		for s.repSettled < nReps && s.reps[s.repSettled].pn < settled {
+			s.repSettled++
+		}
+		s.repFly = nReps - s.repSettled
+	}
 	c.touch(s)
 }
 

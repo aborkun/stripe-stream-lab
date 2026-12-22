@@ -309,8 +309,12 @@ type stripe struct {
 	members []*sentPacket // its packets, in order: a packet's place here is its index
 	size    int           // their bytes
 	maxOwn  int           // longest member ownPart length, for peeking repair E before encoding
-	reps    []*sentPacket // its repairs, in order
-	heard   int           // how many of its packets, from the first, are known to be at the far end
+	reps       []*sentPacket // its repairs, in order
+	repFirst   uint64        // first repair's packet number (0 when reps empty)
+	repLast    uint64        // last repair's packet number (0 when reps empty)
+	heard      int // how many of its packets, from the first, are known to be at the far end
+	memSettled int // how many of its members are below the last report's settled mark
+	repSettled int // how many of its repairs are below the last report's settled mark
 	closed  bool          // no more packets join it
 	done    bool          // whole at the far end, or nothing more to be done for it
 	touched bool          // something about it changed since it was last reviewed
@@ -1243,6 +1247,13 @@ drainedReq:
 	}
 	c.sets = nil
 	c.store.slots = nil
+	c.mu.Lock()
+	for _, s := range c.streams {
+		s.mu.Lock()
+		s.releaseSegmentsLocked()
+		s.mu.Unlock()
+	}
+	c.mu.Unlock()
 	c.store.top = c.store.base
 	c.store.held = 0
 }
@@ -1301,7 +1312,138 @@ func (c *Conn) quietTimer(now time.Time) {
 
 // ---- how many repairs ----
 
-const binomTailCutoff = 1e-18
+const (
+	binomTailCutoff = 1e-18
+	binomTableMax   = 2048
+)
+
+var (
+	logFactTable [binomTableMax + 1]float64 // log(k!) = lgamma(k+1)
+	invIntTable  [binomTableMax + 1]float64 // 1.0 / float64(k) for k >= 1
+)
+
+func init() {
+	for i := 0; i <= binomTableMax; i++ {
+		logFactTable[i], _ = math.Lgamma(float64(i) + 1)
+		if i > 0 {
+			invIntTable[i] = 1.0 / float64(i)
+		}
+	}
+}
+
+func logFact(x int) float64 {
+	if uint(x) <= binomTableMax {
+		return logFactTable[x]
+	}
+	v, _ := math.Lgamma(float64(x) + 1)
+	return v
+}
+
+func invInt(x int) float64 {
+	if uint(x) <= binomTableMax {
+		return invIntTable[x]
+	}
+	return 1.0 / float64(x)
+}
+
+// normInv approximates the standard normal quantile Phi^-1(aim) for 0 < aim < 1.
+// Used solely as an initial guess for coveredTargetF; exact binomial evaluation
+// always determines the returned repair count.
+func normInv(aim float64) float64 {
+	switch aim {
+	case bulk:
+		return 0
+	case sure:
+		return 2.3263478740408408
+	case certain:
+		return 3.7190164854556804
+	}
+	// Abramowitz & Stegun 26.2.23 rational approximation (error < 4.5e-4).
+	p := aim
+	neg := false
+	if p > 0.5 {
+		p = 1 - p
+	} else {
+		neg = true
+	}
+	if p <= 0 {
+		return 8.5
+	}
+	t := math.Sqrt(-2 * math.Log(p))
+	z := t - (2.515517+0.802853*t+0.010328*t*t)/(1+1.432788*t+0.189269*t*t+0.001308*t*t*t)
+	if neg {
+		return -z
+	}
+	return z
+}
+
+// binomTail computes the exact upper tail Pr[Bin(n, 1-p) >= k] and the adjacent
+// PMF term Pr[Bin(n, 1-p) = k-1] for 0 < p < 1 and 1 <= k <= n, using only the
+// shorter tail outward from k (upper tail if k >= mode, complementary lower tail
+// if k < mode) with zero scratch buffers.
+func binomTail(n, k int, p, logQ, logP float64) (prob, pmfKm1 float64) {
+	q := 1 - p
+	mode := int(float64(n+1) * q)
+	if mode > n {
+		mode = n
+	}
+	odds := q / p
+	invOdds := p / q
+	if k >= mode {
+		t := math.Exp(logFact(n) - logFact(k) - logFact(n-k) + float64(k)*logQ + float64(n-k)*logP)
+		pmfKm1 = t * (float64(k) * invInt(n-k+1)) * invOdds
+		if t == 0 {
+			return 0, pmfKm1
+		}
+		sum := t
+		if n <= binomTableMax {
+			for i := k; i < n; i++ {
+				t *= (float64(n-i) * invIntTable[i+1]) * odds
+				sum += t
+				if t <= sum*1e-17 {
+					break
+				}
+			}
+		} else {
+			for i := k; i < n; i++ {
+				t *= float64(n-i) / float64(i+1) * odds
+				sum += t
+				if t <= sum*1e-17 {
+					break
+				}
+			}
+		}
+		return min(sum, 1.0), pmfKm1
+	}
+	m := k - 1
+	t := math.Exp(logFact(n) - logFact(m) - logFact(n-m) + float64(m)*logQ + float64(n-m)*logP)
+	pmfKm1 = t
+	if t == 0 {
+		return 1.0, 0
+	}
+	sum := t
+	if n <= binomTableMax {
+		for i := m; i > 0; i-- {
+			t *= (float64(i) * invIntTable[n-i+1]) * invOdds
+			sum += t
+			if t <= sum*1e-17 {
+				break
+			}
+		}
+	} else {
+		for i := m; i > 0; i-- {
+			t *= float64(i) / float64(n-i+1) * invOdds
+			sum += t
+			if t <= sum*1e-17 {
+				break
+			}
+		}
+	}
+	if sum >= 1.0 {
+		return 0, pmfKm1
+	}
+	return 1.0 - sum, pmfKm1
+}
 
 // covered is the chance that a two-half (F=2) stripe short of need symbols gets
 // them from what is on its way.
@@ -1313,6 +1455,9 @@ func covered(p float64, need, srcs, reps int) float64 {
 // short of need symbols, gets them from reps in-flight repairs and srcs
 // in-flight source packets, each lost independently with probability p.
 func coveredF(p float64, f, need, srcs, reps int) float64 {
+	if f == 1 || srcs == 0 {
+		return coveredWithBufF(p, f, need, srcs, reps, nil, nil)
+	}
 	var atStack [128]float64
 	var srcStack [128]float64
 	return coveredWithBufF(p, f, need, srcs, reps, atStack[:], srcStack[:])
@@ -1323,20 +1468,16 @@ func (c *Conn) covered(p float64, need, srcs, reps int) float64 {
 }
 
 func (c *Conn) coveredF(p float64, f, need, srcs, reps int) float64 {
-	if f == 1 {
-		total := srcs + reps
-		if cap(c.covAt) <= total {
-			c.covAt = make([]float64, total+1)
-		}
-		return coveredWithBufF(p, 1, need, srcs, reps, c.covAt[:total+1], nil)
+	if f == 1 || srcs == 0 {
+		return coveredWithBufF(p, f, need, srcs, reps, nil, nil)
 	}
 	if cap(c.covAt) <= reps {
 		c.covAt = make([]float64, reps+1)
 	}
-	if srcs > 0 && cap(c.covSrc) <= srcs {
+	if cap(c.covSrc) <= srcs {
 		c.covSrc = make([]float64, srcs+1)
 	}
-	return coveredWithBufF(p, f, need, srcs, reps, c.covAt[:reps+1], c.covSrc[:cap(c.covSrc)])
+	return coveredWithBufF(p, f, need, srcs, reps, c.covAt[:reps+1], c.covSrc[:srcs+1])
 }
 
 // coveredTarget returns the smallest r in [0, limit] such that
@@ -1364,16 +1505,235 @@ func (c *Conn) coveredTargetF(p float64, f, need, srcs int, aim float64, limit i
 	if lo >= limit {
 		return limit
 	}
+	if aim <= 0 {
+		return lo
+	}
+	if p >= 1 || aim > 1 {
+		return limit
+	}
+	logQ, logP := math.Log1p(-p), math.Log(p)
+	if f == 1 || srcs == 0 {
+		return coveredTargetSingle(p, logQ, logP, need, srcs, aim, lo, limit)
+	}
+	return c.coveredTargetConv(p, logQ, logP, f, need, srcs, aim, lo, limit)
+}
+
+// coveredTargetSingle finds the smallest r in [lo, limit] such that
+// Pr[Bin(srcs+r, 1-p) >= srcs+need] >= aim. It starts at a normal-approximation
+// guess and walks exact single-step negative-binomial increments
+// S(N+1) = S(N) + q*Pr[Bin(N, q) = T-1], falling back to binary search if needed.
+func coveredTargetSingle(p, logQ, logP float64, need, srcs int, aim float64, lo, limit int) int {
+	target := srcs + need
+	if target <= 0 {
+		return lo
+	}
 	hi := limit
+	if aim <= 1-1e-9 {
+		minR := lo
+		q := 1 - p
+		z := normInv(aim)
+		b := z * math.Sqrt(p*q)
+		disc := b*b + 4*q*(float64(target)-0.5)
+		x := (b + math.Sqrt(max(disc, 0))) / (2 * q)
+		r := int(math.Round(x*x)) - srcs
+		if r < lo {
+			r = lo
+		} else if r > limit {
+			r = limit
+		}
+		n := srcs + r
+		prob, pmfKm1 := binomTail(n, target, p, logQ, logP)
+		d := q * pmfKm1
+		const (
+			maxWalk = 24
+			tieTol  = 1e-11
+		)
+		exactVerify := func(cand int) int {
+			cur, _ := binomTail(srcs+cand, target, p, logQ, logP)
+			for cand < limit && cur < aim {
+				cand++
+				cur, _ = binomTail(srcs+cand, target, p, logQ, logP)
+			}
+			for cand > minR {
+				prev, _ := binomTail(srcs+cand-1, target, p, logQ, logP)
+				if prev < aim {
+					break
+				}
+				cand--
+			}
+			return cand
+		}
+		if prob < aim {
+			if r >= limit {
+				return limit
+			}
+			lo = r + 1
+			if d > 0 {
+				for steps := 0; steps < maxWalk && r < limit; steps++ {
+					prev := prob
+					prob += d
+					r++
+					if prob >= aim {
+						if prob-aim < tieTol || aim-prev < tieTol {
+							return exactVerify(r)
+						}
+						return r
+					}
+					if r >= limit {
+						return limit
+					}
+					lo = r + 1
+					n = srcs + r
+					d *= (float64(n) * invInt(n+1-target)) * p
+					if d == 0 {
+						break
+					}
+				}
+			}
+		} else {
+			hi = r
+			if r == lo {
+				return lo
+			}
+			if d > 0 {
+				invP := 1.0 / p
+				for steps := 0; steps < maxWalk && r > lo; steps++ {
+					n = srcs + r
+					dPrev := d * (float64(n+1-target) * invInt(n)) * invP
+					next := prob - dPrev
+					if next < aim {
+						if prob-aim < tieTol || aim-next < tieTol {
+							return exactVerify(r)
+						}
+						return r
+					}
+					prob = next
+					d = dPrev
+					r--
+					hi = r
+					if d == 0 {
+						break
+					}
+				}
+				if r == lo {
+					if prob-aim < tieTol {
+						return exactVerify(lo)
+					}
+					return lo
+				}
+			}
+		}
+	}
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		if c.coveredF(p, f, need, srcs, mid) >= aim {
+		if mv, _ := binomTail(srcs+mid, target, p, logQ, logP); mv >= aim {
 			hi = mid
 		} else {
 			lo = mid + 1
 		}
 	}
 	return lo
+}
+
+// coveredTargetConv finds the smallest r in [lo, limit] for f > 1 and srcs > 0
+// by hoisting the source-loss PMF out of the search and bracketing around a
+// normal-approximation initial guess.
+func (c *Conn) coveredTargetConv(p, logQ, logP float64, f, need, srcs int, aim float64, lo, limit int) int {
+	if cap(c.covSrc) <= srcs {
+		c.covSrc = make([]float64, srcs+1)
+	}
+	srcRow := c.covSrc[:srcs+1]
+	slo, shi := binomRowRangeLog(srcRow, srcs, p, logP, logQ)
+	eval := func(r int) float64 {
+		if cap(c.covAt) <= r {
+			c.covAt = make([]float64, r+1)
+		}
+		return coveredConv(f, need, r, p, logQ, logP, c.covAt[:r+1], srcRow, slo, shi)
+	}
+	hi := limit
+	if aim <= 1-1e-9 {
+		// Normal approximation for Z = Bin(r, q) - f*Bin(srcs, p) >= need - 0.5:
+		// let u = r + f^2*srcs, then u*q - z*sqrt(p*q*u) = need - 0.5 + f*srcs*p + f^2*srcs*q.
+		q := 1 - p
+		z := normInv(aim)
+		f2s := float64(f * f * srcs)
+		rhs := float64(need) - 0.5 + float64(f*srcs)*p + f2s*q
+		b := z * math.Sqrt(p*q)
+		disc := b*b + 4*q*rhs
+		x := (b + math.Sqrt(max(disc, 0))) / (2 * q)
+		r0 := int(math.Round(x*x - f2s))
+		if r0 < lo {
+			r0 = lo
+		} else if r0 > limit {
+			r0 = limit
+		}
+		if eval(r0) >= aim {
+			hi = r0
+			for step := 2; hi > lo; step <<= 1 {
+				cand := max(lo, hi-step)
+				if eval(cand) < aim {
+					lo = cand + 1
+					break
+				}
+				hi = cand
+			}
+		} else {
+			if r0 >= limit {
+				return limit
+			}
+			lo = r0 + 1
+			for step := 2; lo < hi; step <<= 1 {
+				cand := min(limit, lo+step-1)
+				if eval(cand) >= aim {
+					hi = cand
+					break
+				}
+				if cand >= limit {
+					return limit
+				}
+				lo = cand + 1
+			}
+		}
+	}
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if eval(mid) >= aim {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo
+}
+
+func coveredConv(f, need, reps int, p, logQ, logP float64, atBuf, srcRow []float64, slo, shi int) float64 {
+	atLeast := atBuf
+	if len(atLeast) <= reps {
+		atLeast = make([]float64, reps+1)
+	}
+	alo, ahi := binomRowRangeLog(atLeast, reps, 1-p, logQ, logP)
+	sum := 0.0
+	for m := ahi; m >= alo; m-- {
+		sum += atLeast[m]
+		atLeast[m] = sum
+	}
+	chance := 0.0
+	for y := slo; y <= shi; y++ {
+		m := need + f*y
+		if m > ahi {
+			break
+		}
+		var at float64
+		if m <= 0 {
+			at = 1
+		} else if m < alo {
+			at = sum
+		} else {
+			at = atLeast[m]
+		}
+		chance += srcRow[y] * at
+	}
+	return chance
 }
 
 func coveredWithBufF(p float64, f, need, srcs, reps int, atBuf, srcBuf []float64) float64 {
@@ -1395,7 +1755,8 @@ func coveredWithBufF(p float64, f, need, srcs, reps int, atBuf, srcBuf []float64
 	if reps < need {
 		return 0
 	}
-	if f == 1 {
+	logQ, logP := math.Log1p(-p), math.Log(p)
+	if f == 1 || srcs == 0 {
 		// Exact single binomial tail: Pr[Bin(srcs+reps, 1-p) >= srcs+need].
 		total := srcs + reps
 		target := srcs + need
@@ -1405,60 +1766,15 @@ func coveredWithBufF(p float64, f, need, srcs, reps int, atBuf, srcBuf []float64
 		if target > total {
 			return 0
 		}
-		row := atBuf
-		if len(row) <= total {
-			row = make([]float64, total+1)
-		}
-		lo, hi := binomRowRange(row, total, 1-p)
-		if target > hi {
-			return 0
-		}
-		sum := 0.0
-		start := max(target, lo)
-		for m := hi; m >= start; m-- {
-			sum += row[m]
-		}
-		return min(sum, 1.0)
-	}
-	atLeast := atBuf
-	if len(atLeast) <= reps {
-		atLeast = make([]float64, reps+1)
-	}
-	alo, ahi := binomRowRange(atLeast, reps, 1-p)
-	sum := 0.0
-	for m := ahi; m >= alo; m-- {
-		sum += atLeast[m]
-		atLeast[m] = sum
-	}
-	at := func(m int) float64 {
-		if m <= 0 {
-			return 1
-		}
-		if m > ahi {
-			return 0
-		}
-		if m < alo {
-			return sum
-		}
-		return atLeast[m]
-	}
-	if srcs == 0 {
-		return at(need)
+		prob, _ := binomTail(total, target, p, logQ, logP)
+		return prob
 	}
 	srcRow := srcBuf
 	if len(srcRow) <= srcs {
 		srcRow = make([]float64, srcs+1)
 	}
-	slo, shi := binomRowRange(srcRow, srcs, p)
-	chance := 0.0
-	for y := slo; y <= shi; y++ {
-		m := need + f*y
-		if m > ahi {
-			break
-		}
-		chance += srcRow[y] * at(m)
-	}
-	return chance
+	slo, shi := binomRowRangeLog(srcRow, srcs, p, logP, logQ)
+	return coveredConv(f, need, reps, p, logQ, logP, atBuf, srcRow, slo, shi)
 }
 
 // binomRowRange fills row[lo..hi] with the binomial PMF for n trials with
@@ -1469,30 +1785,61 @@ func binomRowRange(row []float64, n int, q float64) (lo, hi int) {
 		row[0] = 1
 		return 0, 0
 	}
+	return binomRowRangeLog(row, n, q, math.Log(q), math.Log1p(-q))
+}
+
+func binomRowRangeLog(row []float64, n int, q, logQ, log1mQ float64) (lo, hi int) {
+	if n == 0 {
+		row[0] = 1
+		return 0, 0
+	}
 	mode := int(float64(n+1) * q)
 	if mode > n {
 		mode = n
 	}
-	lg := func(x int) float64 { v, _ := math.Lgamma(float64(x) + 1); return v }
-	row[mode] = math.Exp(lg(n) - lg(mode) - lg(n-mode) + float64(mode)*math.Log(q) + float64(n-mode)*math.Log1p(-q))
+	v := math.Exp(logFact(n) - logFact(mode) - logFact(n-mode) + float64(mode)*logQ + float64(n-mode)*log1mQ)
+	row[mode] = v
 	odds := q / (1 - q)
+	invOdds := (1 - q) / q
 	hi = mode
-	for hi < n {
-		v := row[hi] * float64(n-hi) / float64(hi+1) * odds
-		if v < binomTailCutoff {
-			break
+	if n <= binomTableMax {
+		for hi < n {
+			v *= (float64(n-hi) * invIntTable[hi+1]) * odds
+			if v < binomTailCutoff {
+				break
+			}
+			hi++
+			row[hi] = v
 		}
-		hi++
-		row[hi] = v
-	}
-	lo = mode
-	for lo > 0 {
-		v := row[lo] * float64(lo) / float64(n-lo+1) / odds
-		if v < binomTailCutoff {
-			break
+		v = row[mode]
+		lo = mode
+		for lo > 0 {
+			v *= (float64(lo) * invIntTable[n-lo+1]) * invOdds
+			if v < binomTailCutoff {
+				break
+			}
+			lo--
+			row[lo] = v
 		}
-		lo--
-		row[lo] = v
+	} else {
+		for hi < n {
+			v *= float64(n-hi) / float64(hi+1) * odds
+			if v < binomTailCutoff {
+				break
+			}
+			hi++
+			row[hi] = v
+		}
+		v = row[mode]
+		lo = mode
+		for lo > 0 {
+			v *= float64(lo) / float64(n-lo+1) * invOdds
+			if v < binomTailCutoff {
+				break
+			}
+			lo--
+			row[lo] = v
+		}
 	}
 	return lo, hi
 }
@@ -1973,9 +2320,8 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	}
 	res, err := dec.Decode(set.first, set.k, set.e, have, eqs)
 	clear(eqs)
-	if res != nil {
-		defer res.Release()
-	}
+	owner := res.hold()
+	defer owner.put()
 	if err != nil || res == nil || res.Deficit > 0 || len(res.Packets) != missing {
 		if err == nil && res != nil && res.Deficit > 0 {
 			set.rankRetries++
@@ -1993,7 +2339,7 @@ func (c *Conn) setTry(set *recvSet, now time.Time) {
 	c.recordStripeRecovery(set, missing, usedRep, now)
 	c.setWhole(set)
 	for _, b := range res.Packets {
-		c.onRebuilt(b, now)
+		c.onRebuilt(b, owner, now)
 	}
 }
 
@@ -2079,7 +2425,8 @@ func (c *Conn) dispatchRebuild() {
 }
 
 func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
-	defer res.res.Release()
+	owner := res.res.hold()
+	defer owner.put()
 	if c.rebuildInflight > 0 {
 		c.rebuildInflight--
 	}
@@ -2121,7 +2468,7 @@ func (c *Conn) onAsyncRebuilt(res rebuildResult, now time.Time) {
 	c.recordStripeRecovery(set, res.missing, res.usedRep, now)
 	c.setWhole(set)
 	for _, b := range res.res.Packets {
-		c.onRebuilt(b, now)
+		c.onRebuilt(b, owner, now)
 	}
 }
 
