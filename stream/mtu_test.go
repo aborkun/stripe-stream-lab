@@ -344,3 +344,35 @@ func TestOversizedDatagramAndOpenBudget(t *testing.T) {
 		t.Fatal("expected stream error after unsendable OPEN")
 	}
 }
+
+func TestQueueAckFrequencyBelowMinPacket(t *testing.T) {
+	curMTU := 0
+	var sent int
+	c := newConn(Config{
+		Client:    true,
+		MaxPacket: func() int { return curMTU },
+		Send: func(p []byte) error {
+			sent++
+			return nil
+		},
+	})
+	c.updateRTT(40*time.Millisecond, 0)
+	if c.srtt == 0 {
+		t.Fatal("expected non-zero srtt")
+	}
+
+	for _, mp := range []int{0, minPacketBytes - 1} {
+		curMTU = mp
+		c.queueAckFrequency()
+		c.sendAll(time.Now())
+		if c.afSeq != 0 || len(c.ctrl) != 0 || sent != 0 {
+			t.Fatalf("mp=%d: unexpected ack-frequency or send: afSeq=%d ctrl=%d sent=%d", mp, c.afSeq, len(c.ctrl), sent)
+		}
+	}
+
+	curMTU = 1200
+	c.queueAckFrequency()
+	if c.afSeq != 1 || len(c.ctrl) != 1 || c.ctrl[0].typ != fAckFreq {
+		t.Fatalf("after MTU recovery: afSeq=%d ctrl=%+v", c.afSeq, c.ctrl)
+	}
+}

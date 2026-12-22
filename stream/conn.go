@@ -1217,7 +1217,11 @@ func (c *Conn) queueAckFrequency() {
 	if c.srtt == 0 {
 		return
 	}
-	every := ackEveryFor(c.cc.cwnd(), c.cfg.MaxPacket())
+	mp := c.cfg.MaxPacket()
+	if mp < minPacketBytes {
+		return
+	}
+	every := ackEveryFor(c.cc.cwnd(), mp)
 	delay := min(max(c.srtt/4, time.Millisecond), c.cfg.MaxAckDelay)
 	if every == c.afThresh && delay > c.afDelay*3/4 && delay < c.afDelay*5/4 {
 		return
