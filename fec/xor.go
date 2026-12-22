@@ -20,6 +20,46 @@ func xorMany(dst, srcBase []byte, stride int, indices []int32) {
 	}
 }
 
+// xorManyFrom computes dst[i] = init[i] ^ XOR_{k=0..len(indices)-1} srcBase[int(indices[k])*stride + i]
+// for 0 <= i < len(dst). len(init) must be >= len(dst), and dst must not overlap
+// init or any referenced source row in srcBase.
+func xorManyFrom(dst, init, srcBase []byte, stride int, indices []int32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if len(indices) == 0 {
+		copy(dst, init[:n])
+		return
+	}
+	done := xorManyFromArch(dst, init[:n], srcBase, stride, indices)
+	if done < n {
+		copy(dst[done:n], init[done:n])
+		xorManyTail(dst[done:n], srcBase, stride, done, indices)
+	}
+}
+
+// xorCopyMany computes dst[i] = XOR_{k=0..len(indices)-1} srcBase[int(indices[k])*stride + i]
+// for 0 <= i < len(dst) without pre-zeroing or pre-copying dst. dst must not
+// overlap any referenced source row in srcBase.
+func xorCopyMany(dst, srcBase []byte, stride int, indices []int32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if len(indices) == 0 {
+		clear(dst)
+		return
+	}
+	off0 := int(indices[0]) * stride
+	init := srcBase[off0 : off0+n]
+	if len(indices) == 1 {
+		copy(dst, init)
+		return
+	}
+	xorManyFrom(dst, init, srcBase, stride, indices[1:])
+}
+
 func xorManyTail(tailDst, srcBase []byte, stride, offset int, indices []int32) {
 	rem := len(tailDst)
 	if rem >= 24 && rem < 32 {

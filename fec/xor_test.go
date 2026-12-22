@@ -30,7 +30,8 @@ func TestXorManyBitExact(t *testing.T) {
 	lengths := []int{
 		0, 1, 2, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33,
 		47, 48, 63, 64, 65, 95, 96, 127, 128, 129,
-		192, 255, 256, 257, 320, 384, 511, 512, 620, 640, 1240, 1280,
+		192, 255, 256, 257, 320, 384, 511, 512, 513, 536, 544, 545,
+		620, 640, 1023, 1024, 1025, 1201, 1203, 1240, 1280,
 	}
 	counts := []int{0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 37, 64}
 	// Test both aligned (0) and unaligned (1, 3, 7, 13) destination & source base offsets.
@@ -52,9 +53,32 @@ func TestXorManyBitExact(t *testing.T) {
 
 				got := append([]byte(nil), initDst...)
 				xorMany(got[off:off+n], srcBase, stride, indices)
-
 				if !bytes.Equal(got, want) {
 					t.Fatalf("xorMany mismatch: off=%d n=%d k=%d", off, n, k)
+				}
+
+				// Verify xorManyFrom against distinct init and pre-dirtied dst + guard bytes.
+				initSrc := make([]byte, n+off+17)
+				rng.Read(initSrc)
+				wantFrom := append([]byte(nil), initDst...)
+				copy(wantFrom[off:off+n], initSrc[off:off+n])
+				refXorMany(wantFrom[off:off+n], srcBase, stride, indices)
+
+				gotFrom := append([]byte(nil), initDst...)
+				xorManyFrom(gotFrom[off:off+n], initSrc[off:off+n], srcBase, stride, indices)
+				if !bytes.Equal(gotFrom, wantFrom) {
+					t.Fatalf("xorManyFrom mismatch: off=%d n=%d k=%d", off, n, k)
+				}
+
+				// Verify xorCopyMany against pre-dirtied dst + guard bytes.
+				wantCopy := append([]byte(nil), initDst...)
+				clear(wantCopy[off : off+n])
+				refXorMany(wantCopy[off:off+n], srcBase, stride, indices)
+
+				gotCopy := append([]byte(nil), initDst...)
+				xorCopyMany(gotCopy[off:off+n], srcBase, stride, indices)
+				if !bytes.Equal(gotCopy, wantCopy) {
+					t.Fatalf("xorCopyMany mismatch: off=%d n=%d k=%d", off, n, k)
 				}
 			}
 		}
@@ -90,6 +114,14 @@ func BenchmarkXorMany(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				xorMany(dst, slab, stride, indices)
+			}
+		})
+		b.Run(fmt.Sprintf("Copy_%s", tc.name), func(b *testing.B) {
+			b.SetBytes(int64(tc.k * tc.n))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				xorCopyMany(dst, slab, stride, indices)
 			}
 		})
 	}

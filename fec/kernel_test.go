@@ -83,6 +83,8 @@ func TestEveryKernelMultipliesAsTheFieldDoes(t *testing.T) {
 		lengths := []int{k.block, 2 * k.block, 3 * k.block, 8 * k.block, 41 * k.block}
 		if k.block == 1 { // takes any length: around its own steps as well
 			lengths = append(lengths, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191, 1200, 1337)
+		} else if k.tail {
+			lengths = append(lengths, k.block+1, k.block+15, 31, 33, 47, 63, 65, 127, 601, 1238)
 		}
 		for c := 0; c < 256; c++ {
 			for _, n := range lengths {
@@ -102,6 +104,9 @@ func TestEveryKernelMultipliesAsTheFieldDoes(t *testing.T) {
 						if dst[i] != want {
 							t.Fatalf("%s mulAdd, coefficient %d, %d bytes at offset %d: byte %d is %#02x, want %#02x", k.name, c, n, off, i-lo, dst[i], want)
 						}
+					}
+					if n%k.block != 0 {
+						continue // mul only requires block multiples
 					}
 					// dst = c*src
 					dst = bytes.Clone(before)
@@ -482,7 +487,7 @@ func TestCodingIsTheSameWithEveryKernel(t *testing.T) {
 }
 
 func benchSizes(b *testing.B, f func(b *testing.B, n int)) {
-	for _, n := range []int{64, 1200} {
+	for _, n := range []int{64, 1200, 1302} {
 		b.Run(fmt.Sprintf("%dB", n), func(b *testing.B) { f(b, n) })
 	}
 }

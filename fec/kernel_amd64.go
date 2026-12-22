@@ -249,7 +249,7 @@ var kernels = func() []kernel {
 			mulAdd4Batch: func(d0, d1, d2, d3, srcBase []byte, srcStride, k, rowBytes int, coeffs []byte) {
 				mulAdd4BatchGFNI(unsafe.SliceData(d0), unsafe.SliceData(d1), unsafe.SliceData(d2), unsafe.SliceData(d3), unsafe.SliceData(srcBase), srcStride, k, rowBytes, unsafe.SliceData(coeffs))
 			}},
-		{name: "avx2", block: 16, block4Batch: 64, sum: true, sumUnit: 32, sumKind: sumKindAVX2, usable: cpu.X86.HasAVX2, why: "no AVX2",
+		{name: "avx2", block: 16, tail: true, block4Batch: 64, sum: true, sumUnit: 32, sumKind: sumKindAVX2, usable: cpu.X86.HasAVX2, why: "no AVX2",
 			mulAdd: func(dst, src []byte, c byte) {
 				mulAddAVX2(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
 			},

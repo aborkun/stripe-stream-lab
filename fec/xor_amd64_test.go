@@ -19,8 +19,10 @@ func TestXorManyAMD64BothPaths(t *testing.T) {
 	rng.Read(slab)
 
 	lengths := []int{
-		16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 384,
-		512, 544, 576, 640, 768, 960, 1024, 1056, 1088, 1152, 1216, 1240, 1248, 1280, 1312, 1344,
+		16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96, 127, 128, 129,
+		160, 192, 224, 255, 256, 257, 288, 320, 384,
+		511, 512, 513, 536, 544, 576, 640, 768, 960, 1024, 1056, 1088, 1152,
+		1201, 1203, 1216, 1240, 1248, 1280, 1312, 1344,
 	}
 	counts := []int{1, 2, 3, 4, 5, 17, 38, 64}
 	offsets := []int{0, 1, 5, 13}
@@ -35,42 +37,77 @@ func TestXorManyAMD64BothPaths(t *testing.T) {
 				}
 				initDst := make([]byte, n+off+16)
 				rng.Read(initDst)
+				initSrc := make([]byte, n+off+16)
+				rng.Read(initSrc)
 
 				want := append([]byte(nil), initDst...)
 				refXorMany(want[off:off+n], srcBase, stride, indices)
 
-				// Always test pure SSE2 path directly when n is a multiple of 16.
+				wantFrom := append([]byte(nil), initDst...)
+				copy(wantFrom[off:off+n], initSrc[off:off+n])
+				refXorMany(wantFrom[off:off+n], srcBase, stride, indices)
+
+				// Pure SSE2 path: in-place (n%16==0) and fused non-overlapping (any n >= 16).
 				if n%16 == 0 {
 					gotSSE := append([]byte(nil), initDst...)
-					xorManySSE2(unsafe.SliceData(gotSSE[off:]), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
+					d := unsafe.SliceData(gotSSE[off:])
+					xorManySSE2(d, d, unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
 					if !bytes.Equal(gotSSE, want) {
-						t.Fatalf("xorManySSE2 mismatch: off=%d n=%d k=%d", off, n, k)
+						t.Fatalf("xorManySSE2 in-place mismatch: off=%d n=%d k=%d", off, n, k)
+					}
+				}
+				if n >= 16 {
+					gotSSE := append([]byte(nil), initDst...)
+					xorManySSE2(unsafe.SliceData(gotSSE[off:]), unsafe.SliceData(initSrc[off:]), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
+					if !bytes.Equal(gotSSE, wantFrom) {
+						t.Fatalf("xorManySSE2 from mismatch: off=%d n=%d k=%d", off, n, k)
 					}
 				}
 
-				// Test AVX1 path when CPU has AVX and n is a multiple of 32.
-				if xorHasAVX && n%32 == 0 {
+				// Pure AVX1 path: in-place (n%32==0) and fused non-overlapping (any n >= 32).
+				if xorHasAVX && n >= 32 {
+					if n%32 == 0 {
+						gotAVX := append([]byte(nil), initDst...)
+						d := unsafe.SliceData(gotAVX[off:])
+						xorManyAVX(d, d, unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
+						if !bytes.Equal(gotAVX, want) {
+							t.Fatalf("xorManyAVX in-place mismatch: off=%d n=%d k=%d", off, n, k)
+						}
+					}
 					gotAVX := append([]byte(nil), initDst...)
-					xorManyAVX(unsafe.SliceData(gotAVX[off:]), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
-					if !bytes.Equal(gotAVX, want) {
-						t.Fatalf("xorManyAVX mismatch: off=%d n=%d k=%d", off, n, k)
+					xorManyAVX(unsafe.SliceData(gotAVX[off:]), unsafe.SliceData(initSrc[off:]), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
+					if !bytes.Equal(gotAVX, wantFrom) {
+						t.Fatalf("xorManyAVX from mismatch: off=%d n=%d k=%d", off, n, k)
 					}
 				}
 
-				// Test AVX-512 path when CPU has AVX-512+GFNI and n is a multiple of 32 >= 64.
-				if xorHasAVX512 && n >= 64 && n%32 == 0 {
+				// Pure AVX-512 path: in-place (n>=64 && n%32==0) and fused non-overlapping (any n >= 64).
+				if xorHasAVX512 && n >= 64 {
+					if n%32 == 0 {
+						gotAVX512 := append([]byte(nil), initDst...)
+						d := unsafe.SliceData(gotAVX512[off:])
+						xorManyAVX512(d, d, unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
+						if !bytes.Equal(gotAVX512, want) {
+							t.Fatalf("xorManyAVX512 in-place mismatch: off=%d n=%d k=%d", off, n, k)
+						}
+					}
 					gotAVX512 := append([]byte(nil), initDst...)
-					xorManyAVX512(unsafe.SliceData(gotAVX512[off:]), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
-					if !bytes.Equal(gotAVX512, want) {
-						t.Fatalf("xorManyAVX512 mismatch: off=%d n=%d k=%d", off, n, k)
+					xorManyAVX512(unsafe.SliceData(gotAVX512[off:]), unsafe.SliceData(initSrc[off:]), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), k, n)
+					if !bytes.Equal(gotAVX512, wantFrom) {
+						t.Fatalf("xorManyAVX512 from mismatch: off=%d n=%d k=%d", off, n, k)
 					}
 				}
 
-				// Also verify full xorMany (including <32B tail such as 1240B).
+				// Full dispatcher check (both xorMany and xorManyFrom).
 				gotFull := append([]byte(nil), initDst...)
 				xorMany(gotFull[off:off+n], srcBase, stride, indices)
 				if !bytes.Equal(gotFull, want) {
 					t.Fatalf("xorMany mismatch: off=%d n=%d k=%d", off, n, k)
+				}
+				gotFullFrom := append([]byte(nil), initDst...)
+				xorManyFrom(gotFullFrom[off:off+n], initSrc[off:off+n], srcBase, stride, indices)
+				if !bytes.Equal(gotFullFrom, wantFrom) {
+					t.Fatalf("xorManyFrom mismatch: off=%d n=%d k=%d", off, n, k)
 				}
 			}
 		}

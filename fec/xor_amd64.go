@@ -11,13 +11,13 @@ import (
 )
 
 //go:noescape
-func xorManyAVX512(dst, srcBase *byte, stride int, indices *int32, count, n int)
+func xorManyAVX512(dst, init, srcBase *byte, stride int, indices *int32, count, n int)
 
 //go:noescape
-func xorManyAVX(dst, srcBase *byte, stride int, indices *int32, count, n int)
+func xorManyAVX(dst, init, srcBase *byte, stride int, indices *int32, count, n int)
 
 //go:noescape
-func xorManySSE2(dst, srcBase *byte, stride int, indices *int32, count, n int)
+func xorManySSE2(dst, init, srcBase *byte, stride int, indices *int32, count, n int)
 
 var (
 	xorHasAVX = cpu.X86.HasAVX
@@ -28,20 +28,44 @@ var (
 
 func xorManyArch(dst, srcBase []byte, stride int, indices []int32) int {
 	n := len(dst)
+	d := unsafe.SliceData(dst)
 	if xorHasAVX512 && n >= 64 {
 		done := n &^ 31
-		xorManyAVX512(unsafe.SliceData(dst), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), done)
+		xorManyAVX512(d, d, unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), done)
 		return done
 	}
 	if xorHasAVX && n >= 32 {
 		done := n &^ 31
-		xorManyAVX(unsafe.SliceData(dst), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), done)
+		xorManyAVX(d, d, unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), done)
 		return done
 	}
 	if n >= 16 {
 		done := n &^ 15
-		xorManySSE2(unsafe.SliceData(dst), unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), done)
+		xorManySSE2(d, d, unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), done)
 		return done
+	}
+	return 0
+}
+
+// xorManyFromArch computes dst[0:n] = init[0:n] ^ XOR_i srcBase[indices[i]*stride : ...].
+// Because dst does not overlap init or srcBase, non-multiple-of-32/16 tails are
+// handled in-kernel via an unmasked overlapping final vector with zero extra
+// copy or mask table.
+func xorManyFromArch(dst, init, srcBase []byte, stride int, indices []int32) int {
+	n := len(dst)
+	d := unsafe.SliceData(dst)
+	in := unsafe.SliceData(init)
+	if xorHasAVX512 && n >= 64 {
+		xorManyAVX512(d, in, unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), n)
+		return n
+	}
+	if xorHasAVX && n >= 32 {
+		xorManyAVX(d, in, unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), n)
+		return n
+	}
+	if n >= 16 {
+		xorManySSE2(d, in, unsafe.SliceData(srcBase), stride, unsafe.SliceData(indices), len(indices), n)
+		return n
 	}
 	return 0
 }

@@ -5,19 +5,28 @@
 #include "textflag.h"
 
 // Multi-source XOR kernels for amd64:
-//   dst[0:n] ^= XOR_{i=0..count-1} srcBase[indices[i]*stride : indices[i]*stride+n]
+//   dst[0:n] = init[0:n] ^ XOR_{i=0..count-1} srcBase[indices[i]*stride : indices[i]*stride+n]
+//
+// When init == dst (in-place xorMany), callers pass n as a multiple of 32
+// (AVX/AVX-512) or 16 (SSE2) so the overlapping tail path is never entered.
+// When init != dst (non-overlapping xorManyFrom / xorCopyMany), callers pass
+// exact n >= 64 (AVX-512), n >= 32 (AVX), or n >= 16 (SSE2); any trailing
+// remainder is handled in-kernel via a single unmasked overlapping final vector
+// at [n-32:n] (or [n-16:n] on SSE2) since dst is write-only.
 //
 // xorManyAVX512 uses pure EVEX 512-bit (VMOVDQU64 + VPXORQ) with live
 // accumulators in Z0..Z7 across 512B/256B/128B/64B tiles (keeping working sets
 // inside 48 KiB L1d for ~38-source sparse rows), a VEX 256-bit YMM remainder
-// for a trailing 32B chunk, zero legacy SSE instructions, and a single
-// VZEROUPPER at exit.
+// for a trailing 32B chunk / overlapping tail, zero legacy SSE instructions,
+// and a single VZEROUPPER at exit.
 //
 // xorManyAVX uses pure 256-bit AVX1 (VMOVUPS + VXORPS, zero legacy SSE,
 // zero AVX2 instructions, single VZEROUPPER at exit) so it runs at full
-// 256-bit width on AVX1 CPUs (e.g. Ivy Bridge) as well as AVX2/AVX-512 CPUs.
-// Accumulators stay live in Y0..Y7 across all count sources with a single
-// writeback to dst per 256B/128B/64B/32B tile.
+// 256-bit width on AVX1 CPUs as well as AVX2/AVX-512 CPUs. Accumulators stay
+// live across all 16 YMM registers (Y0..Y15, 512B tile — VXORPS takes memory
+// operands directly so no temp YMM registers are needed), cutting outer index
+// walks and IMULQ address computations by 40% on 1280B rows while keeping the
+// 38-source working set (~19.5 KiB) inside 32 KiB L1d.
 //
 // xorManySSE2 uses pure 128-bit SSE2 (MOVOU + PXOR, zero AVX/VEX/VZEROUPPER)
 // with unaligned loads into X8..X15 and live accumulators in X0..X7.
@@ -40,23 +49,42 @@
 	VMOVDQU64 r2, o2(base); \
 	VMOVDQU64 r3, o3(base)
 
-// func xorManyAVX512(dst, srcBase *byte, stride int, indices *int32, count, n int)
-// n must be a positive multiple of 32 (>= 64); count > 0.
-TEXT ·xorManyAVX512(SB), NOSPLIT, $0-48
+#define YMM_LOAD4(base, o0, o1, o2, o3, r0, r1, r2, r3) \
+	VMOVUPS o0(base), r0; \
+	VMOVUPS o1(base), r1; \
+	VMOVUPS o2(base), r2; \
+	VMOVUPS o3(base), r3
+
+#define YMM_XOR4(base, o0, o1, o2, o3, r0, r1, r2, r3) \
+	VXORPS o0(base), r0, r0; \
+	VXORPS o1(base), r1, r1; \
+	VXORPS o2(base), r2, r2; \
+	VXORPS o3(base), r3, r3
+
+#define YMM_STORE4(base, o0, o1, o2, o3, r0, r1, r2, r3) \
+	VMOVUPS r0, o0(base); \
+	VMOVUPS r1, o1(base); \
+	VMOVUPS r2, o2(base); \
+	VMOVUPS r3, o3(base)
+
+// func xorManyAVX512(dst, init, srcBase *byte, stride int, indices *int32, count, n int)
+// n >= 64 (multiple of 32 when init == dst); count > 0.
+TEXT ·xorManyAVX512(SB), NOSPLIT, $0-56
 	MOVQ dst+0(FP), DI
-	MOVQ srcBase+8(FP), SI
-	MOVQ stride+16(FP), DX
-	MOVQ indices+24(FP), R8
-	MOVQ count+32(FP), R9
-	MOVQ n+40(FP), CX
+	MOVQ init+8(FP), R14
+	MOVQ srcBase+16(FP), SI
+	MOVQ stride+24(FP), DX
+	MOVQ indices+32(FP), R8
+	MOVQ count+40(FP), R9
+	MOVQ n+48(FP), CX
 
 zmm_512_check:
 	CMPQ CX, $512
 	JL   zmm_256_check
 
 zmm_512_tile:
-	ZMM_LOAD4(DI, 0, 64, 128, 192, Z0, Z1, Z2, Z3)
-	ZMM_LOAD4(DI, 256, 320, 384, 448, Z4, Z5, Z6, Z7)
+	ZMM_LOAD4(R14, 0, 64, 128, 192, Z0, Z1, Z2, Z3)
+	ZMM_LOAD4(R14, 256, 320, 384, 448, Z4, Z5, Z6, Z7)
 
 	MOVQ R8, R10
 	MOVQ R9, R11
@@ -93,6 +121,7 @@ zmm_512_store:
 	ZMM_STORE4(DI, 256, 320, 384, 448, Z4, Z5, Z6, Z7)
 
 	ADDQ $512, DI
+	ADDQ $512, R14
 	ADDQ $512, SI
 	SUBQ $512, CX
 	CMPQ CX, $512
@@ -102,7 +131,7 @@ zmm_256_check:
 	CMPQ CX, $256
 	JL   zmm_128_check
 
-	ZMM_LOAD4(DI, 0, 64, 128, 192, Z0, Z1, Z2, Z3)
+	ZMM_LOAD4(R14, 0, 64, 128, 192, Z0, Z1, Z2, Z3)
 
 	MOVQ R8, R10
 	MOVQ R9, R11
@@ -135,6 +164,7 @@ zmm_256_store:
 	ZMM_STORE4(DI, 0, 64, 128, 192, Z0, Z1, Z2, Z3)
 
 	ADDQ $256, DI
+	ADDQ $256, R14
 	ADDQ $256, SI
 	SUBQ $256, CX
 
@@ -142,8 +172,8 @@ zmm_128_check:
 	CMPQ CX, $128
 	JL   zmm_64_check
 
-	VMOVDQU64 0(DI), Z0
-	VMOVDQU64 64(DI), Z1
+	VMOVDQU64 0(R14), Z0
+	VMOVDQU64 64(R14), Z1
 
 	MOVQ R8, R10
 	MOVQ R9, R11
@@ -162,6 +192,7 @@ zmm_128_k:
 	VMOVDQU64 Z1, 64(DI)
 
 	ADDQ $128, DI
+	ADDQ $128, R14
 	ADDQ $128, SI
 	SUBQ $128, CX
 
@@ -169,7 +200,7 @@ zmm_64_check:
 	CMPQ CX, $64
 	JL   zmm_32_check
 
-	VMOVDQU64 0(DI), Z0
+	VMOVDQU64 0(R14), Z0
 
 	MOVQ R8, R10
 	MOVQ R9, R11
@@ -186,14 +217,28 @@ zmm_64_k:
 	VMOVDQU64 Z0, 0(DI)
 
 	ADDQ $64, DI
+	ADDQ $64, R14
 	ADDQ $64, SI
 	SUBQ $64, CX
 
 zmm_32_check:
-	CMPQ CX, $32
-	JL   zmm_done
+	TESTQ CX, CX
+	JZ    zmm_done
+	CMPQ  CX, $32
+	JGE   zmm_32_ge
+	// 1 <= CX <= 31 (only when init != dst, and offset >= 64): back up to [n-32:n].
+	SUBQ  $32, CX
+	ADDQ  CX, DI
+	ADDQ  CX, R14
+	ADDQ  CX, SI
+	XORQ  CX, CX
+	JMP   zmm_32_body
 
-	VMOVDQU 0(DI), Y0
+zmm_32_ge:
+	SUBQ  $32, CX
+
+zmm_32_body:
+	VMOVDQU 0(R14), Y0
 	MOVQ    R8, R10
 	MOVQ    R9, R11
 
@@ -207,40 +252,102 @@ zmm_32_k:
 	JNZ     zmm_32_k
 
 	VMOVDQU Y0, 0(DI)
+	TESTQ   CX, CX
+	JZ      zmm_done
+	ADDQ    CX, DI
+	ADDQ    CX, R14
+	ADDQ    CX, SI
+	XORQ    CX, CX
+	JMP     zmm_32_body
 
 zmm_done:
 	VZEROUPPER
 	RET
 
-// func xorManyAVX(dst, srcBase *byte, stride int, indices *int32, count, n int)
-// n must be a positive multiple of 32; count > 0.
-TEXT ·xorManyAVX(SB), NOSPLIT, $0-48
+// func xorManyAVX(dst, init, srcBase *byte, stride int, indices *int32, count, n int)
+// n >= 32 (multiple of 32 when init == dst); count > 0.
+TEXT ·xorManyAVX(SB), NOSPLIT, $0-56
 	MOVQ dst+0(FP), DI
-	MOVQ srcBase+8(FP), SI
-	MOVQ stride+16(FP), DX
-	MOVQ indices+24(FP), R8
-	MOVQ count+32(FP), R9
-	MOVQ n+40(FP), CX
+	MOVQ init+8(FP), R14
+	MOVQ srcBase+16(FP), SI
+	MOVQ stride+24(FP), DX
+	MOVQ indices+32(FP), R8
+	MOVQ count+40(FP), R9
+	MOVQ n+48(FP), CX
+
+avx_512_check:
+	CMPQ CX, $512
+	JL   avx_256_check
+
+avx_512_tile:
+	YMM_LOAD4(R14, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_LOAD4(R14, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
+	YMM_LOAD4(R14, 256, 288, 320, 352, Y8, Y9, Y10, Y11)
+	YMM_LOAD4(R14, 384, 416, 448, 480, Y12, Y13, Y14, Y15)
+
+	MOVQ R8, R10
+	MOVQ R9, R11
+	CMPQ R11, $2
+	JL   avx_512_k1
+
+	PCALIGN $32
+avx_512_k2:
+	MOVLQSX 0(R10), AX
+	MOVLQSX 4(R10), BX
+	IMULQ   DX, AX
+	IMULQ   DX, BX
+	ADDQ    SI, AX
+	ADDQ    SI, BX
+	YMM_XOR4(AX, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_XOR4(AX, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
+	YMM_XOR4(AX, 256, 288, 320, 352, Y8, Y9, Y10, Y11)
+	YMM_XOR4(AX, 384, 416, 448, 480, Y12, Y13, Y14, Y15)
+	YMM_XOR4(BX, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_XOR4(BX, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
+	YMM_XOR4(BX, 256, 288, 320, 352, Y8, Y9, Y10, Y11)
+	YMM_XOR4(BX, 384, 416, 448, 480, Y12, Y13, Y14, Y15)
+	ADDQ    $8, R10
+	SUBQ    $2, R11
+	CMPQ    R11, $2
+	JGE     avx_512_k2
+
+avx_512_k1:
+	TESTQ   R11, R11
+	JZ      avx_512_store
+	MOVLQSX 0(R10), AX
+	IMULQ   DX, AX
+	ADDQ    SI, AX
+	YMM_XOR4(AX, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_XOR4(AX, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
+	YMM_XOR4(AX, 256, 288, 320, 352, Y8, Y9, Y10, Y11)
+	YMM_XOR4(AX, 384, 416, 448, 480, Y12, Y13, Y14, Y15)
+
+avx_512_store:
+	YMM_STORE4(DI, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_STORE4(DI, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
+	YMM_STORE4(DI, 256, 288, 320, 352, Y8, Y9, Y10, Y11)
+	YMM_STORE4(DI, 384, 416, 448, 480, Y12, Y13, Y14, Y15)
+
+	ADDQ $512, DI
+	ADDQ $512, R14
+	ADDQ $512, SI
+	SUBQ $512, CX
+	CMPQ CX, $512
+	JGE  avx_512_tile
 
 avx_256_check:
 	CMPQ CX, $256
 	JL   avx_128_check
 
-avx_256_tile:
-	VMOVUPS 0(DI), Y0
-	VMOVUPS 32(DI), Y1
-	VMOVUPS 64(DI), Y2
-	VMOVUPS 96(DI), Y3
-	VMOVUPS 128(DI), Y4
-	VMOVUPS 160(DI), Y5
-	VMOVUPS 192(DI), Y6
-	VMOVUPS 224(DI), Y7
+	YMM_LOAD4(R14, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_LOAD4(R14, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
 
 	MOVQ R8, R10
 	MOVQ R9, R11
 	CMPQ R11, $2
 	JL   avx_256_k1
 
+	PCALIGN $32
 avx_256_k2:
 	MOVLQSX 0(R10), AX
 	MOVLQSX 4(R10), BX
@@ -248,22 +355,10 @@ avx_256_k2:
 	IMULQ   DX, BX
 	ADDQ    SI, AX
 	ADDQ    SI, BX
-	VXORPS  0(AX), Y0, Y0
-	VXORPS  32(AX), Y1, Y1
-	VXORPS  64(AX), Y2, Y2
-	VXORPS  96(AX), Y3, Y3
-	VXORPS  128(AX), Y4, Y4
-	VXORPS  160(AX), Y5, Y5
-	VXORPS  192(AX), Y6, Y6
-	VXORPS  224(AX), Y7, Y7
-	VXORPS  0(BX), Y0, Y0
-	VXORPS  32(BX), Y1, Y1
-	VXORPS  64(BX), Y2, Y2
-	VXORPS  96(BX), Y3, Y3
-	VXORPS  128(BX), Y4, Y4
-	VXORPS  160(BX), Y5, Y5
-	VXORPS  192(BX), Y6, Y6
-	VXORPS  224(BX), Y7, Y7
+	YMM_XOR4(AX, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_XOR4(AX, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
+	YMM_XOR4(BX, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_XOR4(BX, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
 	ADDQ    $8, R10
 	SUBQ    $2, R11
 	CMPQ    R11, $2
@@ -275,39 +370,23 @@ avx_256_k1:
 	MOVLQSX 0(R10), AX
 	IMULQ   DX, AX
 	ADDQ    SI, AX
-	VXORPS  0(AX), Y0, Y0
-	VXORPS  32(AX), Y1, Y1
-	VXORPS  64(AX), Y2, Y2
-	VXORPS  96(AX), Y3, Y3
-	VXORPS  128(AX), Y4, Y4
-	VXORPS  160(AX), Y5, Y5
-	VXORPS  192(AX), Y6, Y6
-	VXORPS  224(AX), Y7, Y7
+	YMM_XOR4(AX, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_XOR4(AX, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
 
 avx_256_store:
-	VMOVUPS Y0, 0(DI)
-	VMOVUPS Y1, 32(DI)
-	VMOVUPS Y2, 64(DI)
-	VMOVUPS Y3, 96(DI)
-	VMOVUPS Y4, 128(DI)
-	VMOVUPS Y5, 160(DI)
-	VMOVUPS Y6, 192(DI)
-	VMOVUPS Y7, 224(DI)
+	YMM_STORE4(DI, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_STORE4(DI, 128, 160, 192, 224, Y4, Y5, Y6, Y7)
 
 	ADDQ $256, DI
+	ADDQ $256, R14
 	ADDQ $256, SI
 	SUBQ $256, CX
-	CMPQ CX, $256
-	JGE  avx_256_tile
 
 avx_128_check:
 	CMPQ CX, $128
 	JL   avx_64_check
 
-	VMOVUPS 0(DI), Y0
-	VMOVUPS 32(DI), Y1
-	VMOVUPS 64(DI), Y2
-	VMOVUPS 96(DI), Y3
+	YMM_LOAD4(R14, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
 
 	MOVQ R8, R10
 	MOVQ R9, R11
@@ -321,14 +400,8 @@ avx_128_k2:
 	IMULQ   DX, BX
 	ADDQ    SI, AX
 	ADDQ    SI, BX
-	VXORPS  0(AX), Y0, Y0
-	VXORPS  32(AX), Y1, Y1
-	VXORPS  64(AX), Y2, Y2
-	VXORPS  96(AX), Y3, Y3
-	VXORPS  0(BX), Y0, Y0
-	VXORPS  32(BX), Y1, Y1
-	VXORPS  64(BX), Y2, Y2
-	VXORPS  96(BX), Y3, Y3
+	YMM_XOR4(AX, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
+	YMM_XOR4(BX, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
 	ADDQ    $8, R10
 	SUBQ    $2, R11
 	CMPQ    R11, $2
@@ -340,18 +413,13 @@ avx_128_k1:
 	MOVLQSX 0(R10), AX
 	IMULQ   DX, AX
 	ADDQ    SI, AX
-	VXORPS  0(AX), Y0, Y0
-	VXORPS  32(AX), Y1, Y1
-	VXORPS  64(AX), Y2, Y2
-	VXORPS  96(AX), Y3, Y3
+	YMM_XOR4(AX, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
 
 avx_128_store:
-	VMOVUPS Y0, 0(DI)
-	VMOVUPS Y1, 32(DI)
-	VMOVUPS Y2, 64(DI)
-	VMOVUPS Y3, 96(DI)
+	YMM_STORE4(DI, 0, 32, 64, 96, Y0, Y1, Y2, Y3)
 
 	ADDQ $128, DI
+	ADDQ $128, R14
 	ADDQ $128, SI
 	SUBQ $128, CX
 
@@ -359,75 +427,131 @@ avx_64_check:
 	CMPQ CX, $64
 	JL   avx_32_check
 
-	VMOVUPS 0(DI), Y0
-	VMOVUPS 32(DI), Y1
+	VMOVUPS 0(R14), Y0
+	VMOVUPS 32(R14), Y1
 
 	MOVQ R8, R10
 	MOVQ R9, R11
+	CMPQ R11, $2
+	JL   avx_64_k1
 
-avx_64_k:
+avx_64_k2:
+	MOVLQSX 0(R10), AX
+	MOVLQSX 4(R10), BX
+	IMULQ   DX, AX
+	IMULQ   DX, BX
+	ADDQ    SI, AX
+	ADDQ    SI, BX
+	VXORPS  0(AX), Y0, Y0
+	VXORPS  32(AX), Y1, Y1
+	VXORPS  0(BX), Y0, Y0
+	VXORPS  32(BX), Y1, Y1
+	ADDQ    $8, R10
+	SUBQ    $2, R11
+	CMPQ    R11, $2
+	JGE     avx_64_k2
+
+avx_64_k1:
+	TESTQ   R11, R11
+	JZ      avx_64_store
 	MOVLQSX 0(R10), AX
 	IMULQ   DX, AX
 	ADDQ    SI, AX
 	VXORPS  0(AX), Y0, Y0
 	VXORPS  32(AX), Y1, Y1
-	ADDQ    $4, R10
-	DECQ    R11
-	JNZ     avx_64_k
 
+avx_64_store:
 	VMOVUPS Y0, 0(DI)
 	VMOVUPS Y1, 32(DI)
 
 	ADDQ $64, DI
+	ADDQ $64, R14
 	ADDQ $64, SI
 	SUBQ $64, CX
 
 avx_32_check:
-	CMPQ CX, $32
-	JL   avx_done
+	TESTQ CX, CX
+	JZ    avx_done
+	CMPQ  CX, $32
+	JGE   avx_32_ge
+	// 1 <= CX <= 31 (only when init != dst, and offset >= 64): back up to [n-32:n].
+	SUBQ  $32, CX
+	ADDQ  CX, DI
+	ADDQ  CX, R14
+	ADDQ  CX, SI
+	XORQ  CX, CX
+	JMP   avx_32_body
 
-	VMOVUPS 0(DI), Y0
+avx_32_ge:
+	SUBQ  $32, CX
+
+avx_32_body:
+	VMOVUPS 0(R14), Y0
 	MOVQ    R8, R10
 	MOVQ    R9, R11
+	CMPQ    R11, $2
+	JL      avx_32_k1
 
-avx_32_k:
+avx_32_k2:
+	MOVLQSX 0(R10), AX
+	MOVLQSX 4(R10), BX
+	IMULQ   DX, AX
+	IMULQ   DX, BX
+	ADDQ    SI, AX
+	ADDQ    SI, BX
+	VXORPS  0(AX), Y0, Y0
+	VXORPS  0(BX), Y0, Y0
+	ADDQ    $8, R10
+	SUBQ    $2, R11
+	CMPQ    R11, $2
+	JGE     avx_32_k2
+
+avx_32_k1:
+	TESTQ   R11, R11
+	JZ      avx_32_store
 	MOVLQSX 0(R10), AX
 	IMULQ   DX, AX
 	ADDQ    SI, AX
 	VXORPS  0(AX), Y0, Y0
-	ADDQ    $4, R10
-	DECQ    R11
-	JNZ     avx_32_k
 
+avx_32_store:
 	VMOVUPS Y0, 0(DI)
+	TESTQ   CX, CX
+	JZ      avx_done
+	ADDQ    CX, DI
+	ADDQ    CX, R14
+	ADDQ    CX, SI
+	XORQ    CX, CX
+	JMP     avx_32_body
 
 avx_done:
 	VZEROUPPER
 	RET
 
-// func xorManySSE2(dst, srcBase *byte, stride int, indices *int32, count, n int)
-// n must be a positive multiple of 16; count > 0.
-TEXT ·xorManySSE2(SB), NOSPLIT, $0-48
+// func xorManySSE2(dst, init, srcBase *byte, stride int, indices *int32, count, n int)
+// n >= 16 (multiple of 16 when init == dst); count > 0.
+TEXT ·xorManySSE2(SB), NOSPLIT, $0-56
 	MOVQ dst+0(FP), DI
-	MOVQ srcBase+8(FP), SI
-	MOVQ stride+16(FP), DX
-	MOVQ indices+24(FP), R8
-	MOVQ count+32(FP), R9
-	MOVQ n+40(FP), CX
+	MOVQ init+8(FP), R14
+	MOVQ srcBase+16(FP), SI
+	MOVQ stride+24(FP), DX
+	MOVQ indices+32(FP), R8
+	MOVQ count+40(FP), R9
+	MOVQ n+48(FP), CX
 
 sse_128_check:
 	CMPQ CX, $128
 	JL   sse_64_check
 
 sse_128_tile:
-	MOVOU 0(DI), X0
-	MOVOU 16(DI), X1
-	MOVOU 32(DI), X2
-	MOVOU 48(DI), X3
-	MOVOU 64(DI), X4
-	MOVOU 80(DI), X5
-	MOVOU 96(DI), X6
-	MOVOU 112(DI), X7
+	MOVOU 0(R14), X0
+	MOVOU 16(R14), X1
+	MOVOU 32(R14), X2
+	MOVOU 48(R14), X3
+	MOVOU 64(R14), X4
+	MOVOU 80(R14), X5
+	MOVOU 96(R14), X6
+	MOVOU 112(R14), X7
 
 	MOVQ R8, R10
 	MOVQ R9, R11
@@ -466,6 +590,7 @@ sse_128_k:
 	MOVOU X7, 112(DI)
 
 	ADDQ $128, DI
+	ADDQ $128, R14
 	ADDQ $128, SI
 	SUBQ $128, CX
 	CMPQ CX, $128
@@ -475,10 +600,10 @@ sse_64_check:
 	CMPQ CX, $64
 	JL   sse_32_check
 
-	MOVOU 0(DI), X0
-	MOVOU 16(DI), X1
-	MOVOU 32(DI), X2
-	MOVOU 48(DI), X3
+	MOVOU 0(R14), X0
+	MOVOU 16(R14), X1
+	MOVOU 32(R14), X2
+	MOVOU 48(R14), X3
 
 	MOVQ R8, R10
 	MOVQ R9, R11
@@ -505,6 +630,7 @@ sse_64_k:
 	MOVOU X3, 48(DI)
 
 	ADDQ $64, DI
+	ADDQ $64, R14
 	ADDQ $64, SI
 	SUBQ $64, CX
 
@@ -512,8 +638,8 @@ sse_32_check:
 	CMPQ CX, $32
 	JL   sse_16_check
 
-	MOVOU 0(DI), X0
-	MOVOU 16(DI), X1
+	MOVOU 0(R14), X0
+	MOVOU 16(R14), X1
 
 	MOVQ R8, R10
 	MOVQ R9, R11
@@ -534,14 +660,28 @@ sse_32_k:
 	MOVOU X1, 16(DI)
 
 	ADDQ $32, DI
+	ADDQ $32, R14
 	ADDQ $32, SI
 	SUBQ $32, CX
 
 sse_16_check:
-	CMPQ CX, $16
-	JL   sse_done
+	TESTQ CX, CX
+	JZ    sse_done
+	CMPQ  CX, $16
+	JGE   sse_16_ge
+	// 1 <= CX <= 15 (only when init != dst, and offset >= 32): back up to [n-16:n].
+	SUBQ  $16, CX
+	ADDQ  CX, DI
+	ADDQ  CX, R14
+	ADDQ  CX, SI
+	XORQ  CX, CX
+	JMP   sse_16_body
 
-	MOVOU 0(DI), X0
+sse_16_ge:
+	SUBQ  $16, CX
+
+sse_16_body:
+	MOVOU 0(R14), X0
 	MOVQ  R8, R10
 	MOVQ  R9, R11
 
@@ -556,6 +696,13 @@ sse_16_k:
 	JNZ     sse_16_k
 
 	MOVOU X0, 0(DI)
+	TESTQ CX, CX
+	JZ    sse_done
+	ADDQ  CX, DI
+	ADDQ  CX, R14
+	ADDQ  CX, SI
+	XORQ  CX, CX
+	JMP   sse_16_body
 
 sse_done:
 	RET

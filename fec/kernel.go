@@ -18,8 +18,9 @@ package fec
 // of block4Batch and k > 0.
 type kernel struct {
 	name         string
-	block        int // a power of two
-	block4Batch  int // a power of two
+	block        int  // a power of two
+	tail         bool // mulAdd takes any length from block up
+	block4Batch  int  // a power of two
 	sum          bool
 	sumUnit      int   // minimum byte multiple for sumPtr (64 for gfni512, 32 for gfni/avx2, 16 for avx128/ssse3/neon)
 	sumFusedTail bool  // true when sumPtrArch handles tailBack in the same source pass (arm64 NEON/EOR3)

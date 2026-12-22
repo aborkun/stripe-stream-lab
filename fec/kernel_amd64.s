@@ -18,6 +18,18 @@ DATA nibbleMask<>+0(SB)/8, $0x0f0f0f0f0f0f0f0f
 DATA nibbleMask<>+8(SB)/8, $0x0f0f0f0f0f0f0f0f
 GLOBL nibbleMask<>(SB), RODATA|NOPTR, $16
 
+// Zeros, then ones: lastMask[r:r+32] keeps the last r of 32 bytes;
+// lastMask[16+r:32+r] keeps the last r of 16 bytes.
+DATA lastMask<>+0(SB)/8, $0
+DATA lastMask<>+8(SB)/8, $0
+DATA lastMask<>+16(SB)/8, $0
+DATA lastMask<>+24(SB)/8, $0
+DATA lastMask<>+32(SB)/8, $-1
+DATA lastMask<>+40(SB)/8, $-1
+DATA lastMask<>+48(SB)/8, $-1
+DATA lastMask<>+56(SB)/8, $-1
+GLOBL lastMask<>(SB), RODATA|NOPTR, $64
+
 // ---- SSSE3 kernels (16B baseline, pure legacy SSE, no AVX/VZEROUPPER) ------
 
 #define SSSE3_ADD_BLOCK(off) \
@@ -193,19 +205,30 @@ xmuldone:
 
 // ---- AVX2 kernels (pure VEX, zero legacy SSE) ------------------------------
 
-#define AVX2_ADD_BLOCK(off, lo, hi, mask, a, b) \
-	VMOVDQU off(SI), a;       \
-	VPSRLW  $4, a, b;         \
-	VPAND   mask, a, a;       \
-	VPAND   mask, b, b;       \
-	VPSHUFB a, lo, a;         \
-	VPSHUFB b, hi, b;         \
-	VPXOR   off(DI), a, a;    \
-	VPXOR   a, b, b;          \
-	VMOVDQU b, off(DI)
+#define AVX2_ADD_WHOLE(off, x, hi, lo, tblHi, mask) \
+	VMOVDQU off(SI), x;       \
+	VPSRLW  $4, x, hi;        \
+	VPAND   mask, x, x;       \
+	VPAND   mask, hi, hi;     \
+	VPSHUFB x, lo, x;         \
+	VPSHUFB hi, tblHi, hi;    \
+	VPXOR   off(DI), x, x;    \
+	VPXOR   x, hi, hi;        \
+	VMOVDQU hi, off(DI)
+
+#define AVX2_PROD(x, hi, lo, tblHi, mask) \
+	VPSRLW  $4, x, hi;        \
+	VPAND   mask, x, x;       \
+	VPAND   mask, hi, hi;     \
+	VPSHUFB x, lo, x;         \
+	VPSHUFB hi, tblHi, hi;    \
+	VPXOR   x, hi, x
 
 // func mulAddAVX2(tab *[32]byte, dst, src *byte, n int)
-// n is a positive multiple of 16.
+// n >= 16 (any length: 16B-aligned lengths skip the masked tail completely and
+// use the non-overlapping 64B + 32B + 16B path; non-16B-aligned lengths handle
+// trailing bytes via a masked overlapping 32B/16B tail so there is no scalar
+// gfMul tail).
 TEXT ·mulAddAVX2(SB), NOSPLIT, $0-32
 	MOVQ           tab+0(FP), AX
 	MOVQ           dst+8(FP), DI
@@ -214,31 +237,66 @@ TEXT ·mulAddAVX2(SB), NOSPLIT, $0-32
 	VBROADCASTI128 (AX), Y0
 	VBROADCASTI128 16(AX), Y1
 	VBROADCASTI128 nibbleMask<>(SB), Y2
-	CMPQ           CX, $64
-	JB             aaddtail
+	TESTQ          $15, CX
+	JNZ            aadd_unaligned
 
+aadd_whole:
+	CMPQ CX, $64
+	JB   aadd_tail
+
+	PCALIGN $32
 aaddloop:
-	AVX2_ADD_BLOCK(0, Y0, Y1, Y2, Y3, Y4)
-	AVX2_ADD_BLOCK(32, Y0, Y1, Y2, Y5, Y6)
+	AVX2_ADD_WHOLE(0, Y3, Y4, Y0, Y1, Y2)
+	AVX2_ADD_WHOLE(32, Y5, Y6, Y0, Y1, Y2)
 	ADDQ $64, SI
 	ADDQ $64, DI
 	SUBQ $64, CX
 	CMPQ CX, $64
 	JAE  aaddloop
 
-aaddtail:
+aadd_tail:
 	TESTQ $32, CX
-	JZ    aadd16
-	AVX2_ADD_BLOCK(0, Y0, Y1, Y2, Y3, Y4)
+	JZ    aadd_16
+	AVX2_ADD_WHOLE(0, Y3, Y4, Y0, Y1, Y2)
 	ADDQ  $32, SI
 	ADDQ  $32, DI
 
-aadd16:
+aadd_16:
 	TESTQ $16, CX
 	JZ    aadddone
-	AVX2_ADD_BLOCK(0, X0, X1, X2, X3, X4)
+	AVX2_ADD_WHOLE(0, X3, X4, X0, X1, X2)
 
 aadddone:
+	VZEROUPPER
+	RET
+
+aadd_unaligned:
+	// (n & 15) != 0: handle trailing unaligned bytes first via a masked
+	// overlapping 32B/16B tail so we never read back bytes just written.
+	CMPQ CX, $32
+	JB   aadd_tail16
+	MOVQ CX, BX
+	ANDQ $31, BX
+	VMOVDQU -32(SI)(CX*1), Y3
+	AVX2_PROD(Y3, Y4, Y0, Y1, Y2)
+	LEAQ    lastMask<>(SB), DX
+	VPAND   (DX)(BX*1), Y3, Y3
+	VPXOR   -32(DI)(CX*1), Y3, Y3
+	VMOVDQU Y3, -32(DI)(CX*1)
+	SUBQ    BX, CX
+	JMP     aadd_whole
+
+aadd_tail16:
+	// 16 < CX < 32: masked overlapping 16B tail, then first 16B.
+	MOVQ CX, BX
+	ANDQ $15, BX
+	VMOVDQU -16(SI)(CX*1), X3
+	AVX2_PROD(X3, X4, X0, X1, X2)
+	LEAQ    lastMask<>+16(SB), DX
+	VPAND   (DX)(BX*1), X3, X3
+	VPXOR   -16(DI)(CX*1), X3, X3
+	VMOVDQU X3, -16(DI)(CX*1)
+	AVX2_ADD_WHOLE(0, X3, X4, X0, X1, X2)
 	VZEROUPPER
 	RET
 
@@ -688,6 +746,7 @@ ab_outer:
 	MOVQ    R15, AX
 	MOVQ    R14, CX
 
+	PCALIGN $32
 ab_inner:
 	VMOVDQU (SI), Y1
 	VMOVDQU 32(SI), Y3
