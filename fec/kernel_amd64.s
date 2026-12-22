@@ -244,7 +244,8 @@ aadd_whole:
 	CMPQ CX, $64
 	JB   aadd_tail
 
-	PCALIGN $32
+	// Keep aaddloop unaligned (no PCALIGN $32): aligning this 99-byte loop to
+	// 32B places the macro-fused CMPQ+JAE across a 32B boundary (Intel JCC Erratum).
 aaddloop:
 	AVX2_ADD_WHOLE(0, Y3, Y4, Y0, Y1, Y2)
 	AVX2_ADD_WHOLE(32, Y5, Y6, Y0, Y1, Y2)
