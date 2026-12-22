@@ -193,6 +193,7 @@ func (b *bbr) retreat(rate float64) {
 	}
 	b.enterStartup()
 	b.fullBw, b.fullBwRounds, b.inflatedRound, b.filled, b.hold = 0, 0, 0, false, false
-	b.startupLoss, b.startupLossRound, b.startupLossFull = 0, 0, false
+	b.lastFate, b.topFate, b.startFate = phaseFate{}, phaseFate{}, phaseFate{}
+	b.topOpen, b.drained = false, false
 	b.ceiling = 0
 }

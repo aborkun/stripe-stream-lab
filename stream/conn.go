@@ -267,6 +267,7 @@ type Conn struct {
 	appLimitedUntil uint64
 	cc              *bbr
 	nextSend        time.Time
+	heldAt          time.Time // when pacing last held back sendable data; zero once sending again
 
 	// Receiver-clock forward OWD and delivery-rate tracking (tally.go).
 	owdEpoch        time.Time
@@ -1550,9 +1551,13 @@ func (c *Conn) sendAll(now time.Time) {
 	for i := 0; i < 1024; i++ {
 		mp := c.cfg.MaxPacket()
 		if mp < minPacketBytes {
+			c.heldAt = time.Time{}
 			return
 		}
 		probe := c.probesDue > 0
+		if probe {
+			c.heldAt = time.Time{}
+		}
 		cwndNormal := c.inflight+mp <= c.cc.cwnd()
 		cwndOK := cwndNormal || c.windowOpen(mp)
 		tailOnly := !probe && !cwndNormal
@@ -1567,9 +1572,13 @@ func (c *Conn) sendAll(now time.Time) {
 			if !c.wantSendAt(now, mp) {
 				// The last of the data went out just now: nothing will wake the
 				// loop for it until acknowledgements return, a round trip on.
+				c.heldAt = time.Time{}
 				c.quiet(now, false)
 			} else if !cwndOK {
+				c.heldAt = time.Time{}
 				c.quiet(now, true)
+			} else if c.heldAt.IsZero() {
+				c.heldAt = now // pacing holds what there is to send: how long, bbr is told
 			}
 			return // a report, or the pacing timer brings the loop back
 		}
@@ -1580,6 +1589,7 @@ func (c *Conn) sendAll(now time.Time) {
 			if prevShortWaiting && !c.shortWaiting && len(c.supply) > 0 {
 				continue
 			}
+			c.heldAt = time.Time{}
 			if cwndNormal && !c.hasUnsent() {
 				// Nothing to send with room to send it: rates measured now say
 				// little about the path, and a burst may have ended. (Data held
@@ -1598,9 +1608,16 @@ func (c *Conn) sendAll(now time.Time) {
 		}
 		if !eliciting {
 			if !c.wantSendAt(now, mp) {
+				c.heldAt = time.Time{}
 				return // a report went out alone: there was no data
 			}
 			continue
+		}
+		if !c.heldAt.IsZero() {
+			if d := now.Sub(c.heldAt); d > 0 {
+				c.cc.gap(d)
+			}
+			c.heldAt = time.Time{}
 		}
 		// Refresh now on every unbatched send, immediately after a batch flush,
 		// or every 16 packets within a batch so sentPacket.at stays tight
