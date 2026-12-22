@@ -82,7 +82,7 @@ func TestAckNowDoesNotWasteRepairRow(t *testing.T) {
 	c.ackNow = true
 
 	// Turn 1: ackNow must emit report-only WITHOUT building s.enc or bumping s.nextR.
-	ok, eliciting := c.sendPacket(now, mtu, true)
+	ok, eliciting := c.sendPacket(now, mtu, true, false)
 	if !ok || eliciting {
 		t.Fatalf("turn 1: ok=%v eliciting=%v, want true/false (report-only)", ok, eliciting)
 	}
@@ -97,7 +97,7 @@ func TestAckNowDoesNotWasteRepairRow(t *testing.T) {
 	}
 
 	// Turn 2: now the repair is committed and emitted cleanly at nextR=0 -> 1.
-	ok, eliciting = c.sendPacket(now, mtu, true)
+	ok, eliciting = c.sendPacket(now, mtu, true, false)
 	if !ok || !eliciting {
 		t.Fatalf("turn 2: ok=%v eliciting=%v, want true/true (repair)", ok, eliciting)
 	}
@@ -134,7 +134,7 @@ func TestReportOnlyByteBoundedTruncation(t *testing.T) {
 			c.arr.add(first, 100, now, true)
 		}
 		c.ackNow = true
-		ok, eliciting := c.sendPacket(now, mtu, false)
+		ok, eliciting := c.sendPacket(now, mtu, false, false)
 		if !ok || eliciting {
 			t.Fatalf("mtu=%d: ok=%v eliciting=%v", mtu, ok, eliciting)
 		}

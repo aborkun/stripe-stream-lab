@@ -348,6 +348,7 @@ type stripe struct {
 	poke   int  // repairs to go whatever the chances: to prompt the peer, or as probes
 	queued bool // in the connection's queue of stripes to supply
 	tail   bool // supplied when the sender stopped: its repairs are not held to the window
+	short  bool // carries interactive short-flow packets (isolated from bulk stream stripes)
 
 	// Cached coveredTargetF(wantP, wantF, wantNeed, wantSrcs, wantAim, wantLimit)
 	// so stripeWants does not recompute binomial PMFs on every repair sent.
@@ -398,6 +399,12 @@ func (s *stripe) need() int {
 	return s.F()*s.missing() - s.repGot
 }
 
+// isTiny reports whether s is a tiny control or short-request stripe (at most
+// 4 packets and small total payload).
+func (s *stripe) isTiny() bool {
+	return s.k <= 4 && s.size <= small
+}
+
 // repFlyLimit returns the maximum number of repairs allowed in flight at once
 // for s, enforcing both a packet cap (2*F*k+8) and a byte cap (~2*s.size) so
 // switching from F=2 to F=1 never doubles in-flight repair bytes while still
@@ -411,6 +418,23 @@ func (s *stripe) repFlyLimit() int {
 	repBytes := max(s.repairSymLen(), 1)
 	byteLimit := max(2*s.size+8*repBytes, 16*repBytes)
 	return min(pktLimit, byteLimit/repBytes)
+}
+
+// repFlyLimitFor returns the aim-based (proactive/rescue) in-flight repair cap
+// for s at sized loss rate p. Bulk stripes stay at repFlyLimit(); tiny
+// control/short stripes (k <= 4, size <= small) get a bounded higher aim cap
+// when p > 0.50 so a single control packet can reach certain (99.9%) without
+// raising global bulk repair caps. PTO pokes (s.poke > 0) bypass the aim cap
+// as a liveness probe exit (with only maxPTOProbes per PTO bypassing cwnd).
+func (s *stripe) repFlyLimitFor(p float64) int {
+	limit := s.repFlyLimit()
+	if p > 0.50 && s.isTiny() {
+		f := s.F()
+		if tinyCap := 4*f*s.k + 20*f; tinyCap > limit {
+			limit = tinyCap
+		}
+	}
+	return limit
 }
 
 // watermark is the number of the first packet of the oldest stripe still to
@@ -452,9 +476,11 @@ func (c *Conn) markTimer(now time.Time) {
 // anything, will be of, and its index there: the open stripe, or a new one.
 func (c *Conn) stripeFor(pn uint64, now time.Time) (*stripe, int) {
 	s := c.open
-	if s != nil && (pn-s.first >= maxStripeSpan || len(s.members) >= c.cfg.MaxStripe) {
-		c.stripeClose(s, now, c.aheadConf())
-		s = nil
+	if s != nil {
+		if c.pktShort != s.short || pn-s.first >= maxStripeSpan || len(s.members) >= c.cfg.MaxStripe {
+			c.stripeClose(s, now, c.openCloseConf(s))
+			s = nil
+		}
 	}
 	if s == nil {
 		return nil, 0
@@ -550,7 +576,7 @@ func (c *Conn) codecFor(p stripeProfile) stripeCodec {
 func (c *Conn) stripeAdd(s *stripe, p *sentPacket, b []byte, tb *txBuf, must, forceHalf bool) {
 	if s == nil {
 		prof, frozen := c.initialStripeProfile(forceHalf)
-		s = &stripe{first: p.pn, profile: prof, symPerPkt: prof.symPerPkt(), profileFrozen: frozen}
+		s = &stripe{first: p.pn, profile: prof, symPerPkt: prof.symPerPkt(), profileFrozen: frozen, short: c.pktShort}
 		c.stripes = append(c.stripes, s)
 		c.open = s
 		c.live++
@@ -587,8 +613,15 @@ func (c *Conn) stripeSize() int {
 // follow its last packet.
 func (c *Conn) stripeFull(now time.Time) {
 	if s := c.open; s != nil && (len(s.members) >= c.stripeSize() || c.pn+1-s.first >= maxStripeSpan) {
-		c.stripeClose(s, now, c.aheadConf())
+		c.stripeClose(s, now, c.openCloseConf(s))
 	}
+}
+
+func (c *Conn) openCloseConf(s *stripe) float64 {
+	if s.short {
+		return s.sure()
+	}
+	return c.aheadConf()
 }
 
 // aheadConf is the chance to which a stripe closing now is supplied ahead of
@@ -649,10 +682,24 @@ func (c *Conn) stripeQueue(s *stripe) {
 		return
 	}
 	s.queued = true
+	if s.short {
+		c.shortSupply++
+	}
 	i := sort.Search(len(c.supply), func(i int) bool { return c.supply[i].first > s.first })
 	c.supply = append(c.supply, nil)
 	copy(c.supply[i+1:], c.supply[i:])
 	c.supply[i] = s
+}
+
+func (c *Conn) supplyRemoveAt(i int) {
+	s := c.supply[i]
+	s.queued = false
+	if s.short && c.shortSupply > 0 {
+		c.shortSupply--
+	}
+	copy(c.supply[i:], c.supply[i+1:])
+	c.supply[len(c.supply)-1] = nil
+	c.supply = c.supply[:len(c.supply)-1]
 }
 
 // stripeWants says whether a stripe is to be sent a repair now: by the loss
@@ -675,13 +722,8 @@ func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
 		return true
 	}
 	f := s.F()
-	limit := s.repFlyLimit()
-	if s.aim > 0 && fly < limit {
-		srcs := 0
-		if s.ahead {
-			srcs = s.fly
-		}
-		p := c.sizing().sized(s.tail || s.size <= small)
+	if s.aim > 0 {
+		p := c.sizing().sized(s.tail || s.short || s.size <= small)
 		if s.aim < sure && c.cc.fateRuns > 0 {
 			// As likely as not, the repairs the path's loss will make
 			// necessary: the loss the path has whatever is sent, as the rate
@@ -691,13 +733,20 @@ func (c *Conn) stripeGrants(s *stripe, poke, fly int) bool {
 			// drops once in each cycle of probing, 1.3 % of the rate.
 			p = min(p, c.cc.lossDown)
 		}
-		need := s.need()
-		if !s.wantValid || s.wantF != f || s.wantP != p || s.wantNeed != need || s.wantSrcs != srcs || s.wantAim != s.aim || s.wantLimit != limit {
-			s.wantReps = c.coveredTargetF(p, f, need, srcs, s.aim, limit)
-			s.wantValid, s.wantF, s.wantP, s.wantNeed, s.wantSrcs, s.wantAim, s.wantLimit = true, f, p, need, srcs, s.aim, limit
-		}
-		if fly < s.wantReps {
-			return true
+		limit := s.repFlyLimitFor(p)
+		if fly < limit {
+			srcs := 0
+			if s.ahead {
+				srcs = s.fly
+			}
+			need := s.need()
+			if !s.wantValid || s.wantF != f || s.wantP != p || s.wantNeed != need || s.wantSrcs != srcs || s.wantAim != s.aim || s.wantLimit != limit {
+				s.wantReps = c.coveredTargetF(p, f, need, srcs, s.aim, limit)
+				s.wantValid, s.wantF, s.wantP, s.wantNeed, s.wantSrcs, s.wantAim, s.wantLimit = true, f, p, need, srcs, s.aim, limit
+			}
+			if fly < s.wantReps {
+				return true
+			}
 		}
 	}
 	return false
@@ -722,14 +771,65 @@ func (c *Conn) touch(s *stripe) {
 }
 
 // stripesReview supplies the stripes that what just arrived, or a timer, has
-// left in doubt, and lets go of those that are whole.
+// left in doubt, lets go of those that are whole, and refreshes any expired
+// MTU-backoff deadlines in c.supply so full-cwnd stalls never busy-spin.
 func (c *Conn) stripesReview(now time.Time) {
+	c.drainTouched(now)
+	if c.refreshSupplyMTU(now) {
+		c.drainTouched(now)
+	}
+}
+
+func (c *Conn) drainTouched(now time.Time) {
 	for i := 0; i < len(c.touched); i++ { // a review may touch others
 		s := c.touched[i]
 		s.touched = false
 		c.stripeReview(s, now)
 	}
 	c.touched = c.touched[:0]
+}
+
+// refreshSupplyMTU updates queued stripes whose MTU retry backoff has expired.
+// Even when cwnd prevents sendAll from entering stripeOwingFor, renewing still-
+// oversized stripes or clearing now-fitting ones ensures nextDeadline never
+// busy-spins on a past mtuBlockedUntil.
+func (c *Conn) refreshSupplyMTU(now time.Time) bool {
+	if len(c.supply) == 0 {
+		return false
+	}
+	mp := 0
+	headLen := 0
+	pruned := false
+	for i := 0; i < len(c.supply); {
+		s := c.supply[i]
+		if s.done || s.mtuBlockedUntil.IsZero() || now.Before(s.mtuBlockedUntil) {
+			i++
+			continue
+		}
+		if mp == 0 {
+			mp = c.cfg.MaxPacket()
+			if mp < minPacketBytes {
+				return false
+			}
+			headLen = c.peekHeadLen()
+		}
+		if !c.stripeWants(s) {
+			s.mtuBlockedUntil = time.Time{}
+			s.mtuBlockCount = 0
+			c.supplyRemoveAt(i)
+			c.touch(s)
+			pruned = true
+			continue
+		}
+		if headLen+s.repairFrameLen() <= mp || s.canDowngradeHalf(headLen, mp) {
+			s.mtuBlockedUntil = time.Time{}
+			s.mtuBlockCount = 0
+		} else {
+			c.deferStripeMTU(s, now)
+		}
+		i++
+	}
+	return pruned
 }
 
 func (c *Conn) stripeReview(s *stripe, now time.Time) {
@@ -767,8 +867,10 @@ func (c *Conn) stripeReview(s *stripe, now time.Time) {
 }
 
 // sure is the chance to which a stripe is supplied when it is made sure of.
+// Small stripes (<= small) and isolated 1-2 packet short-flow stripes aim for
+// certain (99.9%) so interactive RPCs stay single-flight even past 512 B.
 func (s *stripe) sure() float64 {
-	if s.size <= small {
+	if s.size <= small || (s.short && s.k <= 2) {
 		return certain
 	}
 	return sure
@@ -791,12 +893,9 @@ func (c *Conn) stripeDone(s *stripe) {
 	s.mtuBlockedUntil = time.Time{}
 	s.mtuBlockCount = 0
 	if s.queued {
-		s.queued = false
 		for i, q := range c.supply {
 			if q == s {
-				copy(c.supply[i:], c.supply[i+1:])
-				c.supply[len(c.supply)-1] = nil
-				c.supply = c.supply[:len(c.supply)-1]
+				c.supplyRemoveAt(i)
 				break
 			}
 		}
@@ -849,9 +948,7 @@ func (c *Conn) stripeOwing() *stripe {
 		if c.stripeWants(s) {
 			return s
 		}
-		s.queued = false
-		c.supply[0] = nil
-		c.supply = c.supply[1:]
+		c.supplyRemoveAt(0)
 		c.touch(s) // supplied: it may have nothing more to wait for
 	}
 	return nil
@@ -951,40 +1048,73 @@ func (c *Conn) hasReadySupply(now time.Time, mp int) bool {
 // (downgrading un-repaired F=1 stripes to F=2 when possible). Stripes whose
 // repair exceeds maxPacket are deferred with bounded backoff so later smaller
 // stripes are not head-of-line blocked and the loop does not spin.
-func (c *Conn) stripeOwingFor(now time.Time, headLen, maxPacket int) *stripe {
+//
+// When an interactive short-flow burst is active, rescue repairs for any
+// incomplete stripe (!ahead, missing > 0, poke > 0, or tail) still go strictly
+// first, followed by proactive repairs for short-flow stripes, followed by
+// short-flow data (returning nil), and finally speculative ahead-of-loss bulk
+// repairs.
+// When tailOnly is true (sending above normal cwnd via the 2*cwnd quiet-tail
+// exception), only stripes with s.tail are eligible so non-tail short or bulk
+// repairs are never emitted above cwnd.
+func (c *Conn) stripeOwingFor(now time.Time, headLen, maxPacket int, tailOnly bool) *stripe {
+	shortPreempt := !tailOnly && c.shortPreemptActive()
+	deferSpec := !tailOnly && (shortPreempt || c.shortSupply > 0)
+	var shortRep, specBulkRep *stripe
 	for i := 0; i < len(c.supply); {
 		s := c.supply[i]
 		if !c.stripeWants(s) {
-			s.queued = false
-			copy(c.supply[i:], c.supply[i+1:])
-			c.supply[len(c.supply)-1] = nil
-			c.supply = c.supply[:len(c.supply)-1]
+			c.supplyRemoveAt(i)
 			c.touch(s) // supplied: it may have nothing more to wait for
 			continue
 		}
+		if tailOnly && !s.tail {
+			i++
+			continue
+		}
+		ready := false
 		if headLen+s.repairFrameLen() <= maxPacket {
 			s.mtuBlockedUntil = time.Time{}
 			s.mtuBlockCount = 0
-			return s
-		}
-		if s.canDowngradeHalf(headLen, maxPacket) {
+			ready = true
+		} else if s.canDowngradeHalf(headLen, maxPacket) {
 			c.downgradeStripeHalf(s)
 			if c.stripeWants(s) {
+				ready = true
+			} else {
+				c.supplyRemoveAt(i)
+				c.touch(s)
+				continue
+			}
+		} else if s.mtuBlockedUntil.IsZero() || !now.Before(s.mtuBlockedUntil) {
+			c.deferStripeMTU(s, now)
+		}
+		if ready {
+			if !deferSpec {
 				return s
 			}
-			s.queued = false
-			copy(c.supply[i:], c.supply[i+1:])
-			c.supply[len(c.supply)-1] = nil
-			c.supply = c.supply[:len(c.supply)-1]
-			c.touch(s)
-			continue
-		}
-		if s.mtuBlockedUntil.IsZero() || !now.Before(s.mtuBlockedUntil) {
-			c.deferStripeMTU(s, now)
+			// Rescue repairs for known missing packets, PTO probes, or quiet-tail
+			// stripes ALWAYS go first so the oldest incomplete stripe is never starved.
+			if !s.ahead || s.missing() > 0 || s.poke > 0 || s.tail {
+				return s
+			}
+			if s.short {
+				if shortRep == nil {
+					shortRep = s
+				}
+			} else if specBulkRep == nil {
+				specBulkRep = s
+			}
 		}
 		i++
 	}
-	return nil
+	if shortRep != nil {
+		return shortRep
+	}
+	if shortPreempt {
+		return nil
+	}
+	return specBulkRep
 }
 
 // stripeProbe is the oldest stripe with something that has to arrive still
@@ -1024,6 +1154,19 @@ func (c *Conn) stripeProbe(now time.Time, headLen, maxPacket int) *stripe {
 			f := s.F()
 			s.poke = 2 * f
 			maxPoke := 8 * f
+			if s.isTiny() {
+				if c.sizing().seen == 0 && c.ptoCount <= 2 {
+					// Cold-start tiny control/open stripe on unseen loss: escalate
+					// early PTO poke to 8 so high-loss (50-70%) paths recover on
+					// PTO #1 instead of stalling across exponential PTO backoffs.
+					// Only the first maxPTOProbes bypass cwnd; the rest stay
+					// strictly inside existing pacing and cwnd.
+					s.poke = max(s.poke, 8)
+				}
+				if p := c.sizing().sized(true); p > 0.50 {
+					maxPoke = 16 * f
+				}
+			}
 			for p := c.sizing().sized(true); s.poke < maxPoke && c.coveredF(p, f, f, 0, s.poke) < s.sure(); {
 				s.poke++
 			}
@@ -1214,6 +1357,7 @@ drainedReq:
 	c.open = nil
 	clear(c.supply)
 	c.supply = nil
+	c.shortSupply = 0
 	clear(c.touched)
 	c.touched = nil
 	clear(c.outq)
@@ -1296,7 +1440,7 @@ func (c *Conn) quietTimer(now time.Time) {
 	}
 	if c.quietHeld {
 		if open != nil {
-			c.stripeAhead(open, c.aheadConf())
+			c.stripeAhead(open, c.openCloseConf(open))
 			open.tail = true
 		}
 		return

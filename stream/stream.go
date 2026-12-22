@@ -260,6 +260,19 @@ func (s *Stream) hasSendable(left uint64) bool {
 	return s.writeClosed && !s.finSent && s.sendNext == s.finOff()
 }
 
+// isShortFlow reports whether the stream is still within its first-flight
+// interactive quota (below shortFlowBytes, or sending the trailing FIN right
+// at that boundary) and eligible for short-flow priority in Conn.fill.
+func (s *Stream) isShortFlow() bool {
+	if s.resetSent || s.resetRecv {
+		return false
+	}
+	if s.sendNext < shortFlowBytes {
+		return true
+	}
+	return s.sendNext == shortFlowBytes && s.writeClosed && !s.finSent && s.sendQ.len() == 0
+}
+
 // sendLimit is how far the stream may be sent, left being what the
 // connection's credit has unspent: as far as the peer lets it, and since
 // the peer last said so, no more than a quarter of what the other streams

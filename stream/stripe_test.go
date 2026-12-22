@@ -397,7 +397,7 @@ func (h *hand) turn(c *Conn) {
 	c.stripesReview(h.now)
 	for i := 0; i < 4096; i++ {
 		probe := c.probesDue > 0
-		sent, eliciting := c.sendPacket(h.now, 1300, true)
+		sent, eliciting := c.sendPacket(h.now, 1300, true, false)
 		if !sent {
 			break
 		}

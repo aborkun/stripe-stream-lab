@@ -222,6 +222,15 @@ const (
 	// takes it: its first packet back says what it holds from then on.
 	defaultStreamWindow = 8 << 20
 	defaultConnWindow   = 32 << 20
+	// Interactive short-flow scheduling (soft priority): streams whose sendNext
+	// at packet start is below shortFlowBytes get priority turn in Conn.fill and
+	// an isolated stripe when competing with bulk work, so tiny RPCs avoid
+	// waiting behind bulk round-robin or shared 256-packet bulk stripes. After
+	// shortFlowBurst consecutive short-flow packets, shortHold pauses preemption
+	// for 2*shortFlowBurst non-short packets (falling back to normal round-robin
+	// across streams and repairs) so bulk keeps moving under short-flow floods.
+	shortFlowBytes = 16 << 10
+	shortFlowBurst = 16
 )
 
 // Conn is one end of a connection.
@@ -341,6 +350,12 @@ type Conn struct {
 	dgOverrun    uint64        // received, and dropped unread: the stream held maxDatagramsIn
 	lossPermille atomic.Uint32 // loss.share as last published, for PacketLoss
 	newData      bool          // the packet being built carries data never sent before
+	pktShort     bool          // the packet being built carries short-flow stream frames (unmixed with bulk STREAM frames)
+	shortWaiting bool          // at least one short-flow stream has sendable frames
+	bulkWaiting  bool          // at least one non-short stream or datagram has sendable work
+	shortSent    int           // consecutive short-flow packets sent while bulk work competes
+	shortHold    int           // non-short packets to send before re-enabling short preemption (soft cooldown)
+	shortSupply  int           // short-flow stripes currently queued in supply
 	backlog      uint64        // bytes the streams hold unsent, as of the turn's start
 	burstLeft    int           // bytes of a short burst after a pause still to send at burstRate
 	burstRate    float64       // bytes per second
@@ -1428,15 +1443,18 @@ func (c *Conn) keepsAlive() bool {
 // symbols until then, took that trip longer.
 func (c *Conn) windowOpen(size int) bool {
 	w := c.cc.cwnd()
-	if c.cc.mode != bbrProbeRTT {
+	if c.inflight+size <= w {
+		return true
+	}
+	if c.cc.mode != bbrProbeRTT && c.inflight+size <= 2*w && len(c.supply) > 0 {
+		headLen := c.peekHeadLen()
 		for _, s := range c.supply {
-			if !s.done && s.tail && (s.mtuBlockedUntil.IsZero() || s.repairFrameLen() <= size) {
-				w *= 2 // (not in ProbeRTT, which is there to empty the path)
-				break
+			if !s.done && s.tail && c.stripeWants(s) && (headLen+s.repairFrameLen() <= size || s.canDowngradeHalf(headLen, size)) {
+				return true // (not in ProbeRTT, which is there to empty the path)
 			}
 		}
 	}
-	return c.inflight+size <= w
+	return false
 }
 
 // hasUnsent says whether there is something yet to go: repairs owed, or data
@@ -1535,14 +1553,16 @@ func (c *Conn) sendAll(now time.Time) {
 			return
 		}
 		probe := c.probesDue > 0
-		cwndOK := c.windowOpen(mp)
+		cwndNormal := c.inflight+mp <= c.cc.cwnd()
+		cwndOK := cwndNormal || c.windowOpen(mp)
+		tailOnly := !probe && !cwndNormal
 		if nowStale && !probe && cwndOK && !c.paceMaySend(now) {
 			now = time.Now()
 			nowStale = false
 		}
 		if !probe && !(cwndOK && c.paceMaySend(now)) {
 			if c.ackNow {
-				c.sendPacket(now, mp, false) // a report alone, which neither window nor pacing holds back
+				c.sendPacket(now, mp, false, false) // a report alone, which neither window nor pacing holds back
 			}
 			if !c.wantSendAt(now, mp) {
 				// The last of the data went out just now: nothing will wake the
@@ -1554,9 +1574,13 @@ func (c *Conn) sendAll(now time.Time) {
 			return // a report, or the pacing timer brings the loop back
 		}
 		prevFlushes := c.flushes
-		sent, eliciting := c.sendPacket(now, mp, true)
+		prevShortWaiting := c.shortWaiting
+		sent, eliciting := c.sendPacket(now, mp, true, tailOnly)
 		if !sent {
-			if cwndOK && !c.hasUnsent() {
+			if prevShortWaiting && !c.shortWaiting && len(c.supply) > 0 {
+				continue
+			}
+			if cwndNormal && !c.hasUnsent() {
 				// Nothing to send with room to send it: rates measured now say
 				// little about the path, and a burst may have ended. (Data held
 				// back by the peer's window is not this: the sender has data,
@@ -1590,15 +1614,52 @@ func (c *Conn) sendAll(now time.Time) {
 	}
 }
 
+func (c *Conn) hasBulkWork() bool {
+	return c.bulkWaiting || len(c.supply) > 0
+}
+
+func (c *Conn) shortPreemptActive() bool {
+	return c.shortWaiting && c.shortHold == 0 && (c.bulkWaiting || len(c.supply) > 0 || (c.open != nil && (c.open.short || c.open.k >= shortFlowBurst)))
+}
+
+func (c *Conn) onNonShortPacket() {
+	c.shortSent = 0
+	if c.shortHold > 0 {
+		c.shortHold--
+	}
+}
+
+func (c *Conn) anyShortSendable(ss []*Stream, start int) bool {
+	n := len(ss)
+	left := c.creditLeft()
+	for j := start; j < n; j++ {
+		st := ss[(int(c.pn)+j)%n]
+		st.mu.Lock()
+		w := st.isShortFlow() && st.hasSendable(left)
+		st.mu.Unlock()
+		if w {
+			return true
+		}
+	}
+	return false
+}
+
 // sendPacket builds one packet: the report when one is due, then either a repair
 // that is owed, or control frames and new data, streams in turn. withData
-// false sends only a report. It says whether a packet went out and whether it
-// had a number.
-func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bool) {
-	c.stripeFull(now)
+// false sends only a report. tailOnly restricts sending above normal cwnd to
+// quiet-tail repairs (or a standalone report if ackNow). It says whether a
+// packet went out and whether it had a number.
+func (c *Conn) sendPacket(now time.Time, maxPacket int, withData, tailOnly bool) (bool, bool) {
+	if !tailOnly {
+		c.stripeFull(now)
+		if withData && c.open != nil && c.open.short && (!c.shortWaiting || c.shortHold > 0) && c.hasBulkWork() {
+			c.stripeClose(c.open, now, c.open.sure())
+		}
+	}
 	c.pn++
 	pn := c.pn
 	c.newData = false
+	c.pktShort = false
 	mark := c.watermark(pn)
 	c.headLen = uvLen(pn) + uvLen(pn-mark)
 	// Repairs go before new data, the oldest stripe's first: it is what the
@@ -1608,7 +1669,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	var rep *stripe
 	repFrameLen := 0
 	if withData {
-		if rep = c.stripeOwingFor(now, c.headLen, maxPacket); rep == nil && c.probesDue > 0 {
+		if rep = c.stripeOwingFor(now, c.headLen, maxPacket, tailOnly); rep == nil && !tailOnly && c.probesDue > 0 {
 			rep = c.stripeProbe(now, c.headLen, maxPacket)
 		}
 		if rep != nil {
@@ -1617,6 +1678,11 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 				// Current MTU cannot carry a repair for this stripe; never emit >MTU.
 				rep, repFrameLen = nil, 0
 			}
+		}
+		if tailOnly && rep == nil {
+			// Tail-repair 2*cwnd window exception must never fall through to new
+			// data or fPing; only a standalone ackNow report may be emitted.
+			withData = false
 		}
 	}
 	// A datagram cannot be cut, and one of the largest size fills a packet.
@@ -1715,7 +1781,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		soloLimit := maxPacket - memberRoom
 		if soloHalf {
 			if c.open != nil {
-				c.stripeClose(c.open, now, c.aheadConf())
+				c.stripeClose(c.open, now, c.openCloseConf(c.open))
 			}
 			sourceLimit = soloLimit
 			ownLimit = soloLimit
@@ -1797,7 +1863,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	// was not sent because there was something to send: what its delivery
 	// measures is the sender's pause, not the path's rate. Nor does one sent
 	// in ProbeRTT, where the sender holds itself to half the path's worth on
-	// purpose.
+	// purpose, nor a PTO probe sent after a timeout stall.
 	carries := rep != nil
 	for _, f := range frames {
 		if f.typ == fStream || f.typ == fDatagram {
@@ -1805,7 +1871,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 			break
 		}
 	}
-	limited := c.appLimitedUntil > 0 || !carries || c.cc.mode == bbrProbeRTT
+	limited := c.appLimitedUntil > 0 || !carries || c.cc.mode == bbrProbeRTT || c.probesDue > 0
 	p := c.allocSentPacket()
 	*p = sentPacket{pn: pn, at: now, size: len(b), delivered: c.delivered,
 		deliveredAt: c.deliveredAt, firstSentAt: c.firstSentAt,
@@ -1814,6 +1880,9 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		appLimited: limited,
 		phase: c.crPhaseNow(limited), cycle: c.cc.cycleID(limited), mark: mark}
 	if rep != nil {
+		if !rep.short {
+			c.onNonShortPacket()
+		}
 		p.st, p.repair = rep, true
 		if len(rep.reps) == 0 {
 			rep.repFirst = pn
@@ -1824,6 +1893,17 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		rep.repFly++
 		c.repairsSent++
 	} else {
+		if c.pktShort {
+			if c.hasBulkWork() {
+				c.shortSent++
+				if c.shortSent >= shortFlowBurst {
+					c.shortSent = 0
+					c.shortHold = shortFlowBurst * 2
+				}
+			}
+		} else {
+			c.onNonShortPacket()
+		}
 		if len(frames) <= len(p.inlineFrames) {
 			copy(p.inlineFrames[:], frames)
 			p.frames = p.inlineFrames[:len(frames)]
@@ -1833,7 +1913,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		if isMember {
 			c.stripeAdd(of, p, b[own:], tb, must, soloHalf)
 			if soloHalf && c.open != nil {
-				c.stripeClose(c.open, now, c.aheadConf())
+				c.stripeClose(c.open, now, c.openCloseConf(c.open))
 			}
 		}
 	}
@@ -1971,6 +2051,8 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 	c.mu.Unlock()
 	var consumed uint64
 	var resets []*Stream
+	shortWait, bulkWait := false, false
+	left := c.creditLeft()
 	for _, s := range ss {
 		s.mu.Lock()
 		if s.wantReset && !s.resetSent {
@@ -1979,6 +2061,13 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 		consumed += s.consumedTotal()
 		if !s.resetSent && !s.resetRecv {
 			c.backlog += s.finOff() - s.sendNext
+			if s.hasSendable(left) {
+				if s.isShortFlow() {
+					shortWait = true
+				} else {
+					bulkWait = true
+				}
+			}
 		}
 		s.readerPace(now, rtt)
 		s.step = renew
@@ -2000,7 +2089,12 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 	for _, d := range c.dgOut {
 		c.backlog += uint64(len(d.b))
 	}
+	if len(c.dgOut) > 0 {
+		bulkWait = true
+	}
 	c.mu.Unlock()
+	c.shortWaiting = shortWait
+	c.bulkWaiting = bulkWait
 	c.connConsumed = c.connConsumedBase + consumed
 	if next := c.connConsumed + c.cfg.ConnWindow; next >= c.connRecvMax+max(c.free()/windowStep, 1) {
 		c.connRecvMax = next
@@ -2090,26 +2184,61 @@ func (c *Conn) fill(b []byte, maxPacket, ownLimit, soloLimit int, frames []sentF
 	}
 	c.streamSnap = ss
 	c.mu.Unlock()
+	// Young streams within their first-flight quota go ahead of bulk STREAM
+	// frames (never mixed with bulk STREAM frames in the same packet) when bulk
+	// traffic or bulk repairs compete, so short RPCs avoid bulk round-robin and
+	// shared-stripe head-of-line delay.
+	n := len(ss)
+	if n > 0 && c.shortPreemptActive() {
+		beforeFrames := len(frames)
+		moreShort := false
+		for k := 0; k < n; k++ {
+			if len(b)+3 > maxPacket {
+				if !moreShort {
+					moreShort = c.anyShortSendable(ss, k)
+				}
+				break
+			}
+			s := ss[(int(c.pn)+k)%n]
+			var still bool
+			b, frames, still = c.fillStream(s, b, maxPacket, ownLimit, frames, true)
+			if still {
+				moreShort = true
+			}
+		}
+		c.shortWaiting = moreShort
+		if len(frames) > beforeFrames {
+			c.pktShort = true
+			clear(ss)
+			c.streamSnap = ss[:0]
+			return b, frames
+		}
+	}
 	// Streams take turns from where the last packet left off, so one busy
 	// stream cannot starve the rest.
-	n := len(ss)
 	for k := 0; k < n; k++ {
 		if len(b)+3 > maxPacket {
 			break
 		}
 		s := ss[(int(c.pn)+k)%n]
-		b, frames = c.fillStream(s, b, maxPacket, ownLimit, frames)
+		b, frames, _ = c.fillStream(s, b, maxPacket, ownLimit, frames, false)
+	}
+	if c.shortWaiting {
+		c.shortWaiting = c.anyShortSendable(ss, 0)
 	}
 	clear(ss)
 	c.streamSnap = ss[:0]
 	return b, frames
 }
 
-func (c *Conn) fillStream(s *Stream, b []byte, maxPacket, ownLimit int, frames []sentFrame) ([]byte, []sentFrame) {
+func (c *Conn) fillStream(s *Stream, b []byte, maxPacket, ownLimit int, frames []sentFrame, shortOnly bool) ([]byte, []sentFrame, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.resetSent || s.resetRecv {
-		return b, frames
+		return b, frames, false
+	}
+	if shortOnly && !s.isShortFlow() {
+		return b, frames, false
 	}
 	if s.local && !s.openSent {
 		nb := appendOpen(b, s.id, s.addr)
@@ -2136,7 +2265,7 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket, ownLimit int, frames [
 				}
 				s.cond.Broadcast()
 			}
-			return b, frames
+			return b, frames, shortOnly && !s.resetSent
 		}
 	}
 	for {
@@ -2145,17 +2274,17 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket, ownLimit int, frames [
 		end := min(s.finOff(), s.sendLimit(c.creditLeft()))
 		room := streamMaxData(maxPacket-len(b), s.id, s.sendNext)
 		if room < 0 {
-			return b, frames
+			break
 		}
 		if s.sendNext >= end {
 			if s.finQueued() && !s.finSent && s.sendNext == s.finOff() {
 				off, n, fin = s.sendNext, 0, true // only the FIN is left: it goes alone
 			} else {
-				return b, frames
+				break
 			}
 		} else {
 			if room == 0 {
-				return b, frames
+				break
 			}
 			off, n = s.sendNext, end-s.sendNext
 			if n > uint64(room) {
@@ -2173,9 +2302,11 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket, ownLimit int, frames [
 			s.finSent = true
 		}
 		if n == 0 {
-			return b, frames
+			break
 		}
 	}
+	stillShort := shortOnly && s.isShortFlow() && s.hasSendable(c.creditLeft())
+	return b, frames, stillShort
 }
 
 func (c *Conn) resetStream(s *Stream, code byte) {

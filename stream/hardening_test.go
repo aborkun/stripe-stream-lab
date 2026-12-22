@@ -846,7 +846,7 @@ func TestAsyncWorkerCleanShutdownAndValidation(t *testing.T) {
 		c.live = 1
 		c.stripeQueue(s)
 
-		sent, eliciting := c.sendPacket(time.Now(), 1200, true)
+		sent, eliciting := c.sendPacket(time.Now(), 1200, true, false)
 		if sent || eliciting || sentCount != 0 {
 			t.Fatalf("failed RepairInto emitted packet: sent=%v eliciting=%v sentCount=%d", sent, eliciting, sentCount)
 		}
@@ -886,7 +886,7 @@ func TestOutOfSpanRescueRepairUnblocksBase(t *testing.T) {
 	}
 	now := time.Now()
 	for len(emitted) < 2 {
-		ok, _ := cl.sendPacket(now, 1200, true)
+		ok, _ := cl.sendPacket(now, 1200, true, false)
 		if !ok {
 			t.Fatalf("expected 2 data packets, got %d", len(emitted))
 		}
@@ -895,7 +895,7 @@ func TestOutOfSpanRescueRepairUnblocksBase(t *testing.T) {
 	cl.stripeClose(cl.stripes[0], now, 0)
 	cl.stripes[0].poke = 1
 	cl.stripeQueue(cl.stripes[0])
-	if ok, _ := cl.sendPacket(now, 1200, true); !ok || len(emitted) < 3 {
+	if ok, _ := cl.sendPacket(now, 1200, true, false); !ok || len(emitted) < 3 {
 		t.Fatalf("expected repair packet, got %d emitted", len(emitted))
 	}
 

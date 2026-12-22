@@ -611,7 +611,7 @@ func TestDatalessPacketsAreAppLimited(t *testing.T) {
 	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
 	now := time.Now()
 	c.pingDue = true
-	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+	if sent, _ := c.sendPacket(now, 1200, true, false); !sent {
 		t.Fatal("the ping did not go")
 	}
 	s, err := c.Open("x:1")
@@ -619,13 +619,13 @@ func TestDatalessPacketsAreAppLimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.sendQ.push(randomBytes(4000)) // as Write leaves it
-	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+	if sent, _ := c.sendPacket(now, 1200, true, false); !sent {
 		t.Fatal("the data did not go")
 	}
 	c.ctrl = append(c.ctrl, ctrlFrame{typ: fMaxData, id: 0, max: 1 << 30})
 	s.sendQ.reset()
 	s.openSent = true
-	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+	if sent, _ := c.sendPacket(now, 1200, true, false); !sent {
 		t.Fatal("the window update did not go")
 	}
 	if len(c.unacked) != 3 {
@@ -678,7 +678,7 @@ func TestRoundTripsBelowTheClocksResolutionCount(t *testing.T) {
 	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
 	now := time.Now()
 	c.pingDue = true
-	if sent, _ := c.sendPacket(now, 1200, true); !sent {
+	if sent, _ := c.sendPacket(now, 1200, true, false); !sent {
 		t.Fatal("nothing sent")
 	}
 	c.onTally(&tally{largest: c.pn, settled: c.pn + 1, next: c.pn + 1, bytes: 1}, now) // reported within the same clock reading
@@ -880,11 +880,27 @@ func TestProbeRTTPacketsAreAppLimited(t *testing.T) {
 	s, _ := c.Open("x:1")
 	s.sendQ.push(randomBytes(4000))
 	c.cc.mode = bbrProbeRTT
-	if sent, _ := c.sendPacket(time.Now(), 1200, true); !sent {
+	if sent, _ := c.sendPacket(time.Now(), 1200, true, false); !sent {
 		t.Fatal("nothing sent")
 	}
 	if p := c.unacked[len(c.unacked)-1]; !p.appLimited {
 		t.Fatal("a data packet sent in ProbeRTT counted as a measure of the path")
+	}
+}
+
+// A PTO probe goes out after a timeout stall: its delivery rate reflects the
+// PTO wait rather than bottleneck capacity, so it must be marked app-limited
+// and must not set pathSampled or collapse cwnd below initCwnd on cold start.
+func TestPTOProbesAreAppLimited(t *testing.T) {
+	c := newConn(Config{Client: true, Send: func([]byte) error { return nil }})
+	s, _ := c.Open("x:1")
+	s.sendQ.push(randomBytes(4000))
+	c.probesDue = 1
+	if sent, _ := c.sendPacket(time.Now(), 1200, true, false); !sent {
+		t.Fatal("nothing sent")
+	}
+	if p := c.unacked[len(c.unacked)-1]; !p.appLimited {
+		t.Fatal("a PTO probe counted as a non-app-limited measure of the path")
 	}
 }
 
@@ -934,7 +950,7 @@ func TestALonePacketIsFollowedByItsRepairs(t *testing.T) {
 		conn.onTimers(due)
 		repairs := 0
 		for {
-			sent, _ := conn.sendPacket(due, 1300, true)
+			sent, _ := conn.sendPacket(due, 1300, true, false)
 			if !sent {
 				break
 			}
