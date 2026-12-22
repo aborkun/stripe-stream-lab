@@ -30,8 +30,8 @@ func TestXorManyBitExact(t *testing.T) {
 	lengths := []int{
 		0, 1, 2, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33,
 		47, 48, 63, 64, 65, 95, 96, 127, 128, 129,
-		192, 255, 256, 257, 320, 384, 511, 512, 513, 536, 544, 545,
-		620, 640, 1023, 1024, 1025, 1201, 1203, 1240, 1280,
+		192, 193, 216, 224, 255, 256, 257, 278, 288, 320, 384, 511, 512, 513, 536, 544, 545,
+		620, 640, 1023, 1024, 1025, 1201, 1203, 1238, 1240, 1280, 1296, 1302, 1344,
 	}
 	counts := []int{0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 37, 64}
 	// Test both aligned (0) and unaligned (1, 3, 7, 13) destination & source base offsets.
@@ -87,7 +87,7 @@ func TestXorManyBitExact(t *testing.T) {
 
 func BenchmarkXorMany(b *testing.B) {
 	const rows = 268
-	const stride = 1280
+	const stride = 1344
 	rng := rand.New(rand.NewSource(42))
 	slab := make([]byte, rows*stride)
 	rng.Read(slab)
@@ -99,6 +99,8 @@ func BenchmarkXorMany(b *testing.B) {
 	}{
 		{"1280B_k38", 1280, 38},
 		{"1240B_k38", 1240, 38},
+		{"1302B_k38", 1302, 38},
+		{"1344B_k38", 1344, 38},
 		{"1280B_k20", 1280, 20},
 		{"1280B_k4", 1280, 4},
 	} {

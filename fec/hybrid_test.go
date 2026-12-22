@@ -975,6 +975,72 @@ func TestHybrid12RankStats(t *testing.T) {
 	}
 }
 
+func TestHybrid12Sparse3HeavyLoss(t *testing.T) {
+	// Exercise solve12Sparse3 (128 < totalCols <= 192) across boundaries and
+	// fallback (>192) on N=256 with variable packet lengths.
+	rng := rand.New(rand.NewSource(20261222))
+	const n = 256
+	srcs := make([][]byte, n)
+	for i := range srcs {
+		sz := 1200 + rng.Intn(101)
+		srcs[i] = make([]byte, sz)
+		rng.Read(srcs[i])
+	}
+	const salt = uint64(0x123456789abcdef0)
+	h, err := NewHybrid12(srcs, salt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	e := h.E()
+
+	var ws Workspace
+	cases := []struct {
+		m, nEq int
+	}{
+		{116, 128}, // 2-word sparse ceiling (totalCols=128, eq=128)
+		{116, 129}, // 2-word -> 3-word sparse transition (nWords=2, eq=129)
+		{117, 119},
+		{130, 132},
+		{160, 162},
+		{180, 192}, // 3-word sparse ceiling (totalCols=192, eq=192)
+		{180, 193}, // 3-word sparse -> dense fallback transition (eq=193)
+		{190, 192}, // dense fallback (totalCols=202, nWords=4)
+		{116, 128}, // switch back to 2-word sparse on the same Workspace
+	}
+	for _, tc := range cases {
+		have := append([][]byte(nil), srcs...)
+		for _, idx := range rng.Perm(n)[:tc.m] {
+			have[idx] = nil
+		}
+		eqs := make([]Equation, 0, tc.nEq)
+		for r := uint32(0); r < uint32(tc.nEq); r++ {
+			d := make([]byte, e)
+			if err := h.RepairInto(d, r); err != nil {
+				t.Fatal(err)
+			}
+			eqs = append(eqs, Equation{Row: r, Data: d})
+		}
+		res, err := ws.Solve12(salt, have, eqs, e)
+		if err != nil {
+			t.Fatalf("m=%d eq=%d: Solve12 err=%v", tc.m, tc.nEq, err)
+		}
+		if res.Deficit != 0 || len(res.Packets) != tc.m {
+			deficit, gotPkts := res.Deficit, len(res.Packets)
+			res.Release()
+			t.Fatalf("m=%d eq=%d: unexpected deficit=%d pkts=%d", tc.m, tc.nEq, deficit, gotPkts)
+		}
+		for i, idx := range res.Missing {
+			if !bytes.Equal(res.Packets[i], srcs[idx]) {
+				gotLen, wantLen := len(res.Packets[i]), len(srcs[idx])
+				res.Release()
+				t.Fatalf("m=%d eq=%d: mismatch at source %d (got len %d, want %d)", tc.m, tc.nEq, idx, gotLen, wantLen)
+			}
+		}
+		res.Release()
+	}
+}
+
 func TestHybrid12ReferenceSmoke(t *testing.T) {
 	// Quick deterministic sanity check of SM64 golden constants.
 	st := sm64(0x1 ^ hybridPConst)

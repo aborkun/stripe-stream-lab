@@ -274,12 +274,16 @@ type Workspace struct {
 	elimOps      []int32
 	idxBuf       []int32
 
-	lowerCol  [][2]uint64
-	spRowMat  [128][2]uint64
-	spRowOps  [128][2]uint64
-	spColRows [128][2]uint64
-	spRowWt   [128]uint16
-	coreAug   [hybridH][32]byte
+	lowerCol   [][2]uint64
+	spRowMat   [128][2]uint64
+	spRowOps   [128][2]uint64
+	spColRows  [128][2]uint64
+	spRowWt    [128]uint16
+	sp3RowMat  [][3]uint64
+	sp3RowOps  [][3]uint64
+	sp3ColRows [][3]uint64
+	sp3RowWt   []uint16
+	coreAug    [hybridH][32]byte
 	pKnown    []byte // row-major [hybridH][n]byte for solve12Small (zero-copy sumBy)
 	pKnown4   [3][]byte
 	cUpper    [3][]byte
@@ -307,6 +311,13 @@ func growInts(s []int, n int) []int {
 func growUint64s(s []uint64, n int) []uint64 {
 	if cap(s) < n {
 		return make([]uint64, n)
+	}
+	return s[:n]
+}
+
+func growInt32s(s []int32, n int) []int32 {
+	if cap(s) < n {
+		return make([]int32, n)
 	}
 	return s[:n]
 }
@@ -422,19 +433,19 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 	t := 0
 	w.pivOrder = w.pivOrder[:0]
 	if nWords <= 2 && len(eq) <= 128 {
-		// Fast sparse-first GF(2) elimination using row-major + column-major bitsets.
-		// Picking the lightest active row and its minimum-degree column cuts
-		// forward-elim + back-sub XOR count by 33-38% (saving ~1,700 1280B XORs
-		// at N=256, 40% loss). Workspace scratch arrays are cleared only over
-		// [:nEq] and [:totalCols] so small/medium solves avoid fixed 6 KiB zeroing.
+		// Fast sparse-first GF(2) elimination using row-major + column-major bitsets
+		// and O(1) weight-bucket bitmasks for minimum-weight pivot selection.
+		// Workspace scratch arrays are cleared only over [:nEq] and [:totalCols].
 		nEq := len(eq)
-		rowMat := w.spRowMat[:nEq]
-		rowWt := w.spRowWt[:nEq]
-		rowOps := w.spRowOps[:nEq]
-		colRows := w.spColRows[:totalCols]
-		clear(rowOps)
-		clear(colRows)
+		rowMat := &w.spRowMat
+		rowWt := &w.spRowWt
+		rowOps := &w.spRowOps
+		colRows := &w.spColRows
+		clear(rowOps[:nEq])
+		clear(colRows[:totalCols])
 		var act0, act1 uint64
+		var wtB [64][2]uint64
+		var wtMask uint64
 
 		w.eqSrcMask = growUint64s(w.eqSrcMask, nEq*srcWords)
 		eqSrcMask := w.eqSrcMask
@@ -477,9 +488,15 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			}
 			rowMat[eqIdx] = [2]uint64{c0, c1}
 			rowWt[eqIdx] = uint16(wt)
+			wb := wt
+			if wb > 63 {
+				wb = 63
+			}
+			wtMask |= uint64(1) << uint(wb)
 			if eqIdx < 64 {
 				bit := uint64(1) << uint(eqIdx)
 				act0 |= bit
+				wtB[wb][0] |= bit
 				for x := c0; x != 0; x &= x - 1 {
 					colRows[bits.TrailingZeros64(x)][0] |= bit
 				}
@@ -489,6 +506,7 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			} else {
 				bit := uint64(1) << uint(eqIdx-64)
 				act1 |= bit
+				wtB[wb][1] |= bit
 				for x := c0; x != 0; x &= x - 1 {
 					colRows[bits.TrailingZeros64(x)][1] |= bit
 				}
@@ -498,38 +516,46 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			}
 		}
 
-		for (act0|act1) != 0 && t < totalCols {
-			piv := -1
-			bestW := uint16(0xffff)
-			for a := act0; a != 0; a &= a - 1 {
-				ri := bits.TrailingZeros64(a)
-				if wt := rowWt[ri]; wt < bestW {
-					bestW = wt
-					piv = ri
-					if wt == 1 {
-						break
+		for wtMask != 0 && t < totalCols {
+			wb := bits.TrailingZeros64(wtMask)
+			var piv int
+			var bestW uint16
+			if wb < 63 {
+				bestW = uint16(wb)
+				if wtB[wb][0] != 0 {
+					piv = bits.TrailingZeros64(wtB[wb][0])
+				} else {
+					piv = 64 + bits.TrailingZeros64(wtB[wb][1])
+				}
+			} else {
+				piv = -1
+				bestW = 0xffff
+				for a := wtB[63][0]; a != 0; a &= a - 1 {
+					ri := bits.TrailingZeros64(a)
+					if wt := rowWt[ri]; wt < bestW {
+						bestW = wt
+						piv = ri
 					}
 				}
-			}
-			if act1 != 0 && bestW > 1 {
-				for a := act1; a != 0; a &= a - 1 {
+				for a := wtB[63][1]; a != 0; a &= a - 1 {
 					ri := 64 + bits.TrailingZeros64(a)
 					if wt := rowWt[ri]; wt < bestW {
 						bestW = wt
 						piv = ri
-						if wt == 1 {
-							break
-						}
 					}
 				}
 			}
-			if piv < 0 {
-				break
-			}
 			if piv < 64 {
-				act0 &^= uint64(1) << uint(piv)
+				pbit := uint64(1) << uint(piv)
+				act0 &^= pbit
+				wtB[wb][0] &^= pbit
 			} else {
-				act1 &^= uint64(1) << uint(piv-64)
+				pbit := uint64(1) << uint(piv-64)
+				act1 &^= pbit
+				wtB[wb][1] &^= pbit
+			}
+			if wtB[wb][0]|wtB[wb][1] == 0 {
+				wtMask &^= uint64(1) << uint(wb)
 			}
 
 			p0, p1 := rowMat[piv][0], rowMat[piv][1]
@@ -639,29 +665,69 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			}
 			for h := hit0; h != 0; h &= h - 1 {
 				ri := bits.TrailingZeros64(h)
+				rbit := uint64(1) << uint(ri)
 				r0, r1 := rowMat[ri][0]^p0, rowMat[ri][1]^p1
 				rowMat[ri][0], rowMat[ri][1] = r0, r1
 				rowOps[ri][0] |= sBit0
 				rowOps[ri][1] |= sBit1
+				ow := int(rowWt[ri])
 				nw := bits.OnesCount64(r0) + bits.OnesCount64(r1)
 				rowWt[ri] = uint16(nw)
-				if nw == 0 {
-					act0 &^= uint64(1) << uint(ri)
+				ob := ow
+				if ob > 63 {
+					ob = 63
+				}
+				nb := nw
+				if nb > 63 {
+					nb = 63
+				}
+				if ob != nb {
+					wtB[ob][0] &^= rbit
+					if wtB[ob][0]|wtB[ob][1] == 0 {
+						wtMask &^= uint64(1) << uint(ob)
+					}
+					if nw == 0 {
+						act0 &^= rbit
+					} else {
+						wtB[nb][0] |= rbit
+						wtMask |= uint64(1) << uint(nb)
+					}
 				}
 			}
 			for h := hit1; h != 0; h &= h - 1 {
 				ri := 64 + bits.TrailingZeros64(h)
+				rbit := uint64(1) << uint(ri-64)
 				r0, r1 := rowMat[ri][0]^p0, rowMat[ri][1]^p1
 				rowMat[ri][0], rowMat[ri][1] = r0, r1
 				rowOps[ri][0] |= sBit0
 				rowOps[ri][1] |= sBit1
+				ow := int(rowWt[ri])
 				nw := bits.OnesCount64(r0) + bits.OnesCount64(r1)
 				rowWt[ri] = uint16(nw)
-				if nw == 0 {
-					act1 &^= uint64(1) << uint(ri-64)
+				ob := ow
+				if ob > 63 {
+					ob = 63
+				}
+				nb := nw
+				if nb > 63 {
+					nb = 63
+				}
+				if ob != nb {
+					wtB[ob][1] &^= rbit
+					if wtB[ob][0]|wtB[ob][1] == 0 {
+						wtMask &^= uint64(1) << uint(ob)
+					}
+					if nw == 0 {
+						act1 &^= rbit
+					} else {
+						wtB[nb][1] |= rbit
+						wtMask |= uint64(1) << uint(nb)
+					}
 				}
 			}
 		}
+	} else if nWords <= 3 && len(eq) <= 192 {
+		t = w.solve12Sparse3(salt, eq, srcWords, totalCols, nWords, jWord, jShift, tailMask)
 	} else {
 		w.curRow = growUint64s(w.curRow, nWords)
 		cur := w.curRow
@@ -929,12 +995,16 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		}
 	}
 
-	// Build RHS_upper (Y_r ^ B_known*X_known + forward elim), then accumulate
-	// C * RHS_upper in three addMul4Batch passes (rhsUpper fits in L2).
+	// Build RHS_upper (Y_r ^ B_known*X_known + forward elim) and fuse accumulating
+	// C * RHS_upper in L1-resident strips of hybridTile rows while each strip is
+	// hot in L1D cache.
 	w.rhsUpper = growBytes(w.rhsUpper, t*stride)
+	w.idxBuf = growInt32s(w.idxBuf, max(nKnown, totalCols))
+	idxBuf := w.idxBuf
 	rhsUpper := w.rhsUpper
 	knownSlab := w.knownSlab
 	knownIdxOf := w.knownIdxOf
+	stripBase := 0
 	for b := 0; b < t; b++ {
 		dst := rhsUpper[b*stride : (b+1)*stride]
 		eqData := eq[w.basisEqIdx[b]].Data
@@ -942,7 +1012,7 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			clear(dst[e:])
 		}
 		if nKnown > 0 {
-			w.idxBuf = w.idxBuf[:0]
+			cnt := 0
 			sm := w.basisSrcMask[b*srcWords : (b+1)*srcWords]
 			for sw := 0; sw < srcWords; sw++ {
 				mask := sm[sw]
@@ -950,21 +1020,26 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 				for mask != 0 {
 					bit := bits.TrailingZeros64(mask)
 					mask &= mask - 1
-					w.idxBuf = append(w.idxBuf, int32(knownIdxOf[wBase+bit]))
+					idxBuf[cnt] = int32(knownIdxOf[wBase+bit])
+					cnt++
 				}
 			}
-			xorManyFrom(dst[:e], eqData, knownSlab, stride, w.idxBuf)
+			xorManyFrom(dst[:e], eqData, knownSlab, stride, idxBuf[:cnt])
 		} else {
 			copy(dst[:e], eqData)
 		}
 		if start, end := w.opStart[b], w.opEnd[b]; start < end {
 			xorMany(dst, rhsUpper, stride, w.elimOps[start:end])
 		}
-	}
-	if u > 0 {
-		addMul4Batch(rl[0][:stride], rl[1][:stride], rl[2][:stride], rl[3][:stride], rhsUpper, stride, t, stride, w.cUpper[0])
-		addMul4Batch(rl[4][:stride], rl[5][:stride], rl[6][:stride], rl[7][:stride], rhsUpper, stride, t, stride, w.cUpper[1])
-		addMul4Batch(rl[8][:stride], rl[9][:stride], rl[10][:stride], rl[11][:stride], rhsUpper, stride, t, stride, w.cUpper[2])
+		if u > 0 && (b+1-stripBase == hybridTile || b+1 == t) {
+			cnt := b + 1 - stripBase
+			strip := rhsUpper[stripBase*stride:]
+			co := 4 * stripBase
+			addMul4Batch(rl[0][:stride], rl[1][:stride], rl[2][:stride], rl[3][:stride], strip, stride, cnt, stride, w.cUpper[0][co:])
+			addMul4Batch(rl[4][:stride], rl[5][:stride], rl[6][:stride], rl[7][:stride], strip, stride, cnt, stride, w.cUpper[1][co:])
+			addMul4Batch(rl[8][:stride], rl[9][:stride], rl[10][:stride], rl[11][:stride], strip, stride, cnt, stride, w.cUpper[2][co:])
+			stripBase = b + 1
+		}
 	}
 
 	// Pooled output slab owned independently by SolveResult (holds V[0..totalCols-1]).
@@ -1011,7 +1086,7 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		dst := valSlab[col*stride : (col+1)*stride]
 		initRow := rhsUpper[b*stride : (b+1)*stride]
 
-		w.idxBuf = w.idxBuf[:0]
+		cnt := 0
 		brow := w.basisMat[b*nWords : (b+1)*nWords]
 		colW := col >> 6
 		colBit := uint64(1) << (uint(col) & 63)
@@ -1024,10 +1099,11 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 			for word != 0 {
 				bit := bits.TrailingZeros64(word)
 				word &= word - 1
-				w.idxBuf = append(w.idxBuf, int32(base+bit))
+				idxBuf[cnt] = int32(base + bit)
+				cnt++
 			}
 		}
-		xorManyFrom(dst, initRow, valSlab, stride, w.idxBuf)
+		xorManyFrom(dst, initRow, valSlab, stride, idxBuf[:cnt])
 	}
 
 	// Validate lengths and strip 2-byte length prefixes for missing sources [0..m).
@@ -1049,6 +1125,227 @@ func (w *Workspace) Solve12(salt uint64, have [][]byte, eq []Equation, e int) (*
 		Exact:   true,
 		buf:     sbuf,
 	}, nil
+}
+
+// solve12Sparse3 runs the same sparse-first GF(2) elimination as Solve12's
+// <=128 fast path for larger loss bursts (128 < totalCols <= 192 or 128 < len(eq) <= 192),
+// preventing the dense fallback cliff when m exceeds 116 on N=256 stripes.
+func (w *Workspace) solve12Sparse3(salt uint64, eq []Equation, srcWords, totalCols, nWords, jWord int, jShift uint, tailMask uint64) int {
+	nEq := len(eq)
+	if cap(w.sp3RowMat) < nEq {
+		w.sp3RowMat = make([][3]uint64, nEq)
+		w.sp3RowOps = make([][3]uint64, nEq)
+		w.sp3RowWt = make([]uint16, nEq)
+	}
+	if cap(w.sp3ColRows) < totalCols {
+		w.sp3ColRows = make([][3]uint64, totalCols)
+	}
+	rowMat := w.sp3RowMat[:nEq]
+	rowOps := w.sp3RowOps[:nEq]
+	rowWt := w.sp3RowWt[:nEq]
+	colRows := w.sp3ColRows[:totalCols]
+	clear(rowOps)
+	clear(colRows)
+
+	var act [3]uint64
+	var wtB [64][3]uint64
+	var wtMask uint64
+
+	w.eqSrcMask = growUint64s(w.eqSrcMask, nEq*srcWords)
+	eqSrcMask := w.eqSrcMask
+	colOf := w.colOf
+	missMask := w.missMask
+	knownMask := w.knownMask
+	pivRowOfCol := w.pivRowOfCol
+	basisMat := w.basisMat
+
+	for eqIdx := 0; eqIdx < nEq; eqIdx++ {
+		var c [3]uint64
+		st := sm64(salt ^ (uint64(eq[eqIdx].Row) << 16) ^ hybridRConst)
+		smOff := eqIdx * srcWords
+		for sw := 0; sw < srcWords; sw++ {
+			raw := st.next() & st.next() & st.next()
+			if sw == srcWords-1 {
+				raw &= tailMask
+			}
+			eqSrcMask[smOff+sw] = raw & knownMask[sw]
+			mm := raw & missMask[sw]
+			base := sw * 64
+			for mm != 0 {
+				bit := bits.TrailingZeros64(mm)
+				mm &= mm - 1
+				mc := colOf[base+bit]
+				c[mc>>6] |= uint64(1) << (uint(mc) & 63)
+			}
+		}
+		jm := st.next() & 0xfff
+		c[jWord] |= jm << jShift
+		if jShift > 52 {
+			c[jWord+1] |= jm >> (64 - jShift)
+		}
+		wt := bits.OnesCount64(c[0]) + bits.OnesCount64(c[1]) + bits.OnesCount64(c[2])
+		if wt == 0 {
+			continue
+		}
+		rowMat[eqIdx] = c
+		rowWt[eqIdx] = uint16(wt)
+		wb := wt
+		if wb > 63 {
+			wb = 63
+		}
+		wtMask |= uint64(1) << uint(wb)
+		rw := eqIdx >> 6
+		rbit := uint64(1) << (uint(eqIdx) & 63)
+		act[rw] |= rbit
+		wtB[wb][rw] |= rbit
+		for cw := 0; cw < 3; cw++ {
+			base := cw * 64
+			for x := c[cw]; x != 0; x &= x - 1 {
+				colRows[base+bits.TrailingZeros64(x)][rw] |= rbit
+			}
+		}
+	}
+
+	t := 0
+	for wtMask != 0 && t < totalCols {
+		wb := bits.TrailingZeros64(wtMask)
+		var piv int
+		var bestW uint16
+		if wb < 63 {
+			bestW = uint16(wb)
+			if wtB[wb][0] != 0 {
+				piv = bits.TrailingZeros64(wtB[wb][0])
+			} else if wtB[wb][1] != 0 {
+				piv = 64 + bits.TrailingZeros64(wtB[wb][1])
+			} else {
+				piv = 128 + bits.TrailingZeros64(wtB[wb][2])
+			}
+		} else {
+			piv = -1
+			bestW = 0xffff
+			for rw := 0; rw < 3; rw++ {
+				base := rw * 64
+				for a := wtB[63][rw]; a != 0; a &= a - 1 {
+					ri := base + bits.TrailingZeros64(a)
+					if wt := rowWt[ri]; wt < bestW {
+						bestW = wt
+						piv = ri
+					}
+				}
+			}
+		}
+		prw := piv >> 6
+		pbit := uint64(1) << (uint(piv) & 63)
+		act[prw] &^= pbit
+		wtB[wb][prw] &^= pbit
+		if wtB[wb][0]|wtB[wb][1]|wtB[wb][2] == 0 {
+			wtMask &^= uint64(1) << uint(wb)
+		}
+
+		p := rowMat[piv]
+		bestCol := -1
+		if bestW == 1 {
+			if p[0] != 0 {
+				bestCol = bits.TrailingZeros64(p[0])
+			} else if p[1] != 0 {
+				bestCol = 64 + bits.TrailingZeros64(p[1])
+			} else {
+				bestCol = 128 + bits.TrailingZeros64(p[2])
+			}
+		} else {
+			bestD := 1 << 30
+			for cw := 0; cw < 3 && bestD > 0; cw++ {
+				base := cw * 64
+				for x := p[cw]; x != 0; x &= x - 1 {
+					c := base + bits.TrailingZeros64(x)
+					d := bits.OnesCount64(colRows[c][0]&act[0]) +
+						bits.OnesCount64(colRows[c][1]&act[1]) +
+						bits.OnesCount64(colRows[c][2]&act[2])
+					if d < bestD {
+						bestD = d
+						bestCol = c
+						if d == 0 {
+							break
+						}
+					}
+				}
+			}
+		}
+
+		s := t
+		pivRowOfCol[bestCol] = s
+		w.pivOrder = append(w.pivOrder, bestCol)
+		w.basisEqIdx[s] = piv
+		for cw := 0; cw < nWords; cw++ {
+			basisMat[s*nWords+cw] = p[cw]
+		}
+		copy(w.basisSrcMask[s*srcWords:(s+1)*srcWords], eqSrcMask[piv*srcWords:(piv+1)*srcWords])
+		opsStart := len(w.elimOps)
+		for rw := 0; rw < 3; rw++ {
+			base := rw * 64
+			for x := rowOps[piv][rw]; x != 0; x &= x - 1 {
+				w.elimOps = append(w.elimOps, int32(base+bits.TrailingZeros64(x)))
+			}
+		}
+		w.opStart[s] = opsStart
+		w.opEnd[s] = len(w.elimOps)
+		t++
+
+		hit0 := colRows[bestCol][0] & act[0]
+		hit1 := colRows[bestCol][1] & act[1]
+		hit2 := colRows[bestCol][2] & act[2]
+		if hit0|hit1|hit2 == 0 {
+			continue
+		}
+		for cw := 0; cw < 3; cw++ {
+			base := cw * 64
+			for x := p[cw]; x != 0; x &= x - 1 {
+				c := base + bits.TrailingZeros64(x)
+				colRows[c][0] ^= hit0
+				colRows[c][1] ^= hit1
+				colRows[c][2] ^= hit2
+			}
+		}
+		sw := s >> 6
+		sBit := uint64(1) << (uint(s) & 63)
+		hits := [3]uint64{hit0, hit1, hit2}
+		for rw := 0; rw < 3; rw++ {
+			base := rw * 64
+			for h := hits[rw]; h != 0; h &= h - 1 {
+				ri := base + bits.TrailingZeros64(h)
+				rbit := uint64(1) << (uint(ri) & 63)
+				r0 := rowMat[ri][0] ^ p[0]
+				r1 := rowMat[ri][1] ^ p[1]
+				r2 := rowMat[ri][2] ^ p[2]
+				rowMat[ri] = [3]uint64{r0, r1, r2}
+				rowOps[ri][sw] |= sBit
+				ow := int(rowWt[ri])
+				nw := bits.OnesCount64(r0) + bits.OnesCount64(r1) + bits.OnesCount64(r2)
+				rowWt[ri] = uint16(nw)
+				ob := ow
+				if ob > 63 {
+					ob = 63
+				}
+				nb := nw
+				if nb > 63 {
+					nb = 63
+				}
+				if ob != nb {
+					wtB[ob][rw] &^= rbit
+					if wtB[ob][0]|wtB[ob][1]|wtB[ob][2] == 0 {
+						wtMask &^= uint64(1) << uint(ob)
+					}
+					if nw == 0 {
+						act[rw] &^= rbit
+					} else {
+						wtB[nb][rw] |= rbit
+						wtMask |= uint64(1) << uint(nb)
+					}
+				}
+			}
+		}
+	}
+	return t
 }
 
 // lengthsInto collects up to 4 distinct non-zero payload lengths <= maxPayload
