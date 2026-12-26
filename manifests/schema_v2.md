@@ -132,7 +132,7 @@ Paired A/B analysis groups rows strictly by the 4-tuple:
 where:
 - `host` is attached by the outer orchestrator (not emitted by `relaybench` itself).
 - `arm` (along with `upstream_sha`, `patch_sha`, `upstream_version`, `build_tags`) holds the **controlled experimental variable** and is excluded from `case_hash`.
-- `case_hash` is the SHA-256 hex digest (canonical sorted-key JSON with UTF-8, no extra whitespace) over the **complete** normalized **Comparison Conditions** tuple emitted directly by the driver:
+- `case_hash` is the first 12 lowercase hex characters of the SHA-256 digest over a canonical sorted-key JSON object (UTF-8, `separators=(",",":")`, no extra whitespace, whole-number floats normalized to ints) containing `"_case_hash_schema": "v2.1"` together with **all 39** normalized **Comparison Conditions** emitted directly by the driver:
 
 ```json
 [
@@ -149,6 +149,8 @@ where:
   "gomaxprocs", "profile_enabled"
 ]
 ```
+
+*(Historical 22-field v2.0 records — which contain all 22 base fields and none of the 17 extended fields — omit `"_case_hash_schema"` so they remain isolated in their own namespace. Records missing any required comparison condition are rejected from pairing rather than backfilled or hashed partially.)*
 
 Default comparisons only pair rows with identical `layer`, `backend`, `gomaxprocs`, and `profile_enabled`. Cross-layer runs are retained side-by-side for attribution only. Re-ingested JSONL records MUST recompute `case_hash` from the echoed comparison fields and reject mismatches rather than trusting a stored hash blindly.
 

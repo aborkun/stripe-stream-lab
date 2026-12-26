@@ -59,9 +59,13 @@ GOWORK=off go mod edit \
 GOWORK=off CGO_ENABLED=0 go build -mod=mod -trimpath -buildvcs=false \
   -ldflags "-s -w -X main.upstreamSHA=$UPSTREAM_SHA" \
   -o /tmp/relaybench .
+GOWORK=off CGO_ENABLED=1 go test -mod=mod -race -count=1 ./...
 
 # For v310.30 / v310.34 (no relay.Config.Also): add -tags tsubasa310
-GOWORK=off CGO_ENABLED=0 go test -mod=mod -race -count=1 ./...
+GOWORK=off CGO_ENABLED=0 go build -mod=mod -trimpath -buildvcs=false -tags tsubasa310 \
+  -ldflags "-s -w -X main.upstreamSHA=$UPSTREAM_SHA -X main.buildTags=tsubasa310" \
+  -o /tmp/relaybench-v310 .
+GOWORK=off CGO_ENABLED=1 go test -mod=mod -tags tsubasa310 -race -count=1 ./...
 ```
 
 Notes:
