@@ -1,0 +1,22 @@
+[
+  {
+    "name": "small_dl_clean",
+    "flags": "-workload small_dl -bytes 65536 -up-delay-ms 10 -down-delay-ms 10"
+  },
+  {
+    "name": "bulk_dl_100m_20pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 20 -up-loss-pct 2"
+  },
+  {
+    "name": "bulk_dl_100m_40pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 40 -up-loss-pct 2"
+  },
+  {
+    "name": "bulk_plus_short_50m_5pct",
+    "flags": "-workload bulk_plus_short -duration 8s -up-rate-mbps 50 -down-rate-mbps 50 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 5 -up-loss-pct 2 -short-bytes 65536 -short-interval 500ms"
+  },
+  {
+    "name": "datagram_50m_20pct_bg",
+    "flags": "-workload datagram -bg-dl -dgram-count 150 -dgram-bytes 500 -dgram-interval 20ms -up-rate-mbps 50 -down-rate-mbps 50 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 20 -up-loss-pct 20"
+  }
+]

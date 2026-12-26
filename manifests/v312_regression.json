@@ -1,0 +1,38 @@
+[
+  {
+    "name": "small_dl_clean",
+    "flags": "-workload small_dl -bytes 65536 -up-delay-ms 10 -down-delay-ms 10"
+  },
+  {
+    "name": "bulk_dl_200m_20pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 200 -down-rate-mbps 200 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 20 -up-loss-pct 2"
+  },
+  {
+    "name": "bulk_plus_short_100m_5pct",
+    "flags": "-workload bulk_plus_short -duration 8s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 5 -up-loss-pct 2 -short-bytes 65536 -short-interval 500ms"
+  },
+  {
+    "name": "repeat_burst_100m_2pct",
+    "flags": "-workload repeat_burst -bytes 65536 -bursts 4 -burst-pause 600ms -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 2"
+  },
+  {
+    "name": "datagram_100m_20pct_bg",
+    "flags": "-workload datagram -bg-dl -dgram-count 150 -dgram-bytes 500 -dgram-interval 20ms -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 20 -up-loss-pct 20"
+  },
+  {
+    "name": "rev_queue_100m",
+    "flags": "-workload bulk_dl -duration 6s -down-rate-mbps 100 -up-rate-mbps 10 -down-delay-ms 20 -up-delay-ms 80 -down-loss-pct 0 -up-loss-pct 0"
+  },
+  {
+    "name": "mp_disjoint_2x50m",
+    "flags": "-workload bulk_dl -duration 10s -paths 2 -path-mode disjoint -up-rate-mbps 50 -down-rate-mbps 50 -up-delay-ms 25 -down-delay-ms 25 -down-loss-pct 2 -up-loss-pct 2"
+  },
+  {
+    "name": "mp_shared_100m",
+    "flags": "-workload bulk_dl -duration 10s -paths 2 -path-mode shared -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 25 -down-delay-ms 25 -down-loss-pct 2 -up-loss-pct 2"
+  },
+  {
+    "name": "coldstart_40m_60pct",
+    "flags": "-workload bulk_dl -duration 10s -up-rate-mbps 40 -down-rate-mbps 40 -up-delay-ms 50 -down-delay-ms 50 -down-loss-pct 60 -up-loss-pct 5"
+  }
+]
