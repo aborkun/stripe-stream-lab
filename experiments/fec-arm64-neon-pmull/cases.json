@@ -1,0 +1,26 @@
+[
+  {
+    "name": "small_dl_clean",
+    "flags": "-workload small_dl -bytes 65536 -up-delay-ms 10 -down-delay-ms 10"
+  },
+  {
+    "name": "bulk_dl_30m_0pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 30 -down-rate-mbps 30 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 0 -up-loss-pct 0"
+  },
+  {
+    "name": "bulk_dl_40m_20pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 40 -down-rate-mbps 40 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 20 -up-loss-pct 2"
+  },
+  {
+    "name": "bulk_dl_40m_40pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 40 -down-rate-mbps 40 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 40 -up-loss-pct 2"
+  },
+  {
+    "name": "bulk_dl_60m_40pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 60 -down-rate-mbps 60 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 40 -up-loss-pct 2"
+  },
+  {
+    "name": "bulk_dl_80m_40pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 80 -down-rate-mbps 80 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 40 -up-loss-pct 2"
+  }
+]
