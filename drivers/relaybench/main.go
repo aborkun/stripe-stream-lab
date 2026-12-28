@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/pprof"
+	"strconv"
 	"strings"
 
 	"github.com/AFK-in-RL/tsubasa/version"
@@ -33,6 +34,30 @@ func effectiveBuildTags() string {
 	}
 	return defaultBuildTags
 }
+
+// optBoolFlag binds an optional boolean override flag (*bool on Config).
+// Leaving the flag unset keeps the pointer nil so the shared flag applies.
+type optBoolFlag struct {
+	dst **bool
+}
+
+func (f optBoolFlag) String() string {
+	if f.dst == nil || *f.dst == nil {
+		return "inherit"
+	}
+	return strconv.FormatBool(**f.dst)
+}
+
+func (f optBoolFlag) Set(s string) error {
+	v, err := strconv.ParseBool(s)
+	if err != nil {
+		return err
+	}
+	*f.dst = boolPtr(v)
+	return nil
+}
+
+func (f optBoolFlag) IsBoolFlag() bool { return true }
 
 func writeMemProfile(path string) error {
 	f, err := os.Create(path)
@@ -92,7 +117,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		memProfile  string
 	)
 
-	fs.StringVar(&cfg.Workload, "workload", cfg.Workload, "workload: small_dl|bulk_dl|bulk_ul|bulk_plus_short|repeat_burst|datagram")
+	fs.StringVar(&cfg.Workload, "workload", cfg.Workload, "workload: small_dl|bulk_dl|bulk_ul|bidi_bulk|bulk_plus_short|repeat_burst|small_then_page|datagram|handshake")
 	fs.Int64Var(&cfg.Seed, "seed", cfg.Seed, "deterministic seed echoed verbatim in output JSON")
 	fs.IntVar(&cfg.Repeat, "repeat", cfg.Repeat, "repeat index echoed in output JSON")
 	fs.StringVar(&cfg.Arm, "arm", cfg.Arm, "arm label echoed in output JSON")
@@ -105,17 +130,33 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&cfg.PathMode, "path-mode", cfg.PathMode, "path topology: single|shared|disjoint")
 	fs.BoolVar(&cfg.NoTailRepair, "no-tail-repair", false, "disable proactive stream tail repair")
 
-	fs.Int64Var(&cfg.Bytes, "bytes", 0, "target application bytes (0 uses workload default)")
+	fs.BoolVar(&cfg.FEC, "fec", cfg.FEC, "enable relay Config.FEC.Enabled on both client and server")
+	fs.BoolVar(&cfg.FECHARQ, "fec-harq", cfg.FECHARQ, "enable relay Config.FEC.HARQ when FEC is enabled (legacy gen-16 peer fallback)")
+	fs.BoolVar(&cfg.Reorder, "reorder", cfg.Reorder, "enable relay Config.Reorder on both client and server")
+	fs.BoolVar(&cfg.CC, "cc", cfg.CC, "enable relay Config.CC datagram pacing on both client and server")
+	fs.Var(optBoolFlag{&cfg.ClientFEC}, "client-fec", "override client Config.FEC.Enabled (default inherits -fec)")
+	fs.Var(optBoolFlag{&cfg.ServerFEC}, "server-fec", "override server Config.FEC.Enabled (default inherits -fec)")
+	fs.Var(optBoolFlag{&cfg.ClientReorder}, "client-reorder", "override client Config.Reorder (default inherits -reorder)")
+	fs.Var(optBoolFlag{&cfg.ServerReorder}, "server-reorder", "override server Config.Reorder (default inherits -reorder)")
+	fs.Var(optBoolFlag{&cfg.ClientCC}, "client-cc", "override client Config.CC (default inherits -cc)")
+	fs.Var(optBoolFlag{&cfg.ServerCC}, "server-cc", "override server Config.CC (default inherits -cc)")
+
+	fs.Int64Var(&cfg.Bytes, "bytes", 0, "target application bytes (0 uses workload default; finite bg page size for datagram -bg-dl)")
 	fs.DurationVar(&cfg.Duration, "duration", 0, "target transfer duration (overrides -bytes for duration-driven workloads)")
 	fs.DurationVar(&cfg.Timeout, "timeout", 0, "hard per-case deadline (0 auto-computes)")
-	fs.Int64Var(&cfg.ShortBytes, "short-bytes", cfg.ShortBytes, "short request size in bytes for bulk_plus_short")
-	fs.DurationVar(&cfg.ShortInterval, "short-interval", cfg.ShortInterval, "short request interval for bulk_plus_short")
-	fs.IntVar(&cfg.Bursts, "bursts", cfg.Bursts, "number of bursts for repeat_burst")
-	fs.DurationVar(&cfg.BurstPause, "burst-pause", cfg.BurstPause, "idle pause between bursts for repeat_burst")
+	fs.Int64Var(&cfg.ShortBytes, "short-bytes", cfg.ShortBytes, "short request size in bytes (bulk_plus_short default 65536; >0 enables short probes on bidi_bulk)")
+	fs.DurationVar(&cfg.ShortInterval, "short-interval", cfg.ShortInterval, "short request interval (bulk_plus_short default 250ms)")
+	fs.IntVar(&cfg.Bursts, "bursts", cfg.Bursts, "number of bursts for repeat_burst/small_then_page")
+	fs.DurationVar(&cfg.BurstPause, "burst-pause", cfg.BurstPause, "idle pause between bursts for repeat_burst/small_then_page")
+	fs.Int64Var(&cfg.LeadBytes, "lead-bytes", cfg.LeadBytes, "small lead stream size in bytes before each page (small_then_page default 60)")
+	fs.DurationVar(&cfg.LeadGap, "lead-gap", cfg.LeadGap, "gap between lead stream request and page request (small_then_page default 4ms)")
 	fs.IntVar(&cfg.DgramCount, "dgram-count", cfg.DgramCount, "number of datagrams to send for datagram workload")
 	fs.IntVar(&cfg.DgramBytes, "dgram-bytes", cfg.DgramBytes, "size in bytes of each probe datagram")
 	fs.DurationVar(&cfg.DgramInterval, "dgram-interval", cfg.DgramInterval, "interval between datagram sends")
+	fs.StringVar(&cfg.DgramClass, "dgram-class", cfg.DgramClass, "datagram first-byte class: non-quic (bit 6 clear, 0x12) | quic (bit 6 set, 0x52)")
+	fs.DurationVar(&cfg.DgramLead, "dgram-lead", cfg.DgramLead, "lead duration to send datagrams before starting -bg-dl stream")
 	fs.BoolVar(&cfg.BgDL, "bg-dl", false, "overlay a concurrent background download during datagram workload")
+	fs.IntVar(&cfg.HandshakeRuns, "handshake-runs", cfg.HandshakeRuns, "number of sequential handshakes for handshake workload (default 10)")
 
 	fs.Float64Var(&cfg.UpRateMbps, "up-rate-mbps", 0, "uplink wire rate cap in Mbps (0 = unlimited)")
 	fs.Float64Var(&cfg.DownRateMbps, "down-rate-mbps", 0, "downlink wire rate cap in Mbps (0 = unlimited)")
@@ -131,7 +172,10 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&cfg.LossOrder, "loss-order", cfg.LossOrder, "netem loss order: rate_first|drop_first")
 	fs.Float64Var(&cfg.QueueDepthMs, "queue-depth-ms", cfg.QueueDepthMs, "netem shaper queue/policer burst horizon in ms")
 	fs.IntVar(&cfg.BurstBytes, "burst-bytes", 0, "netem policer burst size in bytes (0 = auto)")
+	fs.IntVar(&cfg.UpMTU, "up-mtu", 0, "uplink blackhole max UDP payload bytes in netem-udp (0 = unlimited)")
+	fs.IntVar(&cfg.DownMTU, "down-mtu", 0, "downlink blackhole max UDP payload bytes in netem-udp (0 = unlimited)")
 	fs.StringVar(&cfg.PathSkew, "path-skew", "", "comma-separated per-path extra one-way delay in ms")
+	fs.StringVar(&cfg.RouteSkew, "route-skew", cfg.RouteSkew, "path-skew mapping mode: flow|fixed")
 	fs.StringVar(&cfg.Schedule, "schedule", "", "timed netem path step schedule")
 
 	fs.StringVar(&cpuProfile, "cpuprofile", "", "write CPU profile to file")
@@ -228,8 +272,12 @@ func writeOutput(w io.Writer, jsonOut bool, res Result) {
 		_, _ = w.Write(append(b, '\n'))
 		return
 	}
-	fmt.Fprintf(w, "status=%s workload=%s seed=%d app_bytes=%d verified=%v handshake_ms=%.2f ttfb_ms=%.2f transfer_ms=%.2f goodput_mbps=%.2f overhead=%.3f paths_active=%d/%d fail_stage=%q err=%q\n",
+	driftNote := ""
+	if res.GOMAXPROCSDrifted && res.GOMAXPROCSAfterStart != nil {
+		driftNote = fmt.Sprintf(" WARN:gomaxprocs_drift=%d->%d", res.GOMAXPROCS, *res.GOMAXPROCSAfterStart)
+	}
+	fmt.Fprintf(w, "status=%s workload=%s seed=%d app_bytes=%d verified=%v handshake_ms=%.2f ttfb_ms=%.2f transfer_ms=%.2f goodput_mbps=%.2f overhead=%.3f paths_active=%d/%d%s fail_stage=%q err=%q\n",
 		res.Status, res.Workload, res.Seed, res.AppBytes, res.BytesVerified,
 		res.HandshakeMs, res.TTFBMs, res.TransferMs, res.GoodputMbps,
-		res.WireOverheadIPv4, res.PathsActive, res.PathsRequested, res.FailStage, res.Error)
+		res.WireOverheadIPv4, res.PathsActive, res.PathsRequested, driftNote, res.FailStage, res.Error)
 }

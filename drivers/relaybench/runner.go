@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,8 @@ type netemTotals struct {
 	lossDropDown  uint64
 	queueDropUp   uint64
 	queueDropDown uint64
+	mtuDropUp     uint64
+	mtuDropDown   uint64
 	sockDropUp    uint64
 	sockDropDown  uint64
 }
@@ -63,6 +66,8 @@ func snapshotEmulators(ems []*netem.Emulator) ([]emulatorSnapshot, netemTotals) 
 			lossDropDown:  st.Down.LossDrop,
 			queueDropUp:   st.Up.QueueDrop,
 			queueDropDown: st.Down.QueueDrop,
+			mtuDropUp:     readNetemMTUDrops(st.Up),
+			mtuDropDown:   readNetemMTUDrops(st.Down),
 			sockDropUp:    st.Up.SockDrop,
 			sockDropDown:  st.Down.SockDrop,
 		}
@@ -92,6 +97,8 @@ func snapshotEmulators(ems []*netem.Emulator) ([]emulatorSnapshot, netemTotals) 
 		agg.lossDropDown += nt.lossDropDown
 		agg.queueDropUp += nt.queueDropUp
 		agg.queueDropDown += nt.queueDropDown
+		agg.mtuDropUp += nt.mtuDropUp
+		agg.mtuDropDown += nt.mtuDropDown
 		agg.sockDropUp += nt.sockDropUp
 		agg.sockDropDown += nt.sockDropDown
 	}
@@ -115,6 +122,8 @@ func diffNetem(post, pre netemTotals) netemTotals {
 		lossDropDown:  subU64(post.lossDropDown, pre.lossDropDown),
 		queueDropUp:   subU64(post.queueDropUp, pre.queueDropUp),
 		queueDropDown: subU64(post.queueDropDown, pre.queueDropDown),
+		mtuDropUp:     subU64(post.mtuDropUp, pre.mtuDropUp),
+		mtuDropDown:   subU64(post.mtuDropDown, pre.mtuDropDown),
 		sockDropUp:    subU64(post.sockDropUp, pre.sockDropUp),
 		sockDropDown:  subU64(post.sockDropDown, pre.sockDropDown),
 	}
@@ -234,10 +243,10 @@ func deriveEmulatorSeed(base int64, pathIdx int) int64 {
 	return int64(mixed & 0x7fffffffffffffff)
 }
 
-func baseNetemConfig(cfg Config, seed int64, steps []netem.PathStep, extraDelay time.Duration) netem.Config {
+func baseNetemConfig(cfg Config, seed int64, steps []netem.PathStep, extraDelay time.Duration) (netem.Config, error) {
 	rm := netem.RateMode(cfg.RateMode)
 	qDepth := msToDuration(cfg.QueueDepthMs)
-	return netem.Config{
+	ncfg := netem.Config{
 		// Explicitly populate directional fields only so symmetric defaults
 		// never override directional zeroes.
 		UpDelay:        msToDuration(cfg.UpDelayMs) + extraDelay,
@@ -261,6 +270,10 @@ func baseNetemConfig(cfg Config, seed int64, steps []netem.PathStep, extraDelay 
 		IdleTimeout:    -1, // keep PerFlow counters monotonic across workload window
 		Seed:           seed,
 	}
+	if err := applyNetemV313Config(&ncfg, cfg.UpMTU, cfg.DownMTU, cfg.RouteSkew == "fixed"); err != nil {
+		return netem.Config{}, err
+	}
+	return ncfg, nil
 }
 
 // loopbackCandidateIP returns a distinct loopback IPv4 address for path index
@@ -286,7 +299,10 @@ func startEmulators(cfg Config, skew []time.Duration, steps []netem.PathStep, se
 
 	switch cfg.PathMode {
 	case "single":
-		ncfg := baseNetemConfig(cfg, deriveEmulatorSeed(cfg.Seed, 0), steps, 0)
+		ncfg, err := baseNetemConfig(cfg, deriveEmulatorSeed(cfg.Seed, 0), steps, 0)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		ncfg.PathSkew = slices.Clone(skew)
 		ncfg.TargetAddr = targetStr
 		if cfg.Paths > 1 {
@@ -318,7 +334,10 @@ func startEmulators(cfg Config, skew []time.Duration, steps []netem.PathStep, se
 		// Strictly require route 0 on 127.0.0.2:<serverPort> and routes 1..N-1 on
 		// distinct 127.0.0.<3+i>:0 with zero fallback to prevent netem bypass or
 		// explorer IP deduplication.
-		ncfg := baseNetemConfig(cfg, deriveEmulatorSeed(cfg.Seed, 0), steps, 0)
+		ncfg, err := baseNetemConfig(cfg, deriveEmulatorSeed(cfg.Seed, 0), steps, 0)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		ncfg.PathSkew = slices.Clone(skew)
 		routes := make([]netem.Route, cfg.Paths)
 		for i := range cfg.Paths {
@@ -386,7 +405,11 @@ func startEmulators(cfg Config, skew []time.Duration, steps []netem.PathStep, se
 			if i == 0 {
 				listenAddr = fmt.Sprintf("%s:%d", ip, serverPort)
 			}
-			ncfg := baseNetemConfig(cfg, deriveEmulatorSeed(cfg.Seed, i), steps, extraDelay)
+			ncfg, err := baseNetemConfig(cfg, deriveEmulatorSeed(cfg.Seed, i), steps, extraDelay)
+			if err != nil {
+				cleanup()
+				return nil, nil, nil, err
+			}
 			ncfg.ListenAddr = listenAddr
 			ncfg.TargetAddr = targetStr
 			em, err := netem.Start(ncfg)
@@ -455,7 +478,20 @@ type streamExecFunc func(
 // verification (never exposed via CLI flags).
 type runOptions struct {
 	afterServerListen func(serverAddr *net.UDPAddr) func()
+	afterClientStart  func()
 	shortExecOverride func(next streamExecFunc) streamExecFunc
+}
+
+func recordPostStartGOMAXPROCS(res *Result, logger *log.Logger) {
+	after := runtime.GOMAXPROCS(0)
+	res.GOMAXPROCSAfterStart = intPtr(after)
+	if after != res.GOMAXPROCS {
+		res.GOMAXPROCSDrifted = true
+		if logger != nil {
+			logger.Printf("WARNING: GOMAXPROCS drifted from %d to %d after cli.Start() (client_so_rcvbuf_bytes=%v; see relay readInTime)",
+				res.GOMAXPROCS, after, res.ClientSORcvBufBytes)
+		}
+	}
 }
 
 // Run executes one isolated relaybench case and always returns a complete
@@ -481,13 +517,24 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 	// Re-initialize comparison conditions with normalized effective values.
 	res = newBaseResult(cfg)
 
-	// Reject multi-path Also topologies upfront on builds without relay.Config.Also
-	// so capability refusal does not depend on host loopback-alias availability.
+	// Reject unsupported capabilities upfront so refusal never depends on host state.
 	if (cfg.PathMode == "shared" || cfg.PathMode == "disjoint") && !supportsAlso() {
 		res.FailStage = "capability"
 		res.Error = "relay.Config.Also is not supported by this upstream version (requires v312+)"
 		return res, nil
 	}
+	if (cfg.UpMTU > 0 || cfg.DownMTU > 0) && !netemSupportsMaxBytes() {
+		res.FailStage = "capability"
+		res.Error = "netem-udp does not support UpMaxBytes/DownMaxBytes (upgrade netem-udp for -up-mtu/-down-mtu)"
+		return res, nil
+	}
+	if cfg.RouteSkew == "fixed" && !netemSupportsFixedRouteSkew() {
+		res.FailStage = "capability"
+		res.Error = "netem-udp does not support FixedRouteSkew (upgrade netem-udp for -route-skew fixed)"
+		return res, nil
+	}
+
+	res.ClientSORcvBufBytes = probeClientSORcvBufBytes()
 
 	timeout := cfg.effectiveTimeout()
 	runCtx, runCancel := context.WithTimeout(ctx, timeout)
@@ -512,7 +559,7 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 	defer udpSrv.Close()
 	udpTargetAddr := udpSrv.Addr()
 
-	// 2. Bind real loopback UDP sockets for relay.Server, placeholder upstream, and relay.Client.
+	// 2. Bind real loopback UDP sockets for relay.Server and placeholder upstream.
 	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
 		res.FailStage = "setup"
@@ -534,14 +581,6 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 		return res, nil
 	}
 	defer placeholderUpstream.Close()
-
-	localAppConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	if err != nil {
-		res.FailStage = "setup"
-		res.Error = fmt.Sprintf("listen client local udp: %v", err)
-		return res, nil
-	}
-	defer localAppConn.Close()
 
 	// 3. Start netem-udp emulator(s) targeting srvConn.
 	ems, primaryAddr, alsoAddrs, err := startEmulators(cfg, skew, steps, srvUDPAddr)
@@ -586,6 +625,7 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 		}
 	}
 
+	srvFEC := cfg.effectiveServerFEC()
 	srvCfg := relay.Config{
 		PSK:          psk,
 		MaxWire:      cfg.MaxWire,
@@ -594,8 +634,14 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 		Idle:         120 * time.Second,
 		Streams:      cfg.Streams,
 		NoTailRepair: cfg.NoTailRepair,
-		Dial:         whitelistedDial,
-		Logger:       logger,
+		FEC: relay.FECConfig{
+			Enabled: srvFEC,
+			HARQ:    srvFEC && cfg.FECHARQ,
+		},
+		Reorder: cfg.effectiveServerReorder(),
+		CC:      cfg.effectiveServerCC(),
+		Dial:    whitelistedDial,
+		Logger:  logger,
 	}
 	srv := relay.NewServer(srvConn, placeholderUpstream.LocalAddr().(*net.UDPAddr), srvCfg)
 	srvCtx, srvCancel := context.WithCancel(runCtx)
@@ -624,7 +670,8 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 	}
 	defer func() { _ = stopServer() }()
 
-	// 5. Configure and start relay.Client (handshake + retries under runCtx).
+	// 5. Build shared client Config.
+	cliFEC := cfg.effectiveClientFEC()
 	cliCfg := relay.Config{
 		PSK:          psk,
 		MaxWire:      cfg.MaxWire,
@@ -633,13 +680,33 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 		Idle:         120 * time.Second,
 		Paths:        cfg.Paths,
 		NoTailRepair: cfg.NoTailRepair,
-		Logger:       logger,
+		FEC: relay.FECConfig{
+			Enabled: cliFEC,
+			HARQ:    cliFEC && cfg.FECHARQ,
+		},
+		Reorder: cfg.effectiveClientReorder(),
+		CC:      cfg.effectiveClientCC(),
+		Logger:  logger,
 	}
 	if err := setClientAlso(&cliCfg, alsoAddrs); err != nil {
 		res.FailStage = "capability"
 		res.Error = err.Error()
 		return res, nil
 	}
+
+	// Dedicated sequential handshake benchmark path (fresh relay.Client per run).
+	if cfg.Workload == "handshake" {
+		return runHandshakePath(runCtx, primaryAddr, cliCfg, cfg, opts, ems, logger, stopServer, &res)
+	}
+
+	localAppConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		res.FailStage = "setup"
+		res.Error = fmt.Sprintf("listen client local udp: %v", err)
+		return res, nil
+	}
+	defer localAppConn.Close()
+
 	cli := relay.NewClient(localAppConn, primaryAddr, cliCfg, 0)
 	cliCtx, cliCancel := context.WithCancel(runCtx)
 	cliStarted := false
@@ -668,6 +735,7 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 		preEmSnaps           []emulatorSnapshot
 		preNetem             netemTotals
 		prePaths             map[uint8]pathCounters
+		preClientStat        relay.Stats
 		u0, s0               time.Duration
 		cpuOK0               bool
 		cpuErr0              error
@@ -687,6 +755,7 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 	snapshotStart := func() {
 		preEmSnaps, preNetem = snapshotEmulators(ems)
 		prePaths = snapshotPaths(cli)
+		preClientStat = cli.Stats()
 		u0, s0, cpuOK0, cpuErr0 = processCPUTimeSplit()
 		haveWorkloadBaseline = true
 	}
@@ -726,6 +795,8 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 		res.LossDropDown = deltaNetem.lossDropDown
 		res.QueueDropUp = deltaNetem.queueDropUp
 		res.QueueDropDown = deltaNetem.queueDropDown
+		res.MTUDropUp = deltaNetem.mtuDropUp
+		res.MTUDropDown = deltaNetem.mtuDropDown
 		res.SockDropUp = deltaNetem.sockDropUp
 		res.SockDropDown = deltaNetem.sockDropDown
 		res.WireOverheadIPv4 = roundFloat(
@@ -742,6 +813,14 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 			}
 			if endClientStat.MinRTT > 0 {
 				res.ClientMinRTTMs = float64Ptr(roundFloat(durationMs(endClientStat.MinRTT), 3))
+			}
+			res.PQSecured = boolPtr(endClientStat.Secured)
+			if haveWorkloadBaseline {
+				res.FECDelivered = uint64Ptr(subU64(endClientStat.Delivered, preClientStat.Delivered))
+				res.FECRecovered = uint64Ptr(subU64(endClientStat.Recovered, preClientStat.Recovered))
+			} else {
+				res.FECDelivered = uint64Ptr(endClientStat.Delivered)
+				res.FECRecovered = uint64Ptr(endClientStat.Recovered)
 			}
 		} else {
 			res.EffectiveMaxWire = cfg.MaxWire
@@ -760,14 +839,19 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 	}
 
 	tHS := time.Now()
-	if err := cli.Start(cliCtx); err != nil {
+	startErr := cli.Start(cliCtx)
+	if opts.afterClientStart != nil {
+		opts.afterClientStart()
+	}
+	recordPostStartGOMAXPROCS(&res, logger)
+	if startErr != nil {
 		res.HandshakeMs = roundFloat(durationMs(time.Since(tHS)), 3)
 		if runCtx.Err() != nil {
 			res.FailStage = "timeout"
 		} else {
 			res.FailStage = "handshake"
 		}
-		res.Error = fmt.Sprintf("client start: %v", err)
+		res.Error = fmt.Sprintf("client start: %v", startErr)
 		finalizeMetrics()
 		return res, perEmStats
 	}
@@ -830,10 +914,18 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 		}
 	}
 
-	// 7. Snapshot baseline counters right before the workload phase.
+	// 7. Re-anchor netem schedule timers post-handshake so scheduled path steps
+	// fire at exact workload-window offsets regardless of handshake duration.
+	if len(steps) > 0 {
+		for _, em := range ems {
+			resetNetemScheduleClock(em)
+		}
+	}
+
+	// 8. Snapshot baseline counters right before the workload phase.
 	snapshotStart()
 
-	// 8. Execute requested workload.
+	// 9. Execute requested workload.
 	var werr error
 	switch cfg.Workload {
 	case "small_dl":
@@ -845,13 +937,19 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 	case "bulk_ul":
 		targetBytes, targetDur := cfg.resolvedTargets()
 		werr = runUploadWorkload(runCtx, cli, tcpTargetAddr, uint64(cfg.Seed), 1, targetBytes, targetDur, &res)
+	case "bidi_bulk":
+		shortExec := execDownloadStream
+		if opts.shortExecOverride != nil {
+			shortExec = opts.shortExecOverride(shortExec)
+		}
+		werr = runBidiBulkWorkload(runCtx, cli, tcpTargetAddr, cfg, &res, shortExec)
 	case "bulk_plus_short":
 		shortExec := execDownloadStream
 		if opts.shortExecOverride != nil {
 			shortExec = opts.shortExecOverride(shortExec)
 		}
 		werr = runBulkPlusShortWorkload(runCtx, cli, tcpTargetAddr, cfg, &res, shortExec)
-	case "repeat_burst":
+	case "repeat_burst", "small_then_page":
 		werr = runRepeatBurstWorkload(runCtx, cli, tcpTargetAddr, cfg, &res)
 	case "datagram":
 		werr = runDatagramWorkload(runCtx, cli, tcpTargetAddr, udpTargetAddr, cfg, &res, snapshotStart, snapshotEnd)
@@ -895,7 +993,209 @@ func runWithOptions(ctx context.Context, cfg Config, opts runOptions) (Result, [
 	return res, perEmStats
 }
 
+func runHandshakePath(
+	runCtx context.Context,
+	primaryAddr *net.UDPAddr,
+	cliCfg relay.Config,
+	cfg Config,
+	opts runOptions,
+	ems []*netem.Emulator,
+	logger *log.Logger,
+	stopServer func() error,
+	res *Result,
+) (Result, []netem.Stats) {
+	preEmSnaps, preNetem := snapshotEmulators(ems)
+
+	var (
+		hsSamples    []float64
+		hsOK         int
+		pqSecuredOK  int
+		streamsAvail bool
+		dgramsAvail  bool
+		haveStat     bool
+		lastStat     relay.Stats
+		firstErr     error
+	)
+
+	tAll := time.Now()
+	for i := range cfg.HandshakeRuns {
+		if runCtx.Err() != nil {
+			if firstErr == nil {
+				firstErr = failAt("timeout", runCtx.Err())
+			}
+			break
+		}
+		appConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			firstErr = failAt("setup", fmt.Errorf("listen handshake client udp[%d]: %w", i, err))
+			break
+		}
+		cli := relay.NewClient(appConn, primaryAddr, cliCfg, 0)
+		iterCtx, iterCancel := context.WithCancel(runCtx)
+		t0 := time.Now()
+		serr := cli.Start(iterCtx)
+		elapsed := time.Since(t0)
+
+		if i == 0 {
+			if opts.afterClientStart != nil {
+				opts.afterClientStart()
+			}
+			recordPostStartGOMAXPROCS(res, logger)
+		}
+
+		if serr != nil {
+			iterCancel()
+			_ = appConn.Close()
+			if firstErr == nil {
+				if runCtx.Err() != nil {
+					firstErr = failAt("timeout", fmt.Errorf("handshake[%d]: %w", i, runCtx.Err()))
+				} else {
+					firstErr = failAt("handshake", fmt.Errorf("handshake[%d] client start: %w", i, serr))
+				}
+			}
+			if runCtx.Err() != nil {
+				break
+			}
+			continue
+		}
+
+		hsOK++
+		hsSamples = append(hsSamples, durationMs(elapsed))
+		st := cli.Stats()
+		lastStat = st
+		haveStat = true
+		if st.Secured {
+			pqSecuredOK++
+		}
+		sa := cli.StreamsAvailable()
+		da := cli.DatagramsAvailable()
+		if i == 0 {
+			streamsAvail = sa
+			dgramsAvail = da
+		} else {
+			streamsAvail = streamsAvail && sa
+			dgramsAvail = dgramsAvail && da
+		}
+
+		iterCancel()
+		waitDone := make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			cli.Wait()
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+		}
+		_ = appConn.Close()
+
+		if !cfg.Streams && sa {
+			firstErr = failAt("capability", errors.New("server disabled Streams (-streams=false) but client reports StreamsAvailable() == true"))
+			break
+		}
+		if !cfg.Streams && !sa {
+			firstErr = failAt("capability", errors.New("streams unavailable (StreamsAvailable=false) on handshake negative control"))
+			break
+		}
+	}
+	totalElapsed := time.Since(tAll)
+
+	postEmSnaps, postNetem := snapshotEmulators(ems)
+	perEmStats := make([]netem.Stats, len(ems))
+	for i, em := range ems {
+		perEmStats[i] = em.Stats()
+	}
+
+	deltaNetem := diffNetem(postNetem, preNetem)
+	res.EmulatorStats, res.RouteStats = diffEmulators(postEmSnaps, preEmSnaps)
+	res.LinkUpPkts = deltaNetem.upPkts
+	res.LinkUpBytes = deltaNetem.upBytes
+	res.LinkDownPkts = deltaNetem.downPkts
+	res.LinkDownBytes = deltaNetem.downBytes
+	res.LossDropUp = deltaNetem.lossDropUp
+	res.LossDropDown = deltaNetem.lossDropDown
+	res.QueueDropUp = deltaNetem.queueDropUp
+	res.QueueDropDown = deltaNetem.queueDropDown
+	res.MTUDropUp = deltaNetem.mtuDropUp
+	res.MTUDropDown = deltaNetem.mtuDropDown
+	res.SockDropUp = deltaNetem.sockDropUp
+	res.SockDropDown = deltaNetem.sockDropDown
+
+	res.StreamsAvailable = streamsAvail
+	res.DatagramsAvailable = dgramsAvail
+	res.HSOK = intPtr(hsOK)
+	res.PQSecuredOK = intPtr(pqSecuredOK)
+	res.HSP50Ms = percentileMs(hsSamples, 0.50)
+	res.HSP95Ms = percentileMs(hsSamples, 0.95)
+	res.HSMaxMs = percentileMs(hsSamples, 1.00)
+	if res.HSP50Ms != nil {
+		res.HandshakeMs = *res.HSP50Ms
+	} else {
+		res.HandshakeMs = roundFloat(durationMs(totalElapsed), 3)
+	}
+	res.TransferMs = roundFloat(durationMs(totalElapsed), 3)
+	res.DurationS = roundFloat(totalElapsed.Seconds(), 6)
+
+	if haveStat {
+		if lastStat.MaxWire > 0 {
+			res.EffectiveMaxWire = lastStat.MaxWire
+		} else {
+			res.EffectiveMaxWire = cfg.MaxWire
+		}
+		if lastStat.MinRTT > 0 {
+			res.ClientMinRTTMs = float64Ptr(roundFloat(durationMs(lastStat.MinRTT), 3))
+		}
+		res.PQSecured = boolPtr(pqSecuredOK == cfg.HandshakeRuns && cfg.HandshakeRuns > 0)
+		res.FECDelivered = uint64Ptr(lastStat.Delivered)
+		res.FECRecovered = uint64Ptr(lastStat.Recovered)
+	} else {
+		res.EffectiveMaxWire = cfg.MaxWire
+	}
+
+	srvErr := stopServer()
+	if firstErr == nil && srvErr != nil && !errors.Is(srvErr, context.Canceled) && !errors.Is(srvErr, context.DeadlineExceeded) {
+		firstErr = failAt("handshake", fmt.Errorf("relay server error: %w", srvErr))
+	}
+	if firstErr == nil && runCtx.Err() != nil {
+		firstErr = failAt("timeout", runCtx.Err())
+	}
+	if firstErr == nil && hsOK != cfg.HandshakeRuns {
+		firstErr = failAt("handshake", fmt.Errorf("only %d/%d handshakes succeeded", hsOK, cfg.HandshakeRuns))
+	}
+	if firstErr == nil && !streamsAvail {
+		firstErr = failAt("capability", errors.New("streams unavailable during handshake benchmark"))
+	}
+
+	if firstErr != nil {
+		var se *stageError
+		if errors.As(firstErr, &se) {
+			res.FailStage = se.stage
+		} else if runCtx.Err() != nil {
+			res.FailStage = "timeout"
+		} else {
+			res.FailStage = "handshake"
+		}
+		res.Error = firstErr.Error()
+		res.Status = "error"
+		res.BytesVerified = false
+		return *res, perEmStats
+	}
+
+	res.Status = "ok"
+	res.FailStage = ""
+	res.Error = ""
+	res.BytesVerified = true
+	return *res, perEmStats
+}
+
 type downloadOutcome struct {
+	bytes    int64
+	verified bool
+	ttfb     time.Duration
+	dur      time.Duration
+}
+
+type uploadOutcome struct {
 	bytes    int64
 	verified bool
 	ttfb     time.Duration
@@ -910,9 +1210,24 @@ func execDownloadStream(
 	targetBytes int64,
 	targetDur time.Duration,
 ) (downloadOutcome, error) {
+	return execDownloadStreamWithHook(ctx, cli, targetAddr, seed, streamID, targetBytes, targetDur, nil)
+}
+
+func execDownloadStreamWithHook(
+	ctx context.Context,
+	cli *relay.Client,
+	targetAddr string,
+	seed, streamID uint64,
+	targetBytes int64,
+	targetDur time.Duration,
+	onReqWritten func(),
+) (downloadOutcome, error) {
 	var out downloadOutcome
 	conn, err := cli.OpenStream(targetAddr)
 	if err != nil {
+		if onReqWritten != nil {
+			onReqWritten()
+		}
 		return out, failAt("open", fmt.Errorf("OpenStream: %w", err))
 	}
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -928,10 +1243,16 @@ func execDownloadStream(
 	hdr := encodeTCPRequest(tcpOpDownload, seed, streamID, reqBytes)
 	tOpen := time.Now()
 	if _, err := conn.Write(hdr[:]); err != nil {
+		if onReqWritten != nil {
+			onReqWritten()
+		}
 		if ctx.Err() != nil {
 			return out, failAt("timeout", ctx.Err())
 		}
 		return out, failAt("transfer", fmt.Errorf("write request: %w", err))
+	}
+	if onReqWritten != nil {
+		onReqWritten()
 	}
 
 	var durDeadline time.Time
@@ -1029,18 +1350,18 @@ func runDownloadWorkload(
 	return err
 }
 
-func runUploadWorkload(
+func execUploadStream(
 	ctx context.Context,
 	cli *relay.Client,
 	targetAddr string,
 	seed, streamID uint64,
 	targetBytes int64,
 	targetDur time.Duration,
-	res *Result,
-) error {
+) (uploadOutcome, error) {
+	var out uploadOutcome
 	conn, err := cli.OpenStream(targetAddr)
 	if err != nil {
-		return failAt("open", fmt.Errorf("OpenStream: %w", err))
+		return out, failAt("open", fmt.Errorf("OpenStream: %w", err))
 	}
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	readerStarted := false
@@ -1067,9 +1388,9 @@ func runUploadWorkload(
 	tOpen := time.Now()
 	if _, err := conn.Write(hdr[:]); err != nil {
 		if ctx.Err() != nil {
-			return failAt("timeout", ctx.Err())
+			return out, failAt("timeout", ctx.Err())
 		}
-		return failAt("transfer", fmt.Errorf("write upload header: %w", err))
+		return out, failAt("transfer", fmt.Errorf("write upload header: %w", err))
 	}
 
 	type receiptRes struct {
@@ -1112,7 +1433,7 @@ func runUploadWorkload(
 	}
 	for {
 		if ctx.Err() != nil {
-			return failAt("timeout", ctx.Err())
+			return out, failAt("timeout", ctx.Err())
 		}
 		n := len(buf)
 		if targetDur == 0 {
@@ -1131,9 +1452,9 @@ func runUploadWorkload(
 		written += uint64(wn)
 		if werr != nil {
 			if ctx.Err() != nil {
-				return failAt("timeout", ctx.Err())
+				return out, failAt("timeout", ctx.Err())
 			}
-			return failAt("transfer", fmt.Errorf("write upload payload after %d bytes: %w", written, werr))
+			return out, failAt("transfer", fmt.Errorf("write upload payload after %d bytes: %w", written, werr))
 		}
 		if targetDur > 0 && !time.Now().Before(durDeadline) {
 			break
@@ -1141,57 +1462,309 @@ func runUploadWorkload(
 	}
 
 	if ctx.Err() != nil {
-		return failAt("timeout", ctx.Err())
+		return out, failAt("timeout", ctx.Err())
 	}
 	if targetDur > 0 && time.Now().Before(durDeadline) {
-		return failAt("timeout", fmt.Errorf("duration upload ended early: elapsed %v < target %v",
+		return out, failAt("timeout", fmt.Errorf("duration upload ended early: elapsed %v < target %v",
 			time.Since(tOpen), targetDur))
 	}
 
 	if cw, ok := conn.(closeWriter); ok {
 		if err := cw.CloseWrite(); err != nil {
 			if ctx.Err() != nil {
-				return failAt("timeout", ctx.Err())
+				return out, failAt("timeout", ctx.Err())
 			}
-			return failAt("transfer", fmt.Errorf("CloseWrite: %w", err))
+			return out, failAt("transfer", fmt.Errorf("CloseWrite: %w", err))
 		}
 	} else {
-		return failAt("transfer", errors.New("stream does not support CloseWrite for upload verification"))
+		return out, failAt("transfer", errors.New("stream does not support CloseWrite for upload verification"))
 	}
 
 	var rr receiptRes
 	select {
 	case rr = <-receiptCh:
 	case <-ctx.Done():
-		return failAt("timeout", ctx.Err())
+		return out, failAt("timeout", ctx.Err())
 	}
-	dur := time.Since(tOpen)
-	res.TTFBMs = roundFloat(durationMs(rr.ttfb), 3)
-	res.TransferMs = roundFloat(durationMs(dur), 3)
-	res.DurationS = roundFloat(dur.Seconds(), 6)
+	out.ttfb = rr.ttfb
+	out.dur = time.Since(tOpen)
 
 	if ctx.Err() != nil {
-		return failAt("timeout", ctx.Err())
+		return out, failAt("timeout", ctx.Err())
 	}
 	if rr.err != nil {
-		return failAt("transfer", rr.err)
+		return out, failAt("transfer", rr.err)
 	}
-	res.AppBytes = int64(rr.receipt.Received)
+	out.bytes = int64(rr.receipt.Received)
 	if !rr.receipt.OK {
-		return failAt("verify", fmt.Errorf("server reported upload corruption at offset %d (received %d)",
+		return out, failAt("verify", fmt.Errorf("server reported upload corruption at offset %d (received %d)",
 			rr.receipt.FirstBadOff, rr.receipt.Received))
 	}
 	if rr.receipt.Received != written {
-		return failAt("verify", fmt.Errorf("upload byte mismatch: client wrote %d, server verified %d",
+		return out, failAt("verify", fmt.Errorf("upload byte mismatch: client wrote %d, server verified %d",
 			written, rr.receipt.Received))
 	}
 	if targetDur == 0 && int64(rr.receipt.Received) != targetBytes {
-		return failAt("verify", fmt.Errorf("upload byte count %d != target %d", rr.receipt.Received, targetBytes))
+		return out, failAt("verify", fmt.Errorf("upload byte count %d != target %d", rr.receipt.Received, targetBytes))
 	}
 	if rr.receipt.Received == 0 {
-		return failAt("transfer", errors.New("zero bytes uploaded"))
+		return out, failAt("transfer", errors.New("zero bytes uploaded"))
 	}
-	res.BytesVerified = true
+	out.verified = true
+	return out, nil
+}
+
+func runUploadWorkload(
+	ctx context.Context,
+	cli *relay.Client,
+	targetAddr string,
+	seed, streamID uint64,
+	targetBytes int64,
+	targetDur time.Duration,
+	res *Result,
+) error {
+	out, err := execUploadStream(ctx, cli, targetAddr, seed, streamID, targetBytes, targetDur)
+	res.AppBytes = out.bytes
+	res.BytesVerified = out.verified
+	res.TTFBMs = roundFloat(durationMs(out.ttfb), 3)
+	res.TransferMs = roundFloat(durationMs(out.dur), 3)
+	res.DurationS = roundFloat(out.dur.Seconds(), 6)
+	return err
+}
+
+func runBidiBulkWorkload(
+	ctx context.Context,
+	cli *relay.Client,
+	targetAddr string,
+	cfg Config,
+	res *Result,
+	shortExec streamExecFunc,
+) error {
+	_, targetDur := cfg.resolvedTargets()
+	perDirBytes := cfg.Bytes
+	if targetDur > 0 {
+		perDirBytes = 0
+	}
+	seed := uint64(cfg.Seed)
+
+	bidiCtx, bidiCancel := context.WithCancel(ctx)
+	defer bidiCancel()
+
+	tStart := time.Now()
+	var (
+		dlOut downloadOutcome
+		dlErr error
+		ulOut uploadOutcome
+		ulErr error
+	)
+	bulkWG := sync.WaitGroup{}
+	bulkDone := make(chan struct{})
+	bulkWG.Add(2)
+	go func() {
+		defer bulkWG.Done()
+		dlOut, dlErr = execDownloadStream(bidiCtx, cli, targetAddr, seed, 1, perDirBytes, targetDur)
+		if dlErr != nil {
+			bidiCancel()
+		}
+	}()
+	go func() {
+		defer bulkWG.Done()
+		ulOut, ulErr = execUploadStream(bidiCtx, cli, targetAddr, seed, 2, perDirBytes, targetDur)
+		if ulErr != nil {
+			bidiCancel()
+		}
+	}()
+	go func() {
+		bulkWG.Wait()
+		close(bulkDone)
+	}()
+
+	var (
+		mu             sync.Mutex
+		shortScheduled int
+		shortStarted   int
+		shortOK        int
+		shortSkipped   int
+		shortFailed    int
+		shortBytes     int64
+		shortLats      []float64
+		firstShortErr  error
+		shortWG        sync.WaitGroup
+	)
+
+	withShorts := cfg.ShortBytes > 0
+	if withShorts {
+		sem := make(chan struct{}, 4)
+		var shortStream atomic.Uint64
+		shortStream.Store(100)
+
+		scheduleOneShort := func() {
+			mu.Lock()
+			shortScheduled++
+			mu.Unlock()
+
+			select {
+			case sem <- struct{}{}:
+			default:
+				mu.Lock()
+				shortSkipped++
+				mu.Unlock()
+				return
+			}
+
+			sid := shortStream.Add(1)
+			mu.Lock()
+			shortStarted++
+			mu.Unlock()
+
+			shortWG.Add(1)
+			go func(id uint64) {
+				defer shortWG.Done()
+				defer func() { <-sem }()
+				so, serr := shortExec(bidiCtx, cli, targetAddr, seed, id, cfg.ShortBytes, 0)
+				mu.Lock()
+				defer mu.Unlock()
+				if serr == nil && so.verified {
+					shortOK++
+					shortBytes += so.bytes
+					shortLats = append(shortLats, durationMs(so.dur))
+				} else {
+					shortFailed++
+					if serr == nil {
+						serr = failAt("verify", fmt.Errorf("short stream %d completed without byte verification", id))
+					}
+					if firstShortErr == nil {
+						firstShortErr = serr
+					}
+				}
+			}(sid)
+		}
+
+		if targetDur > 0 {
+			margin := min(cfg.ShortInterval/2, targetDur/2)
+			if margin <= 0 {
+				margin = 1
+			}
+			schedEnd := tStart.Add(targetDur - margin)
+			for k := 0; ; k++ {
+				schedAt := tStart.Add(time.Duration(k) * cfg.ShortInterval)
+				if !schedAt.Before(schedEnd) {
+					break
+				}
+				if wait := time.Until(schedAt); wait > 0 {
+					timer := time.NewTimer(wait)
+					stopped := false
+					select {
+					case <-bulkDone:
+						stopped = true
+					case <-bidiCtx.Done():
+						stopped = true
+					case <-timer.C:
+					}
+					timer.Stop()
+					if stopped {
+						break
+					}
+				}
+				if bidiCtx.Err() != nil || !time.Now().Before(schedEnd) {
+					break
+				}
+				select {
+				case <-bulkDone:
+					goto doneBidiSched
+				default:
+				}
+				scheduleOneShort()
+			}
+		} else {
+			for k := 0; ; k++ {
+				if k > 0 {
+					schedAt := tStart.Add(time.Duration(k) * cfg.ShortInterval)
+					if wait := time.Until(schedAt); wait > 0 {
+						timer := time.NewTimer(wait)
+						stopped := false
+						select {
+						case <-bulkDone:
+							stopped = true
+						case <-bidiCtx.Done():
+							stopped = true
+						case <-timer.C:
+						}
+						timer.Stop()
+						if stopped {
+							break
+						}
+					}
+				}
+				if bidiCtx.Err() != nil {
+					break
+				}
+				select {
+				case <-bulkDone:
+					goto doneBidiSched
+				default:
+				}
+				scheduleOneShort()
+			}
+		}
+	}
+
+doneBidiSched:
+	<-bulkDone
+	shortWG.Wait()
+	dur := time.Since(tStart)
+
+	res.DLAppBytes = int64Ptr(dlOut.bytes)
+	res.ULAppBytes = int64Ptr(ulOut.bytes)
+	dlMbps := 0.0
+	if dlOut.dur > 0 && dlOut.bytes > 0 {
+		dlMbps = roundFloat(float64(dlOut.bytes)*8.0/(dlOut.dur.Seconds()*1e6), 4)
+	}
+	ulMbps := 0.0
+	if ulOut.dur > 0 && ulOut.bytes > 0 {
+		ulMbps = roundFloat(float64(ulOut.bytes)*8.0/(ulOut.dur.Seconds()*1e6), 4)
+	}
+	res.DLGoodputMbps = float64Ptr(dlMbps)
+	res.ULGoodputMbps = float64Ptr(ulMbps)
+
+	res.AppBytes = dlOut.bytes + ulOut.bytes + shortBytes
+	res.TTFBMs = roundFloat(durationMs(dlOut.ttfb), 3)
+	res.TransferMs = roundFloat(durationMs(dur), 3)
+	res.DurationS = roundFloat(dur.Seconds(), 6)
+
+	if withShorts {
+		res.ShortScheduled = intPtr(shortScheduled)
+		res.ShortStarted = intPtr(shortStarted)
+		res.ShortTotal = intPtr(shortStarted)
+		res.ShortOK = intPtr(shortOK)
+		res.ShortSkipped = intPtr(shortSkipped)
+		res.ShortFailed = intPtr(shortFailed)
+		res.ShortP50Ms = percentileMs(shortLats, 0.50)
+		res.ShortP99Ms = percentileMs(shortLats, 0.99)
+	}
+
+	if dlErr != nil {
+		return dlErr
+	}
+	if ulErr != nil {
+		return ulErr
+	}
+	if firstShortErr != nil {
+		return firstShortErr
+	}
+	if shortFailed > 0 {
+		return failAt("transfer", fmt.Errorf("%d/%d concurrent short requests failed", shortFailed, shortStarted))
+	}
+	if shortStarted > 0 && shortOK != shortStarted {
+		return failAt("transfer", fmt.Errorf("only %d/%d concurrent short requests succeeded", shortOK, shortStarted))
+	}
+	if shortScheduled > 0 && shortStarted == 0 {
+		return failAt("transfer", fmt.Errorf("0/%d scheduled short requests started", shortScheduled))
+	}
+	if ctx.Err() != nil {
+		return failAt("timeout", ctx.Err())
+	}
+	res.BytesVerified = dlOut.verified && ulOut.verified
 	return nil
 }
 
@@ -1394,14 +1967,20 @@ func runRepeatBurstWorkload(
 ) error {
 	perBurst := cfg.Bytes
 	if perBurst <= 0 {
-		perBurst = defaultBurstBytes
+		if cfg.Workload == "small_then_page" {
+			perBurst = defaultSmallThenPageBytes
+		} else {
+			perBurst = defaultBurstBytes
+		}
 	}
 	seed := uint64(cfg.Seed)
+	hasLead := cfg.LeadBytes > 0
 
 	var (
-		totalBytes int64
-		activeDur  time.Duration
-		firstTTFB  time.Duration
+		totalBytes     int64
+		activeDur      time.Duration
+		firstTTFB      time.Duration
+		pageBodyMillis []float64
 	)
 	for i := range cfg.Bursts {
 		if i > 0 && cfg.BurstPause > 0 {
@@ -1412,22 +1991,101 @@ func runRepeatBurstWorkload(
 				res.AppBytes = totalBytes
 				res.TransferMs = roundFloat(durationMs(activeDur), 3)
 				res.DurationS = roundFloat(activeDur.Seconds(), 6)
+				if hasLead {
+					res.PageBodyMs = percentileMs(pageBodyMillis, 0.50)
+				}
 				return failAt("timeout", ctx.Err())
 			case <-timer.C:
 			}
 		}
-		out, err := execDownloadStream(ctx, cli, targetAddr, seed, uint64(i+1), perBurst, 0)
-		totalBytes += out.bytes
-		activeDur += out.dur
-		if i == 0 {
-			firstTTFB = out.ttfb
+
+		if !hasLead {
+			out, err := execDownloadStream(ctx, cli, targetAddr, seed, uint64(i+1), perBurst, 0)
+			totalBytes += out.bytes
+			activeDur += out.dur
+			if i == 0 {
+				firstTTFB = out.ttfb
+			}
+			if err != nil {
+				res.AppBytes = totalBytes
+				res.TTFBMs = roundFloat(durationMs(firstTTFB), 3)
+				res.TransferMs = roundFloat(durationMs(activeDur), 3)
+				res.DurationS = roundFloat(activeDur.Seconds(), 6)
+				return err
+			}
+			continue
 		}
-		if err != nil {
+
+		// Lead + page mode: fire small lead stream A concurrently, wait LeadGap
+		// after stream A's request hits the wire so stream A's response is still
+		// unacked in flight on the server when stream B's page begins, then verify
+		// both streams completely before the next burst pause.
+		leadSent := make(chan struct{})
+		var leadSentOnce sync.Once
+		leadDone := make(chan struct{})
+		var (
+			leadOut downloadOutcome
+			leadErr error
+		)
+		leadID := uint64(2*i + 1)
+		pageID := uint64(2*i + 2)
+		go func() {
+			defer close(leadDone)
+			leadOut, leadErr = execDownloadStreamWithHook(ctx, cli, targetAddr, seed, leadID, cfg.LeadBytes, 0, func() {
+				leadSentOnce.Do(func() { close(leadSent) })
+			})
+		}()
+
+		select {
+		case <-leadSent:
+		case <-ctx.Done():
+			<-leadDone
 			res.AppBytes = totalBytes
 			res.TTFBMs = roundFloat(durationMs(firstTTFB), 3)
 			res.TransferMs = roundFloat(durationMs(activeDur), 3)
 			res.DurationS = roundFloat(activeDur.Seconds(), 6)
-			return err
+			res.PageBodyMs = percentileMs(pageBodyMillis, 0.50)
+			return failAt("timeout", ctx.Err())
+		}
+
+		if cfg.LeadGap > 0 {
+			gapTimer := time.NewTimer(cfg.LeadGap)
+			select {
+			case <-gapTimer.C:
+			case <-ctx.Done():
+				gapTimer.Stop()
+				<-leadDone
+				res.AppBytes = totalBytes
+				res.TTFBMs = roundFloat(durationMs(firstTTFB), 3)
+				res.TransferMs = roundFloat(durationMs(activeDur), 3)
+				res.DurationS = roundFloat(activeDur.Seconds(), 6)
+				res.PageBodyMs = percentileMs(pageBodyMillis, 0.50)
+				return failAt("timeout", ctx.Err())
+			}
+		}
+
+		pageOut, pageErr := execDownloadStream(ctx, cli, targetAddr, seed, pageID, perBurst, 0)
+		<-leadDone
+
+		totalBytes += leadOut.bytes + pageOut.bytes
+		activeDur += pageOut.dur
+		if i == 0 {
+			firstTTFB = pageOut.ttfb
+		}
+		if pageErr == nil && pageOut.verified {
+			bodyDur := max(pageOut.dur-pageOut.ttfb, 0)
+			pageBodyMillis = append(pageBodyMillis, durationMs(bodyDur))
+		}
+		if pageErr != nil || leadErr != nil {
+			res.AppBytes = totalBytes
+			res.TTFBMs = roundFloat(durationMs(firstTTFB), 3)
+			res.TransferMs = roundFloat(durationMs(activeDur), 3)
+			res.DurationS = roundFloat(activeDur.Seconds(), 6)
+			res.PageBodyMs = percentileMs(pageBodyMillis, 0.50)
+			if pageErr != nil {
+				return pageErr
+			}
+			return leadErr
 		}
 	}
 
@@ -1436,6 +2094,9 @@ func runRepeatBurstWorkload(
 	res.TTFBMs = roundFloat(durationMs(firstTTFB), 3)
 	res.TransferMs = roundFloat(durationMs(activeDur), 3)
 	res.DurationS = roundFloat(activeDur.Seconds(), 6)
+	if hasLead {
+		res.PageBodyMs = percentileMs(pageBodyMillis, 0.50)
+	}
 	return nil
 }
 
@@ -1460,17 +2121,27 @@ func runDatagramWorkload(
 	}()
 
 	seed := uint64(cfg.Seed)
+	magic := dgramMagicForClass(cfg.DgramClass)
+	// Legacy continuous mode: pre-start background download before tStart when
+	// -dgram-lead == 0 and -bytes == 0. Lead/finite mode launches bg inside the
+	// measurement window so call traffic establishes beside.go before bg starts.
+	bgDelayedOrFinite := cfg.BgDL && (cfg.DgramLead > 0 || cfg.Bytes > 0)
+	bgFinite := cfg.BgDL && cfg.Bytes > 0
 
-	// Optional concurrent background bulk download.
 	var (
 		bgWG      sync.WaitGroup
 		bgBytes   atomic.Int64
 		bgCancel  context.CancelFunc
 		bgConnMu  sync.Mutex
 		bgConn    net.Conn
-		bgErrMu   sync.Mutex
+		bgMu      sync.Mutex
 		bgErr     error
 		bgVerify  = true
+		bgOpenAt  time.Time
+		bgTTFB    time.Duration
+		bgTTFBSet bool
+		bgDur     time.Duration
+		bgDurSet  bool
 		bgReadyCh = make(chan struct{})
 	)
 	stopBg := func() {
@@ -1488,22 +2159,37 @@ func runDatagramWorkload(
 		bgWG.Wait()
 	}
 
-	if cfg.BgDL {
-		var bgCtx context.Context
-		bgCtx, bgCancel = context.WithCancel(ctx)
-		defer bgCancel()
+	launchBg := func(bgCtx context.Context, lead time.Duration, reqBytes uint64) {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
+			signaled := false
+			signalReady := func() {
+				if !signaled {
+					signaled = true
+					close(bgReadyCh)
+				}
+			}
+			defer signalReady()
+
+			if lead > 0 {
+				leadTimer := time.NewTimer(lead)
+				select {
+				case <-leadTimer.C:
+				case <-bgCtx.Done():
+					leadTimer.Stop()
+					return
+				}
+			}
+
 			conn, oerr := cli.OpenStream(tcpTargetAddr)
 			if oerr != nil {
 				if bgCtx.Err() == nil {
-					bgErrMu.Lock()
+					bgMu.Lock()
 					bgErr = failAt("open", fmt.Errorf("bg OpenStream: %w", oerr))
 					bgVerify = false
-					bgErrMu.Unlock()
+					bgMu.Unlock()
 				}
-				close(bgReadyCh)
 				return
 			}
 			bgConnMu.Lock()
@@ -1514,69 +2200,95 @@ func runDatagramWorkload(
 				stopBG()
 				_ = conn.Close()
 			}()
-			hdr := encodeTCPRequest(tcpOpDownload, seed, 2, 0)
+
+			hdr := encodeTCPRequest(tcpOpDownload, seed, 2, reqBytes)
+			openAt := time.Now()
+			bgMu.Lock()
+			bgOpenAt = openAt
+			bgMu.Unlock()
 			if _, werr := conn.Write(hdr[:]); werr != nil {
 				if bgCtx.Err() == nil {
-					bgErrMu.Lock()
+					bgMu.Lock()
 					bgErr = failAt("transfer", fmt.Errorf("bg write header: %w", werr))
 					bgVerify = false
-					bgErrMu.Unlock()
+					bgMu.Unlock()
 				}
-				close(bgReadyCh)
 				return
 			}
+
 			v := newPatternVerifier(seed, 2)
 			buf := make([]byte, 32<<10)
-			signaled := false
 			for {
 				n, rerr := conn.Read(buf)
 				if n > 0 {
+					if !signaled {
+						bgMu.Lock()
+						bgTTFB = time.Since(openAt)
+						bgTTFBSet = true
+						bgMu.Unlock()
+						signalReady()
+					}
 					v.Verify(buf[:n])
 					bgBytes.Add(int64(n))
-					if !signaled {
-						signaled = true
-						close(bgReadyCh)
-					}
 				}
 				if rerr != nil {
+					if reqBytes > 0 && errors.Is(rerr, io.EOF) {
+						bgMu.Lock()
+						bgDur = time.Since(openAt)
+						bgDurSet = true
+						bgMu.Unlock()
+						break
+					}
 					if bgCtx.Err() != nil {
 						break
 					}
-					bgErrMu.Lock()
+					bgMu.Lock()
 					bgErr = failAt("transfer", fmt.Errorf("bg read: %w", rerr))
 					bgVerify = false
-					bgErrMu.Unlock()
+					bgMu.Unlock()
 					break
 				}
 			}
-			if !signaled {
-				close(bgReadyCh)
-			}
 			if !v.OK() {
-				bgErrMu.Lock()
+				bgMu.Lock()
 				bgErr = failAt("verify", fmt.Errorf("bg download corruption at offset %d", v.BadOffset()))
 				bgVerify = false
-				bgErrMu.Unlock()
+				bgMu.Unlock()
+			} else if reqBytes > 0 && bgCtx.Err() == nil && v.Bytes() != reqBytes {
+				bgMu.Lock()
+				if bgErr == nil {
+					bgErr = failAt("verify", fmt.Errorf("short bg download: got %d bytes, want %d", v.Bytes(), reqBytes))
+				}
+				bgVerify = false
+				bgMu.Unlock()
 			}
 		}()
+	}
 
-		readyWait := time.NewTimer(500 * time.Millisecond)
-		select {
-		case <-bgReadyCh:
-		case <-readyWait.C:
-		case <-ctx.Done():
+	var bgCtx context.Context
+	if cfg.BgDL {
+		bgCtx, bgCancel = context.WithCancel(ctx)
+		defer bgCancel()
+		if !bgDelayedOrFinite {
+			launchBg(bgCtx, 0, 0)
+			readyWait := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-bgReadyCh:
+			case <-readyWait.C:
+			case <-ctx.Done():
+				readyWait.Stop()
+				stopBg()
+				return failAt("timeout", ctx.Err())
+			}
 			readyWait.Stop()
-			stopBg()
-			return failAt("timeout", ctx.Err())
-		}
-		readyWait.Stop()
 
-		bgErrMu.Lock()
-		earlyBGErr := bgErr
-		bgErrMu.Unlock()
-		if earlyBGErr != nil {
-			stopBg()
-			return earlyBGErr
+			bgMu.Lock()
+			earlyBGErr := bgErr
+			bgMu.Unlock()
+			if earlyBGErr != nil {
+				stopBg()
+				return earlyBGErr
+			}
 		}
 	}
 
@@ -1602,11 +2314,14 @@ func runDatagramWorkload(
 	// download, netem counters, client paths, and process CPU time.
 	tStart := time.Now()
 	var bgBytesStart int64
-	if cfg.BgDL {
+	if cfg.BgDL && !bgDelayedOrFinite {
 		bgBytesStart = bgBytes.Load()
 	}
 	if onWindowStart != nil {
 		onWindowStart()
+	}
+	if bgDelayedOrFinite {
+		launchBg(bgCtx, cfg.DgramLead, uint64(cfg.Bytes))
 	}
 
 	lookupSendNs := func(seq uint64) (int64, bool) {
@@ -1637,7 +2352,7 @@ func runDatagramWorkload(
 				return
 			}
 			now := time.Now()
-			seq, echoNs, ok := verifyDatagram(pkt, cfg.DgramBytes, seed, lookupSendNs)
+			seq, echoNs, ok := verifyDatagram(pkt, magic, cfg.DgramBytes, seed, lookupSendNs)
 			mu.Lock()
 			if frozen {
 				// Ignore queued datagrams drained after the measurement cutoff.
@@ -1692,7 +2407,7 @@ func runDatagramWorkload(
 				break
 			}
 			sendNs := now.Sub(tStart).Nanoseconds()
-			encodeDatagram(sendBuf, seed, seq, sendNs)
+			encodeDatagram(sendBuf, magic, seed, seq, sendNs)
 			mu.Lock()
 			sentAt[seq] = now
 			sentAtNS[seq] = sendNs
@@ -1738,7 +2453,7 @@ func runDatagramWorkload(
 			}
 			now := time.Now()
 			sendNs := now.Sub(tStart).Nanoseconds()
-			encodeDatagram(sendBuf, seed, seq, sendNs)
+			encodeDatagram(sendBuf, magic, seed, seq, sendNs)
 			mu.Lock()
 			sentAt[seq] = now
 			sentAtNS[seq] = sendNs
@@ -1800,6 +2515,22 @@ sendLoopDone:
 		drainTimer.Stop()
 	}
 
+	// For a finite background page (-bg-dl -bytes N), wait for the page to finish
+	// before cutting off the window so page completion and verification are exact.
+	var bgWaitCh chan struct{}
+	if bgFinite && sendErr == nil && drainErr == nil {
+		bgWaitCh = make(chan struct{})
+		go func() {
+			bgWG.Wait()
+			close(bgWaitCh)
+		}()
+		select {
+		case <-bgWaitCh:
+		case <-ctx.Done():
+			drainErr = failAt("timeout", ctx.Err())
+		}
+	}
+
 	// Freeze samples and snapshot the exact end boundary BEFORE closing flow/bgConn
 	// so late queued datagrams and post-cutoff background bytes are excluded.
 	mu.Lock()
@@ -1823,6 +2554,9 @@ sendLoopDone:
 	_ = flow.Close()
 	<-rxDone
 	stopBg()
+	if bgWaitCh != nil {
+		<-bgWaitCh
+	}
 
 	mu.Lock()
 	finalRxErr := rxErr
@@ -1839,6 +2573,8 @@ sendLoopDone:
 		res.DgramLossPct = float64Ptr(roundFloat(lossPct, 3))
 	}
 	res.DgramP95Ms = percentileMs(finalRTTs, 0.95)
+	res.DgramP99Ms = percentileMs(finalRTTs, 0.99)
+	res.DgramP999Ms = percentileMs(finalRTTs, 0.999)
 	res.TTFBMs = roundFloat(durationMs(finalTTFB), 3)
 	res.TransferMs = roundFloat(durationMs(dur), 3)
 	res.DurationS = roundFloat(dur.Seconds(), 6)
@@ -1846,13 +2582,40 @@ sendLoopDone:
 	if cfg.BgDL {
 		bgDelta := max(bgBytesEnd-bgBytesStart, 0)
 		res.BgAppBytes = int64Ptr(bgDelta)
+
+		bgMu.Lock()
+		gotBGTTFB := bgTTFBSet
+		measuredBGTTFB := bgTTFB
+		gotBGDur := bgDurSet
+		measuredBGDur := bgDur
+		openedAt := bgOpenAt
+		bgMu.Unlock()
+
+		var bgTransfer time.Duration
+		switch {
+		case gotBGDur:
+			bgTransfer = measuredBGDur
+		case bgDelayedOrFinite && !openedAt.IsZero():
+			bgTransfer = max(tEnd.Sub(openedAt), 0)
+		default:
+			bgTransfer = dur
+		}
+
+		if gotBGTTFB {
+			res.BgTTFBMs = float64Ptr(roundFloat(durationMs(measuredBGTTFB), 3))
+		}
+		res.BgTransferMs = float64Ptr(roundFloat(durationMs(bgTransfer), 3))
+
 		bgMbps := 0.0
-		if res.DurationS > 0 && bgDelta > 0 {
-			bgMbps = roundFloat(float64(bgDelta)*8.0/(res.DurationS*1e6), 4)
+		if bgTransfer > 0 && bgDelta > 0 {
+			bgSec := roundFloat(bgTransfer.Seconds(), 6)
+			if bgSec > 0 {
+				bgMbps = roundFloat(float64(bgDelta)*8.0/(bgSec*1e6), 4)
+			}
 		}
 		res.BgGoodputMbps = float64Ptr(bgMbps)
-		// With -bg-dl, app_bytes and goodput_mbps strictly reflect the background
-		// stream (dgram_echo_bytes is reported separately and never mixed in).
+		// With -bg-dl, app_bytes tracks verified background stream bytes strictly
+		// (dgram_echo_bytes is reported separately and never mixed in).
 		res.AppBytes = bgDelta
 	} else {
 		// Pure datagram mode tracks verified echoed bytes.
@@ -1880,10 +2643,10 @@ sendLoopDone:
 
 	bgOK := true
 	if cfg.BgDL {
-		bgErrMu.Lock()
+		bgMu.Lock()
 		berr := bgErr
 		bgOK = bgVerify
-		bgErrMu.Unlock()
+		bgMu.Unlock()
 		if berr != nil {
 			return berr
 		}
@@ -1894,9 +2657,14 @@ sendLoopDone:
 			return failAt("transfer", errors.New("background download delivered 0 bytes during datagram window"))
 		}
 	}
-	if finalSent > 0 && finalRecv == 0 && cfg.UpLossPct < 100 && cfg.DownLossPct < 100 {
+	// When -dgram-class=quic exceeds 1200 B, v313's relay/streams.go:tooLong()
+	// intentionally drops oversized QUIC datagrams locally (SendDatagram returns
+	// nil with 0 echoed), which is an expected drop observation rather than a
+	// broken datagram transport.
+	quicTooLongExpected := cfg.DgramClass == "quic" && cfg.DgramBytes > 1200
+	if finalSent > 0 && finalRecv == 0 && cfg.UpLossPct < 100 && cfg.DownLossPct < 100 && !quicTooLongExpected {
 		return failAt("datagram", fmt.Errorf("0/%d echoed datagrams received", finalSent))
 	}
-	res.BytesVerified = finalCorrupt == nil && bgOK && (finalRecv > 0 || (cfg.UpLossPct >= 100 || cfg.DownLossPct >= 100))
+	res.BytesVerified = finalCorrupt == nil && bgOK && (finalRecv > 0 || cfg.UpLossPct >= 100 || cfg.DownLossPct >= 100 || quicTooLongExpected)
 	return nil
 }

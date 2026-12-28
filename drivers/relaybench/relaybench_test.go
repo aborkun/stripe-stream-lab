@@ -23,17 +23,21 @@ import (
 var osStat = os.Stat
 
 var requiredV2Keys = []string{
-	// Section A: Comparison conditions.
+	// Section A: Comparison conditions (v2.2, 56 fields).
 	"schema_version", "layer", "backend", "workload", "direction", "transport",
 	"max_wire", "paths_requested", "path_mode", "streams_requested", "no_tail_repair",
+	"client_fec", "server_fec", "fec_harq",
+	"client_reorder", "server_reorder", "client_cc", "server_cc",
 	"rate_mode", "loss_order", "up_rate_mbps", "down_rate_mbps",
 	"up_delay_ms", "down_delay_ms", "up_jitter_ms", "down_jitter_ms",
 	"up_loss_pct", "down_loss_pct", "up_loss_corr", "down_loss_corr",
-	"queue_depth_ms", "burst_bytes", "path_skew", "schedule",
+	"queue_depth_ms", "burst_bytes", "up_mtu", "down_mtu",
+	"path_skew", "route_skew", "schedule", "schedule_clock_anchor",
 	"target_bytes", "duration_target_s",
-	"bg_dl", "short_bytes", "short_interval_ms",
-	"bursts", "burst_pause_ms",
-	"dgram_bytes", "dgram_count", "dgram_interval_ms",
+	"bg_dl", "bg_target_bytes", "short_bytes", "short_interval_ms",
+	"bursts", "burst_pause_ms", "lead_bytes", "lead_gap_ms",
+	"dgram_bytes", "dgram_count", "dgram_interval_ms", "dgram_class", "dgram_lead_ms",
+	"handshake_runs",
 	"gomaxprocs", "profile_enabled",
 
 	// Section B: Identity, provenance, and status.
@@ -43,21 +47,28 @@ var requiredV2Keys = []string{
 	"status", "fail_stage", "error", "streams_available", "datagrams_available",
 	"paths_active", "path_stats", "emulator_stats", "route_stats",
 
-	// Section C: Observations.
+	// Section C: Core & supplementary runtime observations.
 	"app_bytes", "bytes_verified", "handshake_ms", "ttfb_ms", "transfer_ms",
 	"duration_s", "goodput_mbps",
 	"link_up_pkts", "link_up_bytes", "link_down_pkts", "link_down_bytes",
 	"wire_overhead_ipv4",
 	"loss_drop_up", "loss_drop_down", "queue_drop_up", "queue_drop_down",
+	"mtu_drop_up", "mtu_drop_down",
 	"sock_drop_up", "sock_drop_down",
 	"user_cpu_ms_per_mib", "sys_cpu_ms_per_mib", "cpu_scope",
 	"effective_max_wire", "client_min_rtt_ms",
+	"gomaxprocs_after_start", "gomaxprocs_drifted", "client_so_rcvbuf_bytes",
+	"pq_secured", "fec_delivered", "fec_recovered",
 
 	// Section D: Optional workload metrics (must be null when unused).
+	"dl_app_bytes", "ul_app_bytes", "dl_goodput_mbps", "ul_goodput_mbps",
 	"short_scheduled", "short_started", "short_total", "short_ok",
 	"short_skipped", "short_failed", "short_p50_ms", "short_p99_ms",
-	"dgram_sent", "dgram_recv", "dgram_loss_pct", "dgram_p95_ms",
-	"dgram_echo_bytes", "bg_app_bytes", "bg_goodput_mbps",
+	"page_body_ms",
+	"dgram_sent", "dgram_recv", "dgram_loss_pct",
+	"dgram_p95_ms", "dgram_p99_ms", "dgram_p999_ms",
+	"dgram_echo_bytes", "bg_app_bytes", "bg_goodput_mbps", "bg_ttfb_ms", "bg_transfer_ms",
+	"hs_p50_ms", "hs_p95_ms", "hs_max_ms", "hs_ok", "pq_secured_ok",
 }
 
 func parseSingleJSONLine(t *testing.T, raw string) (Result, map[string]any) {
@@ -119,7 +130,15 @@ func TestPatternVerifierDetectsCorruption(t *testing.T) {
 		t.Fatalf("got ok=%v badOff=%d, want ok=false badOff=5003", vBad.OK(), vBad.BadOffset())
 	}
 
-	// Datagram round-trip + payload corruption check.
+	// Verify QUIC Fixed Bit (0x40) separation between non-quic and quic magics.
+	if (dgramMagicNonQUIC>>24)&0x40 != 0 {
+		t.Fatalf("dgramMagicNonQUIC byte 0 (0x%02x) must have QUIC bit 6 (0x40) clear", dgramMagicNonQUIC>>24)
+	}
+	if (dgramMagicQUIC>>24)&0x40 == 0 {
+		t.Fatalf("dgramMagicQUIC byte 0 (0x%02x) must have QUIC bit 6 (0x40) set", dgramMagicQUIC>>24)
+	}
+
+	// Datagram round-trip + payload corruption + cross-class magic rejection check.
 	const wantNs int64 = 999999
 	lookup := func(seq uint64) (int64, bool) {
 		if seq == 42 {
@@ -128,13 +147,19 @@ func TestPatternVerifierDetectsCorruption(t *testing.T) {
 		return 0, false
 	}
 	pkt := make([]byte, 256)
-	encodeDatagram(pkt, seed, 42, wantNs)
-	seq, ns, ok := verifyDatagram(pkt, 256, seed, lookup)
+	encodeDatagram(pkt, dgramMagicNonQUIC, seed, 42, wantNs)
+	if pkt[0]&0x40 != 0 {
+		t.Fatalf("non-quic encoded byte 0 = 0x%02x has bit 6 set", pkt[0])
+	}
+	seq, ns, ok := verifyDatagram(pkt, dgramMagicNonQUIC, 256, seed, lookup)
 	if !ok || seq != 42 || ns != wantNs {
-		t.Fatalf("clean datagram failed: ok=%v seq=%d ns=%d", ok, seq, ns)
+		t.Fatalf("clean non-quic datagram failed: ok=%v seq=%d ns=%d", ok, seq, ns)
+	}
+	if _, _, ok := verifyDatagram(pkt, dgramMagicQUIC, 256, seed, lookup); ok {
+		t.Fatal("verifyDatagram accepted non-quic magic under quic class")
 	}
 	pkt[100] ^= 0x80
-	if _, _, ok := verifyDatagram(pkt, 256, seed, lookup); ok {
+	if _, _, ok := verifyDatagram(pkt, dgramMagicNonQUIC, 256, seed, lookup); ok {
 		t.Fatal("verifyDatagram missed payload corruption")
 	}
 }
@@ -152,9 +177,9 @@ func TestDatagramDetectsTimestampFlip(t *testing.T) {
 	}
 
 	orig := make([]byte, 128)
-	encodeDatagram(orig, seed, seq, sendNs)
+	encodeDatagram(orig, dgramMagicNonQUIC, seed, seq, sendNs)
 
-	if gotSeq, gotNs, ok := verifyDatagram(orig, len(orig), seed, lookup); !ok || gotSeq != seq || gotNs != sendNs {
+	if gotSeq, gotNs, ok := verifyDatagram(orig, dgramMagicNonQUIC, len(orig), seed, lookup); !ok || gotSeq != seq || gotNs != sendNs {
 		t.Fatalf("expected clean datagram to pass: ok=%v seq=%d ns=%d", ok, gotSeq, gotNs)
 	}
 
@@ -163,17 +188,17 @@ func TestDatagramDetectsTimestampFlip(t *testing.T) {
 		for bit := range 8 {
 			corrupted := append([]byte(nil), orig...)
 			corrupted[byteIdx] ^= byte(1 << bit)
-			if _, _, ok := verifyDatagram(corrupted, len(corrupted), seed, lookup); ok {
+			if _, _, ok := verifyDatagram(corrupted, dgramMagicNonQUIC, len(corrupted), seed, lookup); ok {
 				t.Fatalf("verifyDatagram accepted timestamp bit flip at byte %d bit %d", byteIdx, bit)
 			}
 		}
 	}
 
 	// Missing lookup callback or unknown sequence number must also be rejected.
-	if _, _, ok := verifyDatagram(orig, len(orig), seed, nil); ok {
+	if _, _, ok := verifyDatagram(orig, dgramMagicNonQUIC, len(orig), seed, nil); ok {
 		t.Fatal("verifyDatagram accepted nil lookupSendNs")
 	}
-	if _, _, ok := verifyDatagram(orig, len(orig), seed, func(uint64) (int64, bool) { return 0, false }); ok {
+	if _, _, ok := verifyDatagram(orig, dgramMagicNonQUIC, len(orig), seed, func(uint64) (int64, bool) { return 0, false }); ok {
 		t.Fatal("verifyDatagram accepted unknown seq")
 	}
 }
@@ -207,20 +232,32 @@ func TestEffectiveConfigEchoDistinguishesCases(t *testing.T) {
 		t.Fatalf("dgram dimensions not echoed accurately: r1=(%d,%d) r2=(%d,%d)",
 			r1.DgramCount, r1.DgramBytes, r2.DgramCount, r2.DgramBytes)
 	}
-
-	// Case 2: toggling bg_dl must flip bg_dl in Result.
-	c3 := c1
-	c3.BgDL = true
-	r3 := newBaseResult(c3)
-	if r1.BgDL || !r3.BgDL {
-		t.Fatalf("expected bg_dl false vs true, got %v vs %v", r1.BgDL, r3.BgDL)
+	if r1.DgramClass != "non-quic" {
+		t.Fatalf("expected default dgram_class=non-quic, got %q", r1.DgramClass)
 	}
 
-	// Case 3: link/relay/workload parameters must all be echoed accurately.
+	// Case 2: toggling bg_dl, dgram_class, dgram_lead, bg_target_bytes must echo accurately.
+	c3 := c1
+	c3.BgDL = true
+	c3.DgramClass = "quic"
+	c3.DgramLead = 400 * time.Millisecond
+	c3.Bytes = 307200
+	if _, _, err := c3.normalizeAndValidate(); err != nil {
+		t.Fatalf("normalize c3: %v", err)
+	}
+	r3 := newBaseResult(c3)
+	if r1.BgDL || !r3.BgDL || r3.DgramClass != "quic" || r3.DgramLeadMs != 400 || r3.BgTargetBytes != 307200 {
+		t.Fatalf("datagram extended echo mismatch: r3=(bg=%v class=%q lead=%.1f bgTarget=%d)",
+			r3.BgDL, r3.DgramClass, r3.DgramLeadMs, r3.BgTargetBytes)
+	}
+
+	// Case 3: link/relay/workload parameters (including split client/server FEC/CC/Reorder) echo accurately.
 	c4 := DefaultConfig()
 	c4.Workload = "repeat_burst"
 	c4.Bursts = 4
 	c4.BurstPause = 600 * time.Millisecond
+	c4.LeadBytes = 60
+	c4.LeadGap = 4 * time.Millisecond
 	c4.QueueDepthMs = 120
 	c4.RateMode = "policer"
 	c4.BurstBytes = 32768
@@ -229,20 +266,44 @@ func TestEffectiveConfigEchoDistinguishesCases(t *testing.T) {
 	c4.UpLossCorr = 0.25
 	c4.DownLossCorr = 0.4
 	c4.PathSkew = "0,15"
+	c4.RouteSkew = "fixed"
+	c4.UpMTU = 1380
+	c4.DownMTU = 1320
 	c4.Schedule = "2s:down-loss=0.1"
 	c4.NoTailRepair = true
+	c4.FEC = true
+	c4.ServerFEC = boolPtr(false)
+	c4.FECHARQ = false
+	c4.ClientReorder = boolPtr(true)
+	c4.ServerCC = boolPtr(true)
 	if _, _, err := c4.normalizeAndValidate(); err != nil {
 		t.Fatalf("normalize c4: %v", err)
 	}
 	r4 := newBaseResult(c4)
-	if r4.Bursts != 4 || r4.BurstPauseMs != 600 || r4.QueueDepthMs != 120 || r4.BurstBytes != 32768 ||
+	if r4.Bursts != 4 || r4.BurstPauseMs != 600 || r4.LeadBytes != 60 || r4.LeadGapMs != 4 ||
+		r4.QueueDepthMs != 120 || r4.BurstBytes != 32768 ||
 		r4.UpJitterMs != 2.5 || r4.DownJitterMs != 3.5 || r4.UpLossCorr != 0.25 || r4.DownLossCorr != 0.4 ||
-		r4.PathSkew != "0,15" || r4.Schedule != "2s:down-loss=0.1" || !r4.NoTailRepair {
+		r4.PathSkew != "0,15" || r4.RouteSkew != "fixed" || r4.UpMTU != 1380 || r4.DownMTU != 1320 ||
+		r4.Schedule != "2s:down-loss=0.1" || !r4.NoTailRepair ||
+		!r4.ClientFEC || r4.ServerFEC || r4.FECHARQ ||
+		!r4.ClientReorder || r4.ServerReorder || r4.ClientCC || !r4.ServerCC {
 		t.Fatalf("effective config echo mismatch: %+v", r4)
 	}
 	// Non-applicable workload knobs remain zero on repeat_burst.
-	if r4.BgDL || r4.ShortBytes != 0 || r4.ShortIntervalMs != 0 || r4.DgramBytes != 0 || r4.DgramCount != 0 || r4.DgramIntervalMs != 0 {
+	if r4.BgDL || r4.BgTargetBytes != 0 || r4.ShortBytes != 0 || r4.ShortIntervalMs != 0 ||
+		r4.DgramBytes != 0 || r4.DgramCount != 0 || r4.DgramIntervalMs != 0 || r4.DgramClass != "" ||
+		r4.DgramLeadMs != 0 || r4.HandshakeRuns != 0 {
 		t.Fatalf("unexpected non-zero unrelated workload fields on repeat_burst: %+v", r4)
+	}
+	// When both client and server FEC are false, effective fec_harq normalizes to false.
+	c5 := DefaultConfig()
+	if _, _, err := c5.normalizeAndValidate(); err != nil {
+		t.Fatalf("normalize c5: %v", err)
+	}
+	r5 := newBaseResult(c5)
+	if r5.ClientFEC || r5.ServerFEC || r5.FECHARQ {
+		t.Fatalf("expected fec_harq normalized false when FEC off, got client=%v server=%v harq=%v",
+			r5.ClientFEC, r5.ServerFEC, r5.FECHARQ)
 	}
 }
 
@@ -305,6 +366,17 @@ func TestSmallDLByteVerifiedAndSchemaV2(t *testing.T) {
 	if res.CPUScope != "single_proc_with_netem" {
 		t.Fatalf("unexpected cpu_scope %q", res.CPUScope)
 	}
+	if res.GOMAXPROCSAfterStart == nil || *res.GOMAXPROCSAfterStart <= 0 {
+		t.Fatalf("expected non-nil gomaxprocs_after_start, got %v", res.GOMAXPROCSAfterStart)
+	}
+	if res.PQSecured == nil || res.FECDelivered == nil || res.FECRecovered == nil {
+		t.Fatalf("expected non-nil pq_secured/fec_delivered/fec_recovered after handshake")
+	}
+	if runtime.GOOS == "linux" {
+		if res.ClientSORcvBufBytes == nil || *res.ClientSORcvBufBytes <= 0 {
+			t.Fatalf("expected positive client_so_rcvbuf_bytes on linux, got %v", res.ClientSORcvBufBytes)
+		}
+	}
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		if res.UserCPUMsPerMiB == nil || res.SysCPUMsPerMiB == nil {
 			t.Fatalf("expected non-nil CPU metrics on %s, got user=%v sys=%v", runtime.GOOS, res.UserCPUMsPerMiB, res.SysCPUMsPerMiB)
@@ -313,10 +385,14 @@ func TestSmallDLByteVerifiedAndSchemaV2(t *testing.T) {
 
 	// Optional workload metrics MUST serialize as JSON null when unused.
 	for _, optKey := range []string{
+		"dl_app_bytes", "ul_app_bytes", "dl_goodput_mbps", "ul_goodput_mbps",
 		"short_scheduled", "short_started", "short_total", "short_ok",
 		"short_skipped", "short_failed", "short_p50_ms", "short_p99_ms",
-		"dgram_sent", "dgram_recv", "dgram_loss_pct", "dgram_p95_ms",
-		"dgram_echo_bytes", "bg_app_bytes", "bg_goodput_mbps",
+		"page_body_ms",
+		"dgram_sent", "dgram_recv", "dgram_loss_pct",
+		"dgram_p95_ms", "dgram_p99_ms", "dgram_p999_ms",
+		"dgram_echo_bytes", "bg_app_bytes", "bg_goodput_mbps", "bg_ttfb_ms", "bg_transfer_ms",
+		"hs_p50_ms", "hs_p95_ms", "hs_max_ms", "hs_ok", "pq_secured_ok",
 	} {
 		if m[optKey] != nil {
 			t.Errorf("optional field %q = %v, want JSON null", optKey, m[optKey])
@@ -370,6 +446,25 @@ func TestStreamsFalseNegativeControl(t *testing.T) {
 		if res.Status != "error" || res.FailStage != "capability" || res.DatagramsAvailable {
 			t.Fatalf("want capability refusal, got status=%q stage=%q dgramAvail=%v err=%q",
 				res.Status, res.FailStage, res.DatagramsAvailable, res.Error)
+		}
+	})
+
+	t.Run("handshake_workload_refused", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"-workload", "handshake",
+			"-handshake-runs", "2",
+			"-streams=false",
+			"-seed", "79",
+			"-json",
+		}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for handshake with -streams=false, got 0")
+		}
+		res, _ := parseSingleJSONLine(t, stdout.String())
+		if res.Status != "error" || res.FailStage != "capability" || res.StreamsAvailable {
+			t.Fatalf("want capability refusal, got status=%q stage=%q streamsAvail=%v err=%q",
+				res.Status, res.FailStage, res.StreamsAvailable, res.Error)
 		}
 	})
 }
@@ -429,6 +524,82 @@ func TestBulkDLAndBulkUL(t *testing.T) {
 	})
 }
 
+func TestBidiBulkAndOptionalShort(t *testing.T) {
+	t.Run("pure_bidi_bulk", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"-workload", "bidi_bulk",
+			"-seed", "151",
+			"-duration", "600ms",
+			"-down-rate-mbps", "80",
+			"-up-rate-mbps", "80",
+			"-up-delay-ms", "5",
+			"-down-delay-ms", "5",
+			"-json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("bidi_bulk failed exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		res, m := parseSingleJSONLine(t, stdout.String())
+		if res.Status != "ok" || !res.BytesVerified || res.Direction != "bidir" {
+			t.Fatalf("bidi_bulk bad status: status=%q verified=%v dir=%q err=%q",
+				res.Status, res.BytesVerified, res.Direction, res.Error)
+		}
+		if res.DLAppBytes == nil || *res.DLAppBytes <= 0 || res.ULAppBytes == nil || *res.ULAppBytes <= 0 {
+			t.Fatalf("expected positive dl/ul app bytes, got dl=%v ul=%v", res.DLAppBytes, res.ULAppBytes)
+		}
+		if res.DLGoodputMbps == nil || *res.DLGoodputMbps <= 0 || res.ULGoodputMbps == nil || *res.ULGoodputMbps <= 0 {
+			t.Fatalf("expected positive dl/ul goodput, got dl=%v ul=%v", res.DLGoodputMbps, res.ULGoodputMbps)
+		}
+		if res.AppBytes != *res.DLAppBytes+*res.ULAppBytes {
+			t.Fatalf("app_bytes=%d != dl(%d)+ul(%d)", res.AppBytes, *res.DLAppBytes, *res.ULAppBytes)
+		}
+		if res.ShortBytes != 0 || res.ShortIntervalMs != 0 {
+			t.Fatalf("expected zero short config on pure bidi_bulk, got bytes=%d interval=%.3f", res.ShortBytes, res.ShortIntervalMs)
+		}
+		for _, k := range []string{"short_scheduled", "short_started", "short_ok", "short_p50_ms", "short_p99_ms"} {
+			if m[k] != nil {
+				t.Errorf("field %q should be null on pure bidi_bulk, got %v", k, m[k])
+			}
+		}
+	})
+
+	t.Run("bidi_bulk_with_short", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"-workload", "bidi_bulk",
+			"-seed", "152",
+			"-duration", "700ms",
+			"-down-rate-mbps", "80",
+			"-up-rate-mbps", "80",
+			"-up-delay-ms", "5",
+			"-down-delay-ms", "5",
+			"-short-bytes", "8192",
+			"-short-interval", "200ms",
+			"-json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("bidi_bulk+short failed exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		res, _ := parseSingleJSONLine(t, stdout.String())
+		if res.Status != "ok" || !res.BytesVerified {
+			t.Fatalf("bidi_bulk+short bad result: status=%q stage=%q err=%q", res.Status, res.FailStage, res.Error)
+		}
+		if res.ShortBytes != 8192 || res.ShortIntervalMs != 200 {
+			t.Fatalf("short config echo mismatch: bytes=%d interval=%.3f", res.ShortBytes, res.ShortIntervalMs)
+		}
+		if res.ShortOK == nil || *res.ShortOK < 1 || res.ShortFailed == nil || *res.ShortFailed != 0 {
+			t.Fatalf("expected >=1 short_ok and 0 short_failed, got ok=%v fail=%v", res.ShortOK, res.ShortFailed)
+		}
+		if res.ShortP50Ms == nil || res.ShortP99Ms == nil {
+			t.Fatalf("expected non-nil short percentiles in bidi_bulk+short")
+		}
+		if res.DLAppBytes == nil || *res.DLAppBytes <= 0 || res.ULAppBytes == nil || *res.ULAppBytes <= 0 {
+			t.Fatalf("expected positive dl/ul bytes in bidi_bulk+short")
+		}
+	})
+}
+
 func TestBulkPlusShort(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := runCLI([]string{
@@ -474,11 +645,15 @@ func TestBulkPlusShort(t *testing.T) {
 		t.Fatalf("invalid short percentiles: p50=%v p99=%v", res.ShortP50Ms, res.ShortP99Ms)
 	}
 	for _, k := range []string{
-		"dgram_sent", "dgram_recv", "dgram_loss_pct", "dgram_p95_ms",
-		"dgram_echo_bytes", "bg_app_bytes", "bg_goodput_mbps",
+		"dl_app_bytes", "ul_app_bytes", "dl_goodput_mbps", "ul_goodput_mbps",
+		"page_body_ms",
+		"dgram_sent", "dgram_recv", "dgram_loss_pct",
+		"dgram_p95_ms", "dgram_p99_ms", "dgram_p999_ms",
+		"dgram_echo_bytes", "bg_app_bytes", "bg_goodput_mbps", "bg_ttfb_ms", "bg_transfer_ms",
+		"hs_p50_ms", "hs_p95_ms", "hs_max_ms", "hs_ok", "pq_secured_ok",
 	} {
 		if m[k] != nil {
-			t.Errorf("datagram/bg field %q should be null in bulk_plus_short, got %v", k, m[k])
+			t.Errorf("unused field %q should be null in bulk_plus_short, got %v", k, m[k])
 		}
 	}
 }
@@ -529,28 +704,90 @@ func TestBulkPlusShortPropagatesShortFailure(t *testing.T) {
 	}
 }
 
-func TestRepeatBurst(t *testing.T) {
-	cfg := DefaultConfig()
-	cfg.Workload = "repeat_burst"
-	cfg.Seed = 301
-	cfg.Bytes = 128 << 10
-	cfg.Bursts = 3
-	cfg.BurstPause = 150 * time.Millisecond
-	cfg.UpDelayMs = 5
-	cfg.DownDelayMs = 5
+func TestRepeatBurstAndSmallThenPage(t *testing.T) {
+	t.Run("classic_repeat_burst", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Workload = "repeat_burst"
+		cfg.Seed = 301
+		cfg.Bytes = 128 << 10
+		cfg.Bursts = 3
+		cfg.BurstPause = 150 * time.Millisecond
+		cfg.UpDelayMs = 5
+		cfg.DownDelayMs = 5
 
-	res := Run(context.Background(), cfg)
-	wantBytes := int64(3 * (128 << 10))
-	if res.Status != "ok" || !res.BytesVerified || res.AppBytes != wantBytes || res.TargetBytes != wantBytes {
-		t.Fatalf("repeat_burst failed: status=%q stage=%q err=%q bytes=%d target=%d verified=%v",
-			res.Status, res.FailStage, res.Error, res.AppBytes, res.TargetBytes, res.BytesVerified)
-	}
-	if res.Bursts != 3 || res.BurstPauseMs != 150 {
-		t.Fatalf("burst config echo mismatch: bursts=%d pause=%.3f", res.Bursts, res.BurstPauseMs)
-	}
-	if res.ShortTotal != nil || res.ShortScheduled != nil || res.DgramSent != nil || res.DgramEchoBytes != nil || res.BgAppBytes != nil {
-		t.Fatalf("unused optional fields must remain nil in repeat_burst")
-	}
+		res := Run(context.Background(), cfg)
+		wantBytes := int64(3 * (128 << 10))
+		if res.Status != "ok" || !res.BytesVerified || res.AppBytes != wantBytes || res.TargetBytes != wantBytes {
+			t.Fatalf("repeat_burst failed: status=%q stage=%q err=%q bytes=%d target=%d verified=%v",
+				res.Status, res.FailStage, res.Error, res.AppBytes, res.TargetBytes, res.BytesVerified)
+		}
+		if res.Bursts != 3 || res.BurstPauseMs != 150 || res.LeadBytes != 0 || res.LeadGapMs != 0 {
+			t.Fatalf("burst config echo mismatch: bursts=%d pause=%.3f lead=%d gap=%.3f",
+				res.Bursts, res.BurstPauseMs, res.LeadBytes, res.LeadGapMs)
+		}
+		if res.PageBodyMs != nil || res.ShortTotal != nil || res.ShortScheduled != nil || res.DgramSent != nil || res.DgramEchoBytes != nil || res.BgAppBytes != nil {
+			t.Fatalf("unused optional fields must remain nil in classic repeat_burst")
+		}
+	})
+
+	t.Run("small_then_page_defaults", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"-workload", "small_then_page",
+			"-seed", "302",
+			"-bursts", "3",
+			"-burst-pause", "150ms",
+			"-up-delay-ms", "15",
+			"-down-delay-ms", "15",
+			"-up-rate-mbps", "100",
+			"-down-rate-mbps", "100",
+			"-json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("small_then_page failed exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		res, _ := parseSingleJSONLine(t, stdout.String())
+		wantBytes := int64(3 * (defaultSmallThenPageBytes + defaultLeadBytes))
+		if res.Status != "ok" || !res.BytesVerified || res.AppBytes != wantBytes || res.TargetBytes != wantBytes {
+			t.Fatalf("small_then_page bad result: status=%q stage=%q err=%q bytes=%d target=%d verified=%v",
+				res.Status, res.FailStage, res.Error, res.AppBytes, res.TargetBytes, res.BytesVerified)
+		}
+		if res.LeadBytes != defaultLeadBytes || res.LeadGapMs != 4 {
+			t.Fatalf("small_then_page lead config echo mismatch: lead=%d gap=%.3f", res.LeadBytes, res.LeadGapMs)
+		}
+		if res.PageBodyMs == nil || *res.PageBodyMs < 0 {
+			t.Fatalf("expected non-nil page_body_ms >= 0, got %v", res.PageBodyMs)
+		}
+	})
+
+	t.Run("repeat_burst_with_lead", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"-workload", "repeat_burst",
+			"-seed", "303",
+			"-bytes", "65536",
+			"-bursts", "2",
+			"-burst-pause", "100ms",
+			"-lead-bytes", "60",
+			"-lead-gap", "4ms",
+			"-up-delay-ms", "10",
+			"-down-delay-ms", "10",
+			"-json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("repeat_burst+lead failed exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		res, _ := parseSingleJSONLine(t, stdout.String())
+		wantBytes := int64(2 * (65536 + 60))
+		if res.Status != "ok" || !res.BytesVerified || res.AppBytes != wantBytes {
+			t.Fatalf("repeat_burst+lead bad result: status=%q bytes=%d want=%d err=%q",
+				res.Status, res.AppBytes, wantBytes, res.Error)
+		}
+		if res.LeadBytes != 60 || res.LeadGapMs != 4 || res.PageBodyMs == nil {
+			t.Fatalf("repeat_burst+lead missing page_body_ms/lead echo: lead=%d gap=%.3f body=%v",
+				res.LeadBytes, res.LeadGapMs, res.PageBodyMs)
+		}
+	})
 }
 
 func TestDatagramAndDatagramWithBgDL(t *testing.T) {
@@ -574,9 +811,9 @@ func TestDatagramAndDatagramWithBgDL(t *testing.T) {
 			t.Fatalf("datagram bad result: status=%q dgramAvail=%v verified=%v err=%q",
 				res.Status, res.DatagramsAvailable, res.BytesVerified, res.Error)
 		}
-		if res.BgDL || res.DgramCount != 15 || res.DgramBytes != 256 || res.DgramIntervalMs != 15 {
-			t.Fatalf("datagram config echo mismatch: bg=%v cnt=%d bytes=%d interval=%.3f",
-				res.BgDL, res.DgramCount, res.DgramBytes, res.DgramIntervalMs)
+		if res.BgDL || res.DgramCount != 15 || res.DgramBytes != 256 || res.DgramIntervalMs != 15 || res.DgramClass != "non-quic" {
+			t.Fatalf("datagram config echo mismatch: bg=%v cnt=%d bytes=%d interval=%.3f class=%q",
+				res.BgDL, res.DgramCount, res.DgramBytes, res.DgramIntervalMs, res.DgramClass)
 		}
 		if res.DgramSent == nil || *res.DgramSent != 15 || res.DgramRecv == nil || *res.DgramRecv != 15 {
 			t.Fatalf("expected 15/15 datagrams, got sent=%v recv=%v", res.DgramSent, res.DgramRecv)
@@ -588,13 +825,18 @@ func TestDatagramAndDatagramWithBgDL(t *testing.T) {
 		if res.DgramLossPct == nil || *res.DgramLossPct != 0 {
 			t.Fatalf("expected 0%% loss on clean link, got %v", res.DgramLossPct)
 		}
-		if res.DgramP95Ms == nil || *res.DgramP95Ms < 8.0 {
-			t.Fatalf("expected dgram_p95_ms >= 8ms with 10ms RTT, got %v", res.DgramP95Ms)
+		if res.DgramP95Ms == nil || *res.DgramP95Ms < 8.0 || res.DgramP99Ms == nil || res.DgramP999Ms == nil {
+			t.Fatalf("expected valid dgram percentiles with 10ms RTT, got p95=%v p99=%v p999=%v",
+				res.DgramP95Ms, res.DgramP99Ms, res.DgramP999Ms)
+		}
+		if *res.DgramP99Ms < *res.DgramP95Ms || *res.DgramP999Ms < *res.DgramP99Ms {
+			t.Fatalf("non-monotonic dgram percentiles: p95=%.3f p99=%.3f p999=%.3f",
+				*res.DgramP95Ms, *res.DgramP99Ms, *res.DgramP999Ms)
 		}
 		for _, k := range []string{
 			"short_scheduled", "short_started", "short_total", "short_ok",
 			"short_skipped", "short_failed", "short_p50_ms", "short_p99_ms",
-			"bg_app_bytes", "bg_goodput_mbps",
+			"bg_app_bytes", "bg_goodput_mbps", "bg_ttfb_ms", "bg_transfer_ms",
 		} {
 			if m[k] != nil {
 				t.Errorf("field %q should be null in standalone datagram, got %v", k, m[k])
@@ -635,13 +877,401 @@ func TestDatagramAndDatagramWithBgDL(t *testing.T) {
 		if res.BgGoodputMbps == nil || *res.BgGoodputMbps <= 0 {
 			t.Fatalf("expected bg_goodput_mbps > 0, got %v", res.BgGoodputMbps)
 		}
-		// With -bg-dl, app_bytes and goodput_mbps MUST track background stream strictly (not bg + echo).
+		if res.BgTTFBMs == nil || res.BgTransferMs == nil || *res.BgTransferMs <= 0 {
+			t.Fatalf("expected non-nil bg_ttfb_ms and positive bg_transfer_ms, got ttfb=%v xfer=%v",
+				res.BgTTFBMs, res.BgTransferMs)
+		}
+		// With -bg-dl (legacy mode), app_bytes and goodput_mbps MUST track background stream strictly.
 		if res.AppBytes != *res.BgAppBytes {
 			t.Fatalf("expected app_bytes (%d) == bg_app_bytes (%d), not mixed with dgram_echo_bytes (%d)",
 				res.AppBytes, *res.BgAppBytes, *res.DgramEchoBytes)
 		}
 		if res.GoodputMbps != *res.BgGoodputMbps {
 			t.Fatalf("expected goodput_mbps (%.4f) == bg_goodput_mbps (%.4f)", res.GoodputMbps, *res.BgGoodputMbps)
+		}
+	})
+
+	t.Run("with_dgram_lead_and_finite_bg_page", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"-workload", "datagram",
+			"-bg-dl",
+			"-dgram-lead", "200ms",
+			"-dgram-count", "25",
+			"-dgram-bytes", "200",
+			"-dgram-interval", "20ms",
+			"-bytes", "102400",
+			"-up-rate-mbps", "100",
+			"-down-rate-mbps", "100",
+			"-up-delay-ms", "10",
+			"-down-delay-ms", "10",
+			"-seed", "403",
+			"-json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("datagram+lead+page failed exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+		}
+		res, _ := parseSingleJSONLine(t, stdout.String())
+		if res.Status != "ok" || !res.BytesVerified {
+			t.Fatalf("datagram+lead+page failed: status=%q stage=%q err=%q", res.Status, res.FailStage, res.Error)
+		}
+		if res.DgramLeadMs != 200 || res.BgTargetBytes != 102400 {
+			t.Fatalf("lead/page config echo mismatch: lead=%.1f bgTarget=%d", res.DgramLeadMs, res.BgTargetBytes)
+		}
+		if res.BgAppBytes == nil || *res.BgAppBytes != 102400 {
+			t.Fatalf("expected exact 102400 bg_app_bytes, got %v", res.BgAppBytes)
+		}
+		if res.BgTTFBMs == nil || res.BgTransferMs == nil || *res.BgTransferMs <= 0 {
+			t.Fatalf("expected positive bg_ttfb_ms/bg_transfer_ms, got ttfb=%v xfer=%v", res.BgTTFBMs, res.BgTransferMs)
+		}
+		if res.DgramP99Ms == nil || res.DgramP999Ms == nil {
+			t.Fatalf("expected non-nil dgram_p99_ms/dgram_p999_ms")
+		}
+	})
+}
+
+func TestDatagramClassNonQUICvsQUIC(t *testing.T) {
+	// Baseline: both non-quic and quic classes echo cleanly at 500B on v310/v312/v313.
+	for _, class := range []string{"non-quic", "quic"} {
+		t.Run("small_"+class, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runCLI([]string{
+				"-workload", "datagram",
+				"-dgram-class", class,
+				"-dgram-count", "6",
+				"-dgram-bytes", "500",
+				"-dgram-interval", "15ms",
+				"-up-delay-ms", "5",
+				"-down-delay-ms", "5",
+				"-seed", "409",
+				"-json",
+			}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("%s 500B failed exit=%d stdout=%s stderr=%s", class, code, stdout.String(), stderr.String())
+			}
+			res, _ := parseSingleJSONLine(t, stdout.String())
+			if res.Status != "ok" || !res.BytesVerified || res.DgramClass != class || res.DgramRecv == nil || *res.DgramRecv != 6 {
+				t.Fatalf("%s 500B bad result: status=%q class=%q recv=%v err=%q",
+					class, res.Status, res.DgramClass, res.DgramRecv, res.Error)
+			}
+		})
+	}
+
+	// Oversized boundary with max-wire=1280 and dgram-bytes=1240:
+	// - On v313 (CapDatagramPacket + tooLong): 1240 + 28 = 1268 > link.Whole (~1252).
+	//   non-quic (0x12, bit 6 clear) fragments via link.Encode and echoes 8/8 cleanly!
+	//   quic (0x52, bit 6 set) triggers relay/streams.go:tooLong() and drops 0/8!
+	// - On v310/v312 (stream datagrams, MaxDatagram = MaxPacket - 64 ~ 1188):
+	//   SendDatagram returns ErrDatagramTooLarge (fail_stage="datagram") for both.
+	t.Run("non_quic_1240_at_1280_wire", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"-workload", "datagram",
+			"-dgram-class", "non-quic",
+			"-max-wire", "1280",
+			"-dgram-count", "8",
+			"-dgram-bytes", "1240",
+			"-dgram-interval", "15ms",
+			"-up-delay-ms", "5",
+			"-down-delay-ms", "5",
+			"-seed", "410",
+			"-json",
+		}, &stdout, &stderr)
+		res, _ := parseSingleJSONLine(t, stdout.String())
+		if strings.Contains(res.UpstreamVersion, " 313") {
+			if code != 0 || res.Status != "ok" || !res.BytesVerified || res.DgramClass != "non-quic" {
+				t.Fatalf("v313 non-quic 1240B must succeed: exit=%d status=%q verified=%v err=%q",
+					code, res.Status, res.BytesVerified, res.Error)
+			}
+			if res.DgramRecv == nil || *res.DgramRecv != 8 {
+				t.Fatalf("v313 non-quic 1240B expected 8/8 echoed, got recv=%v loss=%v",
+					res.DgramRecv, res.DgramLossPct)
+			}
+		} else {
+			// Pre-v313 stream datagrams reject > MaxDatagram with fail_stage="datagram".
+			if code == 0 || res.Status != "error" || res.FailStage != "datagram" {
+				t.Fatalf("pre-v313 expected ErrDatagramTooLarge at datagram stage, got exit=%d status=%q stage=%q err=%q",
+					code, res.Status, res.FailStage, res.Error)
+			}
+		}
+	})
+
+	t.Run("quic_1240_at_1280_wire", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := runCLI([]string{
+			"-workload", "datagram",
+			"-dgram-class", "quic",
+			"-max-wire", "1280",
+			"-dgram-count", "8",
+			"-dgram-bytes", "1240",
+			"-dgram-interval", "15ms",
+			"-up-delay-ms", "5",
+			"-down-delay-ms", "5",
+			"-seed", "411",
+			"-json",
+		}, &stdout, &stderr)
+		res, _ := parseSingleJSONLine(t, stdout.String())
+		if strings.Contains(res.UpstreamVersion, " 313") {
+			if code != 0 || res.Status != "ok" || res.DgramClass != "quic" || res.DgramSent == nil || *res.DgramSent != 8 {
+				t.Fatalf("v313 quic 1240B unexpected result: exit=%d status=%q class=%q sent=%v recv=%v err=%q",
+					code, res.Status, res.DgramClass, res.DgramSent, res.DgramRecv, res.Error)
+			}
+			if res.DgramRecv == nil || *res.DgramRecv != 0 {
+				t.Fatalf("expected v313 tooLong() to drop 1240B quic datagrams at max-wire=1280, got recv=%d", *res.DgramRecv)
+			}
+			if res.DgramLossPct == nil || *res.DgramLossPct != 100 {
+				t.Fatalf("expected dgram_loss_pct=100 for tooLong() dropped quic datagrams, got %v", res.DgramLossPct)
+			}
+		} else {
+			if code == 0 || res.Status != "error" || res.FailStage != "datagram" {
+				t.Fatalf("pre-v313 expected ErrDatagramTooLarge at datagram stage, got exit=%d status=%q stage=%q err=%q",
+					code, res.Status, res.FailStage, res.Error)
+			}
+		}
+	})
+}
+
+func TestDatagramWithFEC(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"-workload", "datagram",
+		"-fec",
+		"-reorder",
+		"-seed", "420",
+		"-dgram-count", "25",
+		"-dgram-bytes", "400",
+		"-dgram-interval", "20ms",
+		"-up-delay-ms", "10",
+		"-down-delay-ms", "10",
+		"-up-loss-pct", "10",
+		"-down-loss-pct", "10",
+		"-json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("datagram -fec failed exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	res, _ := parseSingleJSONLine(t, stdout.String())
+	if res.Status != "ok" || !res.BytesVerified {
+		t.Fatalf("datagram -fec bad result: status=%q stage=%q err=%q", res.Status, res.FailStage, res.Error)
+	}
+	if !res.ClientFEC || !res.ServerFEC || !res.FECHARQ || !res.ClientReorder || !res.ServerReorder {
+		t.Fatalf("expected FEC+HARQ+Reorder echoed true, got cfec=%v sfec=%v harq=%v creord=%v sreord=%v",
+			res.ClientFEC, res.ServerFEC, res.FECHARQ, res.ClientReorder, res.ServerReorder)
+	}
+	if res.FECDelivered == nil || res.FECRecovered == nil {
+		t.Fatalf("expected non-nil fec_delivered/fec_recovered with -fec")
+	}
+	if res.DgramRecv == nil || *res.DgramRecv < 15 {
+		t.Fatalf("expected FEC-protected datagrams to recover majority under 10%%/10%% loss, got recv=%v/25", res.DgramRecv)
+	}
+}
+
+func TestHandshakeWorkload(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"-workload", "handshake",
+		"-handshake-runs", "4",
+		"-up-delay-ms", "10",
+		"-down-delay-ms", "10",
+		"-seed", "430",
+		"-json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("handshake workload failed exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	res, m := parseSingleJSONLine(t, stdout.String())
+	if res.Status != "ok" || !res.BytesVerified || res.Direction != "bidir" {
+		t.Fatalf("handshake bad result: status=%q verified=%v dir=%q err=%q",
+			res.Status, res.BytesVerified, res.Direction, res.Error)
+	}
+	if res.HandshakeRuns != 4 {
+		t.Fatalf("expected handshake_runs=4, got %d", res.HandshakeRuns)
+	}
+	if res.HSOK == nil || *res.HSOK != 4 || res.PQSecuredOK == nil {
+		t.Fatalf("expected hs_ok=4 and non-nil pq_secured_ok, got ok=%v pq=%v", res.HSOK, res.PQSecuredOK)
+	}
+	if res.HSP50Ms == nil || res.HSP95Ms == nil || res.HSMaxMs == nil {
+		t.Fatalf("expected non-nil hs percentiles, got p50=%v p95=%v max=%v", res.HSP50Ms, res.HSP95Ms, res.HSMaxMs)
+	}
+	if *res.HSP50Ms <= 0 || *res.HSP95Ms < *res.HSP50Ms || *res.HSMaxMs < *res.HSP95Ms {
+		t.Fatalf("invalid hs percentiles: p50=%.3f p95=%.3f max=%.3f", *res.HSP50Ms, *res.HSP95Ms, *res.HSMaxMs)
+	}
+	if strings.Contains(res.UpstreamVersion, " 313") && *res.PQSecuredOK != 4 {
+		t.Fatalf("expected v313 1-RTT PQ to report pq_secured_ok=4/4, got %d", *res.PQSecuredOK)
+	}
+	if res.LinkUpPkts == 0 || res.LinkDownPkts == 0 {
+		t.Fatalf("expected non-zero handshake link counters, got up=%d down=%d", res.LinkUpPkts, res.LinkDownPkts)
+	}
+	for _, k := range []string{"dl_app_bytes", "ul_app_bytes", "short_ok", "dgram_sent", "page_body_ms"} {
+		if m[k] != nil {
+			t.Errorf("field %q should be null on handshake workload, got %v", k, m[k])
+		}
+	}
+}
+
+func TestGOMAXPROCSAfterStartAndDriftDetection(t *testing.T) {
+	// Verify normal run records gomaxprocs_after_start cleanly without false drift.
+	t.Run("normal_no_drift", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Workload = "small_dl"
+		cfg.Seed = 440
+		cfg.Bytes = 16 << 10
+		res := Run(context.Background(), cfg)
+		if res.Status != "ok" {
+			t.Fatalf("small_dl failed: %q", res.Error)
+		}
+		if res.GOMAXPROCSAfterStart == nil {
+			t.Fatal("expected non-nil gomaxprocs_after_start")
+		}
+		if *res.GOMAXPROCSAfterStart != res.GOMAXPROCS && !res.GOMAXPROCSDrifted {
+			t.Fatalf("drift mismatch: before=%d after=%d drifted=%v",
+				res.GOMAXPROCS, *res.GOMAXPROCSAfterStart, res.GOMAXPROCSDrifted)
+		}
+		if *res.GOMAXPROCSAfterStart == res.GOMAXPROCS && res.GOMAXPROCSDrifted {
+			t.Fatalf("unexpected drift flag when before==after==%d", res.GOMAXPROCS)
+		}
+	})
+
+	// Simulate relay readInTime() mutating GOMAXPROCS 1 -> 2 inside cli.Start()
+	// and verify Result captures before=1, after=2, gomaxprocs_drifted=true cleanly.
+	t.Run("simulated_1_to_2_drift", func(t *testing.T) {
+		prev := runtime.GOMAXPROCS(1)
+		defer runtime.GOMAXPROCS(prev)
+
+		cfg := DefaultConfig()
+		cfg.Workload = "small_dl"
+		cfg.Seed = 441
+		cfg.Bytes = 16 << 10
+
+		opts := runOptions{
+			afterClientStart: func() {
+				runtime.GOMAXPROCS(2)
+			},
+		}
+		res, _ := runWithOptions(context.Background(), cfg, opts)
+		if res.Status != "ok" {
+			t.Fatalf("small_dl failed: status=%q stage=%q err=%q", res.Status, res.FailStage, res.Error)
+		}
+		if res.GOMAXPROCS != 1 {
+			t.Fatalf("expected gomaxprocs=1 before start, got %d", res.GOMAXPROCS)
+		}
+		if res.GOMAXPROCSAfterStart == nil || *res.GOMAXPROCSAfterStart != 2 {
+			t.Fatalf("expected gomaxprocs_after_start=2, got %v", res.GOMAXPROCSAfterStart)
+		}
+		if !res.GOMAXPROCSDrifted {
+			t.Fatal("expected gomaxprocs_drifted=true when GOMAXPROCS changed 1->2")
+		}
+		var human bytes.Buffer
+		writeOutput(&human, false, res)
+		if !strings.Contains(human.String(), "WARN:gomaxprocs_drift=1->2") {
+			t.Fatalf("expected human output to warn about GOMAXPROCS drift, got %q", human.String())
+		}
+	})
+}
+
+func TestSplitClientServerFlagsCLI(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"-workload", "datagram",
+		"-fec",
+		"-server-fec=false",
+		"-fec-harq=false",
+		"-client-reorder",
+		"-server-cc",
+		"-dgram-count", "8",
+		"-dgram-bytes", "256",
+		"-dgram-interval", "15ms",
+		"-seed", "445",
+		"-json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("split flags CLI failed exit=%d stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	res, _ := parseSingleJSONLine(t, stdout.String())
+	if res.Status != "ok" || !res.BytesVerified {
+		t.Fatalf("split flags bad result: status=%q stage=%q err=%q", res.Status, res.FailStage, res.Error)
+	}
+	if !res.ClientFEC || res.ServerFEC || res.FECHARQ ||
+		!res.ClientReorder || res.ServerReorder ||
+		res.ClientCC || !res.ServerCC {
+		t.Fatalf("split flags echo mismatch: cfec=%v sfec=%v harq=%v creord=%v sreord=%v ccc=%v scc=%v",
+			res.ClientFEC, res.ServerFEC, res.FECHARQ,
+			res.ClientReorder, res.ServerReorder,
+			res.ClientCC, res.ServerCC)
+	}
+}
+
+func TestNetemV313HooksBehavior(t *testing.T) {
+	t.Run("mtu_hook", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Workload = "bulk_dl"
+		cfg.Seed = 450
+		cfg.Bytes = 128 << 10
+		cfg.MaxWire = 1452
+		cfg.DownMTU = 1320
+		cfg.UpDelayMs = 5
+		cfg.DownDelayMs = 5
+
+		res := Run(context.Background(), cfg)
+		if !netemSupportsMaxBytes() {
+			if res.Status != "error" || res.FailStage != "capability" {
+				t.Fatalf("expected capability refusal on netem without UpMaxBytes/DownMaxBytes, got status=%q stage=%q err=%q",
+					res.Status, res.FailStage, res.Error)
+			}
+			return
+		}
+		if res.Status != "ok" || !res.BytesVerified {
+			t.Fatalf("bulk_dl with down-mtu=1320 failed: status=%q stage=%q err=%q", res.Status, res.FailStage, res.Error)
+		}
+		if res.DownMTU != 1320 {
+			t.Fatalf("expected down_mtu=1320 echoed, got %d", res.DownMTU)
+		}
+		if res.MTUDropDown == 0 {
+			t.Fatalf("expected mtu_drop_down > 0 when max-wire=1452 exceeds down-mtu=1320, got 0")
+		}
+	})
+
+	t.Run("fixed_route_skew_hook", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Workload = "small_dl"
+		cfg.Seed = 451
+		cfg.Bytes = 32 << 10
+		cfg.PathSkew = "0,10"
+		cfg.RouteSkew = "fixed"
+
+		res := Run(context.Background(), cfg)
+		if !netemSupportsFixedRouteSkew() {
+			if res.Status != "error" || res.FailStage != "capability" {
+				t.Fatalf("expected capability refusal on netem without FixedRouteSkew, got status=%q stage=%q err=%q",
+					res.Status, res.FailStage, res.Error)
+			}
+			return
+		}
+		if res.Status != "ok" || !res.BytesVerified || res.RouteSkew != "fixed" {
+			t.Fatalf("small_dl with route-skew=fixed failed: status=%q skew=%q err=%q", res.Status, res.RouteSkew, res.Error)
+		}
+	})
+
+	t.Run("schedule_clock_anchor", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Workload = "small_dl"
+		cfg.Seed = 452
+		cfg.Bytes = 32 << 10
+		if netemSupportsMaxBytes() {
+			cfg.Schedule = "5s:down-mtu=1320"
+		} else {
+			cfg.Schedule = "5s:down-loss=0.05"
+		}
+		res := Run(context.Background(), cfg)
+		if res.Status != "ok" || !res.BytesVerified {
+			t.Fatalf("scheduled small_dl failed: status=%q stage=%q err=%q", res.Status, res.FailStage, res.Error)
+		}
+		wantAnchor := "emulator_start"
+		if netemSupportsResetScheduleClock() {
+			wantAnchor = "post_handshake"
+		}
+		if res.ScheduleClockAnchor != wantAnchor {
+			t.Fatalf("schedule_clock_anchor=%q, want %q", res.ScheduleClockAnchor, wantAnchor)
 		}
 	})
 }
@@ -684,7 +1314,7 @@ func TestMultipathBindConflictFailsNoBypass(t *testing.T) {
 		})
 	}
 
-	// End-to-end Run check for single + paths=2 (valid on both v310 and v312):
+	// End-to-end Run check for single + paths=2 (valid on v310, v312, and v313):
 	// bind conflict on 127.0.0.2:<srvPort> must fail at fail_stage="setup" without bypassing netem.
 	t.Run("e2e_single_paths2_setup_error", func(t *testing.T) {
 		cfg := DefaultConfig()
@@ -788,6 +1418,11 @@ func TestConfigErrorsEmitSingleLineJSON(t *testing.T) {
 		{"-workload", "bogus", "-seed", "99", "-json"},
 		{"-path-mode", "disjoint", "-paths", "1", "-seed", "99", "-json"},
 		{"-queue-depth-ms", "-5", "-seed", "99", "-json"},
+		{"-dgram-class", "bogus", "-seed", "99", "-json"},
+		{"-route-skew", "bogus", "-seed", "99", "-json"},
+		{"-up-mtu", "32", "-seed", "99", "-json"},
+		{"-workload", "datagram", "-dgram-lead", "100ms", "-seed", "99", "-json"},
+		{"-workload", "repeat_burst", "-lead-gap", "4ms", "-seed", "99", "-json"},
 		{"-no-such-flag", "-json"},
 	}
 	for _, args := range cases {

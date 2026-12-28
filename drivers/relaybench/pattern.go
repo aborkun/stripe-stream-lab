@@ -8,9 +8,22 @@ import (
 )
 
 const (
-	dgramMagic      uint32 = 0x52424447 // "RBDG"
-	dgramHeaderSize        = 4 + 8 + 8  // magic(4) + seq(8) + sendMonoNs(8)
+	// dgramMagicNonQUIC clears QUIC's Fixed Bit (0x40) and long-header bit (0x80)
+	// in byte 0 (0x12) so >1200B probe datagrams are not mistaken for RFC 9000
+	// QUIC packets by v313's relay/streams.go:tooLong() filter.
+	dgramMagicNonQUIC uint32 = 0x12424447
+	// dgramMagicQUIC ("RBDG") intentionally sets byte 0 bit 6 (0x52 & 0x40 != 0)
+	// to exercise QUIC-classified datagram handling and tooLong() MTU filtering.
+	dgramMagicQUIC  uint32 = 0x52424447
+	dgramHeaderSize        = 4 + 8 + 8 // magic(4) + seq(8) + sendMonoNs(8)
 )
+
+func dgramMagicForClass(class string) uint32 {
+	if class == "quic" {
+		return dgramMagicQUIC
+	}
+	return dgramMagicNonQUIC
+}
 
 // splitmix64 produces a well-mixed 64-bit value from an arbitrary counter input.
 func splitmix64(x uint64) uint64 {
@@ -98,12 +111,13 @@ func (v *patternVerifier) OK() bool          { return !v.bad }
 func (v *patternVerifier) Bytes() uint64     { return v.off }
 func (v *patternVerifier) BadOffset() uint64 { return v.badOff }
 
-// encodeDatagram constructs a sequenced, self-verifying UDP probe datagram.
-func encodeDatagram(dst []byte, seed, seq uint64, sendMonoNs int64) []byte {
+// encodeDatagram constructs a sequenced, self-verifying UDP probe datagram with
+// the requested class magic in bytes [0:4].
+func encodeDatagram(dst []byte, magic uint32, seed, seq uint64, sendMonoNs int64) []byte {
 	if len(dst) < dgramHeaderSize {
 		panic(fmt.Sprintf("relaybench: datagram buffer %d < %d", len(dst), dgramHeaderSize))
 	}
-	binary.BigEndian.PutUint32(dst[0:4], dgramMagic)
+	binary.BigEndian.PutUint32(dst[0:4], magic)
 	binary.BigEndian.PutUint64(dst[4:12], seq)
 	binary.BigEndian.PutUint64(dst[12:20], uint64(sendMonoNs))
 	if len(dst) > dgramHeaderSize {
@@ -117,6 +131,7 @@ func encodeDatagram(dst []byte, seed, seq uint64, sendMonoNs int64) []byte {
 // echoed datagram. It returns (seq, sendMonoNs, ok).
 func verifyDatagram(
 	pkt []byte,
+	magic uint32,
 	expectedLen int,
 	seed uint64,
 	lookupSendNs func(seq uint64) (int64, bool),
@@ -124,7 +139,7 @@ func verifyDatagram(
 	if len(pkt) != expectedLen || len(pkt) < dgramHeaderSize || lookupSendNs == nil {
 		return 0, 0, false
 	}
-	if binary.BigEndian.Uint32(pkt[0:4]) != dgramMagic {
+	if binary.BigEndian.Uint32(pkt[0:4]) != magic {
 		return 0, 0, false
 	}
 	seq := binary.BigEndian.Uint64(pkt[4:12])
