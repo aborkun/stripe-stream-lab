@@ -24,10 +24,19 @@ cp probes/stream/example_probe_test.go "$STAGE/internal/stream/"
 (cd "$STAGE" && GOWORK=off go test -v -run TestExampleProbe ./internal/stream)
 ```
 
+## Upstream `v313.42+` Test Surface Note (`d2890dc`)
+
+In `v313.42` (`d2890dc`), upstream `AFK-in-RL/tsubasa` pruned most internal unit-test files from the public repository:
+
+- **`internal/stream/` (`conn_test.go`, `way_test.go`) SURVIVED**: native helpers such as `pair()`, `simLink`, `way`, and `fresh()` remain available for `probes/stream/` probes.
+- **`internal/cc/`, `link/`, and `sizing/` `*_test.go` files WERE DELETED**: `cc_test.go`, `chance_test.go`, `ack_test.go`, `fields_test.go`, `link_test.go`, and `sizing_test.go` no longer exist in `v313.42+`. Any probe targeting `internal/cc/`, `link/`, or `sizing/` on `v313.42+` **MUST be 100% self-contained** (define its own minimal clock/harness helpers rather than assuming upstream `pair` or `msec` test helpers exist).
+- **`internal/fec/`**: only `fec_test.go` survives.
+- **Upstream `CONTRIBUTING.md` short-test rule**: when promoting findings from `probes/` into an upstream PR against `AFK-in-RL/tsubasa`, keep tests short, targeted, and inside an existing `*_test.go` file (ask the maintainer first if no appropriate test file exists; keep long diagnostics and parameter sweeps here in `probes/`).
+
 ## Design Rules
 
 1. **Public driver first**: Only write a probe when `drivers/relaybench` reveals a reproducible end-to-end difference that cannot be attributed from JSONL v2 metrics, `path_stats`, or `pprof`.
-2. **Use upstream's own test harness**: Prefer calling upstream's native same-package helpers (such as `pair` or `way`) rather than inventing synthetic link shims that omit packet lifetime copies, capability flags, or path accounting.
+2. **Match surviving upstream helpers; stay self-contained where pruned**: Inside `internal/stream/`, prefer calling upstream's surviving `pair` / `way` helpers so packet lifetime copies, capability flags, and path accounting stay faithful. Inside `internal/cc/`, `link/`, and `sizing/` (where `v313.42` deleted `*_test.go`), make probes 100% self-contained.
 3. **Never confuse probe metrics with end-to-end results**: Same-package probes bypass real sockets, outer encryption, kernel batching (GSO/GRO), and real multi-path UDP routing. Use probes only for root-cause attribution, never as a replacement for `relaybench` or deployment-layer verification.
 4. **No cross-version drift**: Pin the exact upstream SHA in the probe's `README.md`. Probes are not required to compile across arbitrary upstream refactors.
 

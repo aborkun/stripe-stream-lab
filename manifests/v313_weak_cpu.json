@@ -1,0 +1,34 @@
+[
+  {
+    "name": "small_dl_clean",
+    "flags": "-workload small_dl -bytes 65536 -up-delay-ms 10 -down-delay-ms 10"
+  },
+  {
+    "name": "bulk_dl_100m_20pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 20 -up-loss-pct 2"
+  },
+  {
+    "name": "bulk_dl_40m_40pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 40 -down-rate-mbps 40 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 40 -up-loss-pct 2"
+  },
+  {
+    "name": "bidi_asym_60_10_40ms",
+    "flags": "-workload bidi_bulk -duration 6s -down-rate-mbps 60 -up-rate-mbps 10 -up-delay-ms 20 -down-delay-ms 20 -short-bytes 16384 -short-interval 500ms"
+  },
+  {
+    "name": "bulk_plus_short_50m_5pct",
+    "flags": "-workload bulk_plus_short -duration 6s -up-rate-mbps 50 -down-rate-mbps 50 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 5 -up-loss-pct 2 -short-bytes 65536 -short-interval 500ms"
+  },
+  {
+    "name": "small_then_page_60m_80ms",
+    "flags": "-workload small_then_page -bytes 102400 -bursts 4 -burst-pause 500ms -lead-bytes 60 -lead-gap 4ms -up-rate-mbps 60 -down-rate-mbps 60 -up-delay-ms 40 -down-delay-ms 40"
+  },
+  {
+    "name": "datagram_fec_50m_20pct_bg",
+    "flags": "-workload datagram -fec -reorder -bg-dl -dgram-lead 300ms -dgram-count 150 -dgram-bytes 500 -dgram-interval 20ms -up-rate-mbps 50 -down-rate-mbps 50 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 20 -up-loss-pct 20"
+  },
+  {
+    "name": "handshake_80ms_10pct",
+    "flags": "-workload handshake -handshake-runs 6 -up-delay-ms 40 -down-delay-ms 40 -up-loss-pct 10 -down-loss-pct 10"
+  }
+]

@@ -1,0 +1,38 @@
+[
+  {
+    "name": "bidi_asym_300_20_30ms",
+    "flags": "-workload bidi_bulk -duration 8s -down-rate-mbps 300 -up-rate-mbps 20 -up-delay-ms 15 -down-delay-ms 15 -short-bytes 16384 -short-interval 400ms"
+  },
+  {
+    "name": "bidi_asym_100_10_80ms",
+    "flags": "-workload bidi_bulk -duration 8s -down-rate-mbps 100 -up-rate-mbps 10 -up-delay-ms 40 -down-delay-ms 40 -short-bytes 16384 -short-interval 500ms"
+  },
+  {
+    "name": "beside_call_plus_page_200m",
+    "flags": "-workload datagram -fec -reorder -bg-dl -dgram-lead 400ms -dgram-count 100 -dgram-interval 25ms -dgram-bytes 200 -bytes 307200 -up-rate-mbps 200 -down-rate-mbps 200 -up-delay-ms 30 -down-delay-ms 30"
+  },
+  {
+    "name": "short_mtu_1380_200m_40ms",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 200 -down-rate-mbps 200 -up-delay-ms 20 -down-delay-ms 20 -down-mtu 1380"
+  },
+  {
+    "name": "short_mtu_midrun_step",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 200 -down-rate-mbps 200 -up-delay-ms 20 -down-delay-ms 20 -schedule 2s:down-mtu=1320"
+  },
+  {
+    "name": "small_then_page_200m_100ms",
+    "flags": "-workload repeat_burst -bytes 102400 -bursts 5 -burst-pause 600ms -lead-bytes 60 -lead-gap 4ms -up-rate-mbps 200 -down-rate-mbps 200 -up-delay-ms 50 -down-delay-ms 50"
+  },
+  {
+    "name": "startup_sym_100m_q80",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 50 -down-delay-ms 50 -queue-depth-ms 80"
+  },
+  {
+    "name": "startup_shallow_100m_q40",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 50 -down-delay-ms 50 -queue-depth-ms 40"
+  },
+  {
+    "name": "startup_evening_jump_20pct",
+    "flags": "-workload bulk_dl -duration 8s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 50 -down-delay-ms 50 -down-loss-pct 20 -up-loss-pct 2 -schedule 3s:down-delay=70ms,down-loss=0.3"
+  }
+]

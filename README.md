@@ -28,9 +28,13 @@ stripe-stream-lab/
 │   └── relaybench/            # Standalone Go module (public relay API + netem-udp)
 ├── manifests/
 │   ├── README.md
-│   ├── schema_v2.md           # Canonical JSONL v2 & case_hash contract
-│   ├── v312_regression.json   # Standard v312+ single-path & multipath scenarios
-│   └── v312_weak_cpu.json     # Subset for low-power ARM64 / single-core hosts
+│   ├── schema_v2.md           # Canonical JSONL v2 (v2.2) & case_hash contract
+│   ├── v312_regression.json   # Historical v312 single-path & multipath scenarios
+│   ├── v312_weak_cpu.json     # Historical v312 subset for low-power ARM64 / 1C hosts
+│   ├── v313_screen_vps.json   # Tier 1 fast pre-screen v313 VPS scenarios
+│   ├── v313_final_vps.json    # Tier 2 final signoff v313 VPS scenarios
+│   ├── v313_weak_cpu.json     # v313 subset for low-power ARM64 / 1C hosts
+│   └── v313_cc_matrix.json    # Dedicated v313 CC / bidi / beside / MTU / haste matrix
 ├── experiments/
 │   └── README.md              # Single-variable patch & retirement contract
 └── probes/
@@ -69,8 +73,8 @@ GOWORK=off CGO_ENABLED=1 go test -mod=mod -tags tsubasa310 -race -count=1 ./...
 ```
 
 Notes:
-- Requires Go `1.27.5+` (matching upstream `v312.25`).
-- `drivers/relaybench` intentionally ships without a checked-in `go.sum` so staged builds against arbitrary upstream SHAs resolve checksums cleanly via `-mod=mod` against the staged upstream tree.
+- Requires Go `1.27.5+` (matching upstream `v1.313.43`).
+- `drivers/relaybench/go.mod` pins upstream `v1.313.43` (`cd4e0bd`) with a committed `go.sum` and zero local `replace` directives so plain `go test -race ./...` passes cleanly; staged builds against older or patched upstream SHAs (`v310.34`, `v312.25`, etc.) pass `-mod=mod` with relative `replace` directives.
 - Always inspect `go version -m /tmp/relaybench` before redistributing any binary to verify zero local paths are embedded, and include `LICENSE`, `NOTICE`, and `netem-udp`'s MIT licence with distributed artifacts.
 
 ## Quick Verification & Negative Controls
