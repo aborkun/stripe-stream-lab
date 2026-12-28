@@ -6,7 +6,7 @@ go 1.27.5
 
 require (
 	github.com/AFK-in-RL/tsubasa v1.313.44-0.20261228160527-cd4e0bd67906
-	github.com/aborkun/netem-udp v0.0.0-20261222191517-7fe16fd0d5fc
+	github.com/aborkun/netem-udp v0.0.0-20261228191259-74eb9e9d5892
 	golang.org/x/sys v0.51.0
 )
 
