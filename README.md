@@ -37,7 +37,8 @@ stripe-stream-lab/
 │   └── v313_cc_matrix.json    # Dedicated v313 CC / bidi / beside / MTU / haste matrix
 ├── experiments/
 │   ├── README.md                              # Single-variable patch & retirement contract
-│   └── fec-arm64-neon-pmull/                  # ARMv8.0-A pipelined 4-wide PMULL FEC kernel (cd4e0bd)
+│   ├── fec-arm64-neon-pmull/                  # ARMv8.0-A pipelined 4-wide PMULL FEC kernel (cd4e0bd)
+│   └── cc-startup-bounded-spill/              # 2x2 Startup ablation: spill_only held lab exp (cd4e0bd)
 └── probes/
     ├── README.md                              # Temporary same-package probe guide (v313.42+ test surface)
     ├── fec/
@@ -50,9 +51,10 @@ stripe-stream-lab/
 
 ## Active Experiments & Probes
 
-| Kind | Path | Pinned Upstream SHA | Focus |
+| Kind | Path | Pinned Upstream SHA | Status / Focus |
 |---|---|---|---|
-| Experiment | [`experiments/fec-arm64-neon-pmull/`](experiments/fec-arm64-neon-pmull/README.md) | `cd4e0bd` (`v1.313.43`) | ARMv8.0-A pipelined 4-wide PMULL (`sum1NEON`/`sum2NEON`) + `sum2NEON` `PRFM` + chunk-outer `sumPMULL` for non-SHA3 `arm64` CPUs (`-44.5%` FEC pprof CPU, `+12.7%` 0-drop @ 60M/40%, `+41.4%` ceiling @ 80M/40% on dual-core Cortex-A53) |
+| Experiment | [`experiments/fec-arm64-neon-pmull/`](experiments/fec-arm64-neon-pmull/README.md) | `cd4e0bd` (`v1.313.43`) | **Verified (Cortex-A53)** — ARMv8.0-A pipelined 4-wide PMULL (`sum1NEON`/`sum2NEON`) + `sum2NEON` `PRFM` + chunk-outer `sumPMULL` (`BenchmarkBlockRepairs` 1.85x / 1.87x, `-44.5%` FEC pprof CPU, `+12.7%` 60M/40% stress, `+41.4%` 80M/40% stress) |
+| Experiment | [`experiments/cc-startup-bounded-spill/`](experiments/cc-startup-bounded-spill/README.md) | `cd4e0bd` (`v1.313.43`) | **Lab experiment / held from upstream PR** — 408-run 2×2 Startup ablation: falsifies `cwnd_gate` (`-7.91%` policer / delay-jump collapse), retains `spill_only` (`+21` LOC: `+7.86%` 1 vCPU 100M/100ms, `+6.43%` q40, `+2.59%` q160; open 6 s fast-CPU q160 & 1 vCPU rtt40 edges) |
 | Probe (`internal/fec`) | [`probes/fec/along_combine_alloc_probe_test.go`](probes/fec/README.md) | `cd4e0bd` (`v1.313.43`) | Measures `along.go:combine()` & warmed `Block.Repairs` allocations/latency, isolating `lengths()` (`8 B/op`) and `arm64` indirect `best.many(...)` (`120 B/op`) escapes |
 | Probe (`internal/stream`) | [`probes/stream/haste_small_lead_probe_test.go`](probes/stream/README.md) | `cd4e0bd` (`v1.313.43`) | Verifies `v313.42+` (`d2890dc`) small-lead (`< MSS` in flight, including multiple small packets) `haste` burst trigger vs `>= MSS` suppression |
 

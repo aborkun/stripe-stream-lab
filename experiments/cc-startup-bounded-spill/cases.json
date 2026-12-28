@@ -1,0 +1,46 @@
+[
+  {
+    "name": "sym_100m_50_50",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 50 -down-delay-ms 50 -queue-depth-ms 80"
+  },
+  {
+    "name": "q40_100m",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 50 -down-delay-ms 50 -queue-depth-ms 40"
+  },
+  {
+    "name": "q160_100m",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 50 -down-delay-ms 50 -queue-depth-ms 160"
+  },
+  {
+    "name": "rtt40_100m",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 20 -down-delay-ms 20 -queue-depth-ms 80"
+  },
+  {
+    "name": "bulk_dl_200m_20pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 200 -down-rate-mbps 200 -up-delay-ms 30 -down-delay-ms 30 -up-loss-pct 2 -down-loss-pct 20 -queue-depth-ms 80"
+  },
+  {
+    "name": "policer_100m_0pct",
+    "flags": "-workload bulk_dl -duration 6s -rate-mode policer -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -queue-depth-ms 80"
+  },
+  {
+    "name": "policer_100m_20pct",
+    "flags": "-workload bulk_dl -duration 6s -rate-mode policer -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -up-loss-pct 2 -down-loss-pct 20 -queue-depth-ms 80"
+  },
+  {
+    "name": "bulk_plus_short",
+    "flags": "-workload bulk_plus_short -duration 5s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -queue-depth-ms 80 -short-bytes 65536 -short-interval 250ms"
+  },
+  {
+    "name": "evening_jump_20pct",
+    "flags": "-workload bulk_dl -duration 6s -up-rate-mbps 200 -down-rate-mbps 200 -up-delay-ms 55 -down-delay-ms 55 -up-loss-pct 2 -down-loss-pct 20 -queue-depth-ms 160 -schedule 600ms:down-delay=220ms;2s:down-delay=55ms"
+  },
+  {
+    "name": "sym_100m_15s",
+    "flags": "-workload bulk_dl -duration 15s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 50 -down-delay-ms 50 -queue-depth-ms 80"
+  },
+  {
+    "name": "q160_100m_15s",
+    "flags": "-workload bulk_dl -duration 15s -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 50 -down-delay-ms 50 -queue-depth-ms 160"
+  }
+]

@@ -1,0 +1,38 @@
+diff --git a/internal/cc/rate.go b/internal/cc/rate.go
+index 6598f32..8279c65 100644
+--- a/internal/cc/rate.go
++++ b/internal/cc/rate.go
+@@ -483,11 +483,32 @@ func (b *Rate) checkStartupQueue(appLimited bool) {
+ // with a second of buffer, and the queue went on growing through them.) Not
+ // in a round in which there was too little to send to make a queue.
+ func (b *Rate) checkOverfull(appLimited bool, grew, t time.Duration) {
+-	if b.mode == bbrStartup && !b.hold && !appLimited && t > 0 && grew > t/2 && grew > b.aQueue() && b.lastRound <= fullGrowth*b.prevRound {
++	if b.mode == bbrStartup && !b.hold && !appLimited && b.lastRound <= fullGrowth*b.prevRound &&
++		(t > 0 && grew > t/2 && grew > b.aQueue() || b.qRound > b.aQueue() && grew > 0 && b.fullBwRounds > 0 && b.spilled()) {
+ 		b.filled = true
+ 	}
+ }
+ 
++// spilled reports whether the round that just ended lost markedly more of its
++// packets than the one before it: on a path with a bounded buffer shorter than
++// half a round trip, startup past capacity cannot grow the queue past t/2 once
++// the buffer fills and spills.
++func (b *Rate) spilled() bool {
++	if b.mss <= 0 {
++		return false
++	}
++	count := func(f phaseFate) (n, k int) {
++		return int((f.delivered+f.lost)/float64(b.mss) + 0.5), int(f.lost/float64(b.mss) + 0.5)
++	}
++	n1, k1 := count(b.roundFate)
++	n2, k2 := count(b.lastFate)
++	if n1 < lossRoundPackets || n2 < lossRoundPackets || k1 <= 0 {
++		return false
++	}
++	l1, l2 := float64(k1)/float64(n1), float64(k2)/float64(n2)
++	return l1 > l2+max(0.02, l2/2) && moreThan(n1, k1, n2, k2) < LossAlarm
++}
++
+ // aQueue is how long a queue on the way out has to be for startup to go by it.
+ func (b *Rate) aQueue() time.Duration {
+ 	return time.Duration(float64(b.minRTT) * (startupQueueRTT - 1))
