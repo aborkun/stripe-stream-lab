@@ -1,8 +1,8 @@
 diff --git a/internal/fec/fec_test.go b/internal/fec/fec_test.go
-index e473f3e..14da124 100644
+index e473f3e..62cddfe 100644
 --- a/internal/fec/fec_test.go
 +++ b/internal/fec/fec_test.go
-@@ -389,6 +389,57 @@ func TestRepairsAreTheFieldsSums(t *testing.T) {
+@@ -389,6 +389,79 @@ func TestRepairsAreTheFieldsSums(t *testing.T) {
  	})
  }
  
@@ -57,11 +57,33 @@ index e473f3e..14da124 100644
 +	})
 +}
 +
++func BenchmarkBlockRepairs(b *testing.B) {
++	for _, tc := range []struct {
++		name string
++		k    int
++	}{{"64x1398", 64}, {"256x1398", 256}} {
++		b.Run(tc.name, func(b *testing.B) {
++			rng := rand.New(rand.NewSource(29))
++			src := make([][]byte, tc.k)
++			for i := range src {
++				src[i] = make([]byte, 1398)
++				rng.Read(src[i])
++			}
++			blk := NewBlock(src)
++			blk.Repairs(0, 4)
++			b.ReportAllocs()
++			for b.Loop() {
++				blk.Repairs(0, 4)
++			}
++		})
++	}
++}
++
  // coeffsFor returns the coefficient row of a repair under either scheme.
  func coeffsFor(seed uint32, n int, mixed bool) []byte {
  	out := make([]byte, n)
 diff --git a/internal/fec/gen_sumarm64.go b/internal/fec/gen_sumarm64.go
-index 28c8b2c..2630988 100644
+index 28c8b2c..cf67fbe 100644
 --- a/internal/fec/gen_sumarm64.go
 +++ b/internal/fec/gen_sumarm64.go
 @@ -45,8 +45,15 @@ func main() {
@@ -72,10 +94,10 @@ index 28c8b2c..2630988 100644
 -	sum(2)
 +	sum(1, true)
 +	sum(2, true)
-+	w(`// Base ARMv8.0-A ASIMD (no SHA-3 / EOR3): 8-bit PMULL/PMULL2 and PMUL are
-+// mandatory in ARMv8.0-A. Four products are pipelined into V24..V27 before
-+// four EORs so in-order cores (Cortex-A53) do not stall on back-to-back
-+// PMULL->EOR dependencies, and sum2NEON prefetches the next 64-byte line.
++	w(`// Base ARMv8.0-A ASIMD (no SHA-3 / EOR3): byte PMULL/PMULL2 and PMUL are
++// mandatory in ARMv8.0-A. Pipelining four products into V24..V27 before four
++// EORs widens the multiply-to-XOR dependency distance (measured on
++// Cortex-A53), and sum2NEON prefetches the next 64-byte line.
 +`)
 +	sum(1, false)
 +	sum(2, false)
@@ -263,7 +285,7 @@ index 28c8b2c..2630988 100644
  			w("\tFSTPQ (F%d, F%d), %d(R%d)", low, low+1, 16*i, d+2)
  		}
 diff --git a/internal/fec/kernel_arm64.go b/internal/fec/kernel_arm64.go
-index 3cc88b5..5d6b0aa 100644
+index 3cc88b5..a43c22d 100644
 --- a/internal/fec/kernel_arm64.go
 +++ b/internal/fec/kernel_arm64.go
 @@ -25,7 +25,8 @@ func mulNEON(tab *[32]byte, dst, src *byte, n int)
@@ -293,13 +315,13 @@ index 3cc88b5..5d6b0aa 100644
 +//go:noescape
 +func sum2NEON(dst1, dst2 *byte, srcs *[]byte, coefs1, coefs2 *byte, k, n int)
 +
-+// Every arm64 processor has NEON, including 8-bit PMULL/PMULL2 and PMUL. Those
-+// with the SHA-3 instructions (Apple's since the A13 and M1, Arm's Neoverse V1
-+// and N2 and later) use EOR3 and Apple's fused PMULL+EOR schedule (sum1, sum2),
-+// and Apple's use AMX where that is faster (amx_arm64.go), on macOS. Processors
-+// without SHA-3 use the pipelined ARMv8.0-A PMULL kernels (sum1NEON, sum2NEON);
-+// measured on Cortex-A53, while the Neoverse N1 manual notes half-rate 8-bit
-+// PMULL2 (not yet measured).
++// Every arm64 processor has NEON, including base ASIMD byte PMULL/PMULL2 and
++// PMUL. Those with the SHA-3 instructions (Apple's since the A13 and M1, Arm's
++// Neoverse V1 and N2 and later) use EOR3 and Apple's fused PMULL+EOR schedule
++// (sum1, sum2), and Apple's use AMX where that is faster (amx_arm64.go), on
++// macOS. Processors without SHA-3 use the pipelined ARMv8.0-A PMULL kernels
++// (sum1NEON, sum2NEON); only Cortex-A53 has been measured so far (other
++// non-SHA-3 cores such as Neoverse N1 remain unmeasured).
  var kernels = append(amxKernels(), []kernel{
  	{name: "neon-pmull", block: 16, tail: true, usable: cpu.ARM64.HasSHA3, why: "no SHA-3 instructions",
  		mulAdd: func(dst, src []byte, c byte) {
@@ -376,7 +398,7 @@ index 3cc88b5..5d6b0aa 100644
  }
  
 diff --git a/internal/fec/sum_arm64.s b/internal/fec/sum_arm64.s
-index 786c2be..c567312 100644
+index 786c2be..fd64a73 100644
 --- a/internal/fec/sum_arm64.s
 +++ b/internal/fec/sum_arm64.s
 @@ -519,3 +519,421 @@ sum2odd:
@@ -384,10 +406,10 @@ index 786c2be..c567312 100644
  sum2done:
  	RET
 +
-+// Base ARMv8.0-A ASIMD (no SHA-3 / EOR3): 8-bit PMULL/PMULL2 and PMUL are
-+// mandatory in ARMv8.0-A. Four products are pipelined into V24..V27 before
-+// four EORs so in-order cores (Cortex-A53) do not stall on back-to-back
-+// PMULL->EOR dependencies, and sum2NEON prefetches the next 64-byte line.
++// Base ARMv8.0-A ASIMD (no SHA-3 / EOR3): byte PMULL/PMULL2 and PMUL are
++// mandatory in ARMv8.0-A. Pipelining four products into V24..V27 before four
++// EORs widens the multiply-to-XOR dependency distance (measured on
++// Cortex-A53), and sum2NEON prefetches the next 64-byte line.
 +
 +// func sum1NEON(dst *byte, srcs *[]byte, coefs *byte, k, n int)
 +TEXT ·sum1NEON(SB), 0, $1216-40
