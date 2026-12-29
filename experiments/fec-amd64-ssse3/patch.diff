@@ -1,0 +1,863 @@
+diff --git a/internal/fec/fec_test.go b/internal/fec/fec_test.go
+index e473f3e..9219210 100644
+--- a/internal/fec/fec_test.go
++++ b/internal/fec/fec_test.go
+@@ -389,6 +389,103 @@ func TestRepairsAreTheFieldsSums(t *testing.T) {
+ 	})
+ }
+ 
++// Block repairs and Rebuild match the field across every kernel at 16/32/64-byte
++// and tail boundaries, including misaligned length-prefixed sources and filtered
++// groups with a single surviving source.
++func TestBlockAndRebuildMatchField(t *testing.T) {
++	rng := rand.New(rand.NewSource(29))
++	with(t, func(name string) {
++		check := func(lens, miss []int) {
++			src := make([][]byte, len(lens))
++			for i, l := range lens {
++				b := make([]byte, l+17)
++				rng.Read(b)
++				src[i] = b[1 : 1+l : 1+l]
++			}
++			blk := NewBlock(src)
++			if best != nil && best.group > 0 && blk.Copied() {
++				t.Fatalf("%s k=%d e=%d: expected zero-copy block", name, len(src), blk.E())
++			}
++			var all []Repair
++			for _, n := range []int{4, 2, 1} {
++				reps := blk.Repairs(len(all), n)
++				for i, rep := range reps {
++					want := make([]byte, blk.E())
++					f := coeffsFor(rep.Seed, len(src), true)
++					for j, sym := range padded(src, blk.E()) {
++						for x, v := range sym {
++							want[x] ^= product(f[j], v)
++						}
++					}
++					if !bytes.Equal(rep.Coded, want) {
++						t.Fatalf("%s k=%d e=%d n=%d rep=%d: coded differs", name, len(src), blk.E(), n, i)
++					}
++					all = append(all, Repair{Seed: rep.Seed, Coded: append([]byte(nil), rep.Coded...)})
++				}
++			}
++			have := append([][]byte(nil), src...)
++			for _, idx := range miss {
++				have[idx] = nil
++			}
++			got := make(map[int][]byte, len(miss))
++			if !Rebuild(have, all, blk.E(), func(idx int, sym []byte) { got[idx] = append([]byte(nil), sym...) }) {
++				t.Fatalf("%s k=%d e=%d: Rebuild failed", name, len(src), blk.E())
++			}
++			for _, idx := range miss {
++				if !bytes.Equal(got[idx], src[idx]) {
++					t.Fatalf("%s k=%d e=%d: rebuilt source %d differs", name, len(src), blk.E(), idx)
++				}
++			}
++		}
++		for _, l := range []int{15, 16, 17, 31, 32, 33, 63, 64, 65, 255} {
++			for _, k := range []int{3, 5, 32, 65} {
++				lens := make([]int, k)
++				for i := range lens {
++					lens[i] = l
++				}
++				var miss []int
++				for _, idx := range []int{0, k / 3, k / 2, k - 1} {
++					if len(miss) == 0 || idx != miss[len(miss)-1] {
++						miss = append(miss, idx)
++					}
++				}
++				check(lens, miss)
++			}
++		}
++		// Mixed lengths (<= 4 distinct) so length-filtered sumRuns sees a single
++		// surviving source at 15/17/31/33/65-byte boundaries alongside 16-byte runs.
++		check([]int{17, 16, 16, 16, 31, 65, 16}, []int{1, 2, 3, 6})
++		check([]int{15, 16, 16, 16, 33}, []int{1, 2, 3})
++	})
++}
++
++func BenchmarkBlockRepairs(b *testing.B) {
++	for _, tc := range []struct {
++		name string
++		k, l int
++	}{
++		{"64x16", 64, 16},
++		{"64x31", 64, 31},
++		{"64x1398", 64, 1398},
++		{"256x1398", 256, 1398},
++	} {
++		b.Run(tc.name, func(b *testing.B) {
++			rng := rand.New(rand.NewSource(29))
++			src := make([][]byte, tc.k)
++			for i := range src {
++				src[i] = make([]byte, tc.l)
++				rng.Read(src[i])
++			}
++			blk := NewBlock(src)
++			blk.Repairs(0, 4)
++			b.ReportAllocs()
++			for b.Loop() {
++				blk.Repairs(0, 4)
++			}
++		})
++	}
++}
++
+ // coeffsFor returns the coefficient row of a repair under either scheme.
+ func coeffsFor(seed uint32, n int, mixed bool) []byte {
+ 	out := make([]byte, n)
+diff --git a/internal/fec/gen_sum256.go b/internal/fec/gen_sum256.go
+index 6fde9ba..e0726f6 100644
+--- a/internal/fec/gen_sum256.go
++++ b/internal/fec/gen_sum256.go
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ //go:build ignore
+ 
+-// gen_sum256 writes sum256_amd64.s: the kernels in 256-bit registers that add
+-// many sources, each times its own coefficient, into two or four destinations.
++// gen_sum256 writes sum256_amd64.s: the 256-bit (GFNI, AVX2) and 128-bit
++// (SSSE3) kernels that add many sources, each times its own coefficient, into
++// two or four destinations.
+ package main
+ 
+ import (
+@@ -42,6 +43,15 @@ func main() {
+ 		kernel(gfni, 2)
+ 		kernel(gfni, 4)
+ 	}
++	w(`
++// Pure 128-bit SSSE3 kernels (no AVX/VEX), over n bytes, 16 at least.
++// What is past the last whole 16 bytes is the last 16 with the others masked out.`)
++	for i := range 4 {
++		w("DATA last16<>+%d(SB)/8, $%d", 8*i, -(i / 2))
++	}
++	w("GLOBL last16<>(SB), RODATA|NOPTR, $32")
++	kernelSSSE3(2)
++	kernelSSSE3(4)
+ 	if err := os.WriteFile("sum256_amd64.s", []byte(b.String()), 0o644); err != nil {
+ 		fmt.Fprintln(os.Stderr, err)
+ 		os.Exit(1)
+@@ -128,3 +138,89 @@ func pass(label string, gfni bool, r, c int, tail bool) {
+ 		}
+ 	}
+ }
++
++// kernelSSSE3 emits pure 128-bit SSSE3 sum2SSSE3 / sum4SSSE3 (no AVX/VEX),
++// requiring n >= 16. sum2SSSE3 sums 64 bytes/pass (c=4, tables hoisted in
++// X8..X11 across 4 columns); sum4SSSE3 sums 32 bytes/pass (c=2, 8 accumulators
++// X0..X7, 4 source nibbles X8..X11).
++func kernelSSSE3(r int) {
++	name := fmt.Sprintf("sum%dSSSE3", r)
++	w("\n// func %s(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)", name)
++	w("TEXT ·%s(SB), NOSPLIT, $0-48\n\tMOVQ dsts+0(FP), BX", name)
++	for j := range r {
++		w("\tMOVQ %d(BX), %s", 8*j, dst[j])
++	}
++	w("\tMOVQ n+8(FP), DX\n\tMOVQ srcs+16(FP), SI\n\tMOVQ k+24(FP), R10\n\tMOVQ coef+32(FP), R9\n\tMOVQ tab+40(FP), AX\n\tXORL R8, R8")
++	w("\tMOVQ $0x0f0f0f0f0f0f0f0f, CX\n\tMOVQ CX, X15\n\tPUNPCKLQDQ X15, X15")
++	cols := []int{2, 1}
++	if r == 2 {
++		cols = []int{4, 1}
++	}
++	for _, c := range cols {
++		w("%s_%d:\n\tCMPQ DX, $%d\n\tJB   %s_%dend", name, c, 16*c, name, c)
++		passSSSE3(fmt.Sprintf("%s_%ds", name, c), r, c, false)
++		w("\tADDQ $%d, R8\n\tSUBQ $%d, DX\n\tJMP  %s_%d\n%s_%dend:", 16*c, 16*c, name, c, name, c)
++	}
++	w("\tTESTQ DX, DX\n\tJZ   %sdone\n\tLEAQ -16(R8)(DX*1), R8", name)
++	passSSSE3(name+"_t", r, 1, true)
++	w("%sdone:\n\tRET", name)
++}
++
++func passSSSE3(label string, r, c int, tail bool) {
++	acc := func(j, i int) int { return j*c + i }
++	for a := range r * c {
++		w("\tPXOR X%[1]d, X%[1]d", a)
++	}
++	w("\tMOVQ SI, R14\n\tMOVQ R9, R15\n\tMOVQ R10, BX\n%s:", label)
++	w("\tMOVQ %d(R14), CX\n\tPREFETCHT0 %d(CX)(R8*1)", 8*fetchAhead, 16*c-1)
++	if r == 2 && c == 4 {
++		// Hoist both destinations' lo/hi tables into X8..X11 across all 4 columns (64 B).
++		w("\tMOVBQZX 0(R15), CX\n\tSHLQ $5, CX\n\tMOVOU (AX)(CX*1), X8\n\tMOVOU 16(AX)(CX*1), X9")
++		w("\tMOVBQZX 1(R15), CX\n\tSHLQ $5, CX\n\tMOVOU (AX)(CX*1), X10\n\tMOVOU 16(AX)(CX*1), X11")
++		w("\tMOVQ (R14), CX\n\tADDQ R8, CX\n\tADDQ $8, R14")
++		for i := range 4 {
++			w("\tMOVOU %d(CX), X12\n\tMOVO X12, X13\n\tPSRLQ $4, X13\n\tPAND X15, X12\n\tPAND X15, X13", 16*i)
++			if i < 3 {
++				w("\tMOVO X8, X14\n\tPSHUFB X12, X14\n\tPXOR X14, X%d", i)
++				w("\tMOVO X9, X14\n\tPSHUFB X13, X14\n\tPXOR X14, X%d", i)
++				w("\tMOVO X10, X14\n\tPSHUFB X12, X14\n\tPXOR X14, X%d", 4+i)
++				w("\tMOVO X11, X14\n\tPSHUFB X13, X14\n\tPXOR X14, X%d", 4+i)
++			} else {
++				w("\tPSHUFB X12, X8\n\tPXOR X8, X%d", i)
++				w("\tPSHUFB X13, X9\n\tPXOR X9, X%d", i)
++				w("\tPSHUFB X12, X10\n\tPXOR X10, X%d", 4+i)
++				w("\tPSHUFB X13, X11\n\tPXOR X11, X%d", 4+i)
++			}
++		}
++	} else {
++		w("\tMOVQ (R14), CX\n\tADDQ R8, CX\n\tADDQ $8, R14")
++		in := 8 // X8..X11 hold source nibbles
++		for i := range c {
++			lo, hi := in+2*i, in+2*i+1
++			w("\tMOVOU %d(CX), X%d\n\tMOVO X%d, X%d\n\tPSRLQ $4, X%d\n\tPAND X15, X%d\n\tPAND X15, X%d", 16*i, lo, lo, hi, hi, lo, hi)
++		}
++		for j := range r {
++			w("\tMOVBQZX %d(R15), CX\n\tSHLQ $5, CX", j)
++			if c == 1 {
++				w("\tMOVOU (AX)(CX*1), X12\n\tPSHUFB X8, X12\n\tPXOR X12, X%d", acc(j, 0))
++				w("\tMOVOU 16(AX)(CX*1), X13\n\tPSHUFB X9, X13\n\tPXOR X13, X%d", acc(j, 0))
++			} else {
++				w("\tMOVOU (AX)(CX*1), X12\n\tMOVO X12, X14\n\tPSHUFB X8, X14\n\tPXOR X14, X%d\n\tPSHUFB X10, X12\n\tPXOR X12, X%d", acc(j, 0), acc(j, 1))
++				w("\tMOVOU 16(AX)(CX*1), X13\n\tMOVO X13, X14\n\tPSHUFB X9, X14\n\tPXOR X14, X%d\n\tPSHUFB X11, X13\n\tPXOR X13, X%d", acc(j, 0), acc(j, 1))
++			}
++		}
++	}
++	w("\tADDQ $4, R15\n\tDECQ BX\n\tJNZ  %s", label)
++	if tail {
++		w("\tLEAQ last16<>(SB), CX\n\tMOVOU (CX)(DX*1), X13")
++	}
++	for j := range r {
++		for i := range c {
++			a := acc(j, i)
++			if tail {
++				w("\tPAND X13, X%d", a)
++			}
++			w("\tMOVOU %[1]d(%[2]s)(R8*1), X14\n\tPXOR X14, X%[3]d\n\tMOVOU X%[3]d, %[1]d(%[2]s)(R8*1)", 16*i, dst[j], a)
++		}
++	}
++}
+diff --git a/internal/fec/kernel_amd64.go b/internal/fec/kernel_amd64.go
+index 82619cf..826af0d 100644
+--- a/internal/fec/kernel_amd64.go
++++ b/internal/fec/kernel_amd64.go
+@@ -68,6 +68,12 @@ func sum2AVX2(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][
+ //go:noescape
+ func sum4AVX2(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
+ 
++//go:noescape
++func sum2SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
++
++//go:noescape
++func sum4SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
++
+ //go:noescape
+ func coeffs512(dst *byte, n int, x uint64)
+ 
+@@ -103,7 +109,7 @@ var affine = func() *[256]uint64 {
+ // whole runs of 64 bytes, each times its coefficient in the destination's
+ // row: laid out where l is 0, else those of length l where they are (sumBy).
+ func sumRuns(dsts, srcs, coeffs [][]byte, l int) {
+-	if best.block == 32 {
++	if best.block != 1 {
+ 		sumRuns256(dsts, srcs, coeffs, l)
+ 		return
+ 	}
+@@ -133,14 +139,14 @@ type sumRoom struct {
+ 	coef []byte
+ }
+ 
+-// sumAhead is how many sources on the 256-bit kernels fetch: so many more addresses follow
+-// the last one's.
++// sumAhead is how many sources ahead the 256-bit and 128-bit kernels fetch: so
++// many more addresses follow the last one's.
+ const sumAhead = 8
+ 
+ var sumPool = sync.Pool{New: func() any { return new(sumRoom) }}
+ 
+-// sumRuns256 is sumRuns in 256-bit registers, without masks: where l is not 0
+-// the first two bytes of every symbol are the same length, one product for
++// sumRuns256 is sumRuns in 256-bit or 128-bit registers, without masks: where l is
++// not 0 the first two bytes of every symbol are the same length, one product for
+ // all of them, and what follows is added from the sources as they are.
+ func sumRuns256(dsts, srcs, coeffs [][]byte, l int) {
+ 	n, at := len(dsts[0]), 0
+@@ -153,7 +159,7 @@ func sumRuns256(dsts, srcs, coeffs [][]byte, l int) {
+ 			d[1] ^= gfMul[c][byte(l)]
+ 		}
+ 	}
+-	if len(dsts) == 1 || len(srcs) < 3 || n < 32 { // reading each once for all of them saves nothing
++	if len(dsts) == 1 || len(srcs) < 3 || n < best.block { // reading each once for all of them saves nothing
+ 		for j, d := range dsts {
+ 			c := byte(0)
+ 			for i, s := range srcs {
+@@ -190,15 +196,25 @@ func sumRuns256(dsts, srcs, coeffs [][]byte, l int) {
+ 			src = append(src, src[0])
+ 		}
+ 		s, c := unsafe.SliceData(src), unsafe.SliceData(coef)
+-		switch gfni, four := best.name == "gfni", len(dsts) == 4; {
+-		case gfni && four:
+-			sum4GFNI(&to, n, s, k, c, affine)
+-		case gfni:
+-			sum2GFNI(&to, n, s, k, c, affine)
+-		case four:
+-			sum4AVX2(&to, n, s, k, c, nibbles)
+-		default:
+-			sum2AVX2(&to, n, s, k, c, nibbles)
++		switch four := len(dsts) == 4; best.name {
++		case "gfni":
++			if four {
++				sum4GFNI(&to, n, s, k, c, affine)
++			} else {
++				sum2GFNI(&to, n, s, k, c, affine)
++			}
++		case "avx2":
++			if four {
++				sum4AVX2(&to, n, s, k, c, nibbles)
++			} else {
++				sum2AVX2(&to, n, s, k, c, nibbles)
++			}
++		case "ssse3":
++			if four {
++				sum4SSSE3(&to, n, s, k, c, nibbles)
++			} else {
++				sum2SSSE3(&to, n, s, k, c, nibbles)
++			}
+ 		}
+ 	}
+ 	clear(src)
+@@ -252,7 +268,8 @@ var kernels = func() []kernel {
+ 			},
+ 			mul: func(dst, src []byte, c byte) {
+ 				mulSSSE3(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+-			}},
++			},
++			group: 4},
+ 	}
+ 	return ks
+ }()
+diff --git a/internal/fec/sum256_amd64.s b/internal/fec/sum256_amd64.s
+index cf2fcc0..c3d28c1 100644
+--- a/internal/fec/sum256_amd64.s
++++ b/internal/fec/sum256_amd64.s
+@@ -786,3 +786,529 @@ sum4AVX2_t:
+ sum4AVX2done:
+ 	VZEROUPPER
+ 	RET
++
++// Pure 128-bit SSSE3 kernels (no AVX/VEX), over n bytes, 16 at least.
++// What is past the last whole 16 bytes is the last 16 with the others masked out.
++DATA last16<>+0(SB)/8, $0
++DATA last16<>+8(SB)/8, $0
++DATA last16<>+16(SB)/8, $-1
++DATA last16<>+24(SB)/8, $-1
++GLOBL last16<>(SB), RODATA|NOPTR, $32
++
++// func sum2SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
++TEXT ·sum2SSSE3(SB), NOSPLIT, $0-48
++	MOVQ dsts+0(FP), BX
++	MOVQ 0(BX), DI
++	MOVQ 8(BX), R11
++	MOVQ n+8(FP), DX
++	MOVQ srcs+16(FP), SI
++	MOVQ k+24(FP), R10
++	MOVQ coef+32(FP), R9
++	MOVQ tab+40(FP), AX
++	XORL R8, R8
++	MOVQ $0x0f0f0f0f0f0f0f0f, CX
++	MOVQ CX, X15
++	PUNPCKLQDQ X15, X15
++sum2SSSE3_4:
++	CMPQ DX, $64
++	JB   sum2SSSE3_4end
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	PXOR X4, X4
++	PXOR X5, X5
++	PXOR X6, X6
++	PXOR X7, X7
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++sum2SSSE3_4s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 63(CX)(R8*1)
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X8
++	MOVOU 16(AX)(CX*1), X9
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X10
++	MOVOU 16(AX)(CX*1), X11
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X12
++	MOVO X12, X13
++	PSRLQ $4, X13
++	PAND X15, X12
++	PAND X15, X13
++	MOVO X8, X14
++	PSHUFB X12, X14
++	PXOR X14, X0
++	MOVO X9, X14
++	PSHUFB X13, X14
++	PXOR X14, X0
++	MOVO X10, X14
++	PSHUFB X12, X14
++	PXOR X14, X4
++	MOVO X11, X14
++	PSHUFB X13, X14
++	PXOR X14, X4
++	MOVOU 16(CX), X12
++	MOVO X12, X13
++	PSRLQ $4, X13
++	PAND X15, X12
++	PAND X15, X13
++	MOVO X8, X14
++	PSHUFB X12, X14
++	PXOR X14, X1
++	MOVO X9, X14
++	PSHUFB X13, X14
++	PXOR X14, X1
++	MOVO X10, X14
++	PSHUFB X12, X14
++	PXOR X14, X5
++	MOVO X11, X14
++	PSHUFB X13, X14
++	PXOR X14, X5
++	MOVOU 32(CX), X12
++	MOVO X12, X13
++	PSRLQ $4, X13
++	PAND X15, X12
++	PAND X15, X13
++	MOVO X8, X14
++	PSHUFB X12, X14
++	PXOR X14, X2
++	MOVO X9, X14
++	PSHUFB X13, X14
++	PXOR X14, X2
++	MOVO X10, X14
++	PSHUFB X12, X14
++	PXOR X14, X6
++	MOVO X11, X14
++	PSHUFB X13, X14
++	PXOR X14, X6
++	MOVOU 48(CX), X12
++	MOVO X12, X13
++	PSRLQ $4, X13
++	PAND X15, X12
++	PAND X15, X13
++	PSHUFB X12, X8
++	PXOR X8, X3
++	PSHUFB X13, X9
++	PXOR X9, X3
++	PSHUFB X12, X10
++	PXOR X10, X7
++	PSHUFB X13, X11
++	PXOR X11, X7
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  sum2SSSE3_4s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 16(DI)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 16(DI)(R8*1)
++	MOVOU 32(DI)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 32(DI)(R8*1)
++	MOVOU 48(DI)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 48(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X4
++	MOVOU X4, 0(R11)(R8*1)
++	MOVOU 16(R11)(R8*1), X14
++	PXOR X14, X5
++	MOVOU X5, 16(R11)(R8*1)
++	MOVOU 32(R11)(R8*1), X14
++	PXOR X14, X6
++	MOVOU X6, 32(R11)(R8*1)
++	MOVOU 48(R11)(R8*1), X14
++	PXOR X14, X7
++	MOVOU X7, 48(R11)(R8*1)
++	ADDQ $64, R8
++	SUBQ $64, DX
++	JMP  sum2SSSE3_4
++sum2SSSE3_4end:
++sum2SSSE3_1:
++	CMPQ DX, $16
++	JB   sum2SSSE3_1end
++	PXOR X0, X0
++	PXOR X1, X1
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++sum2SSSE3_1s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X0
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X1
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  sum2SSSE3_1s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++	ADDQ $16, R8
++	SUBQ $16, DX
++	JMP  sum2SSSE3_1
++sum2SSSE3_1end:
++	TESTQ DX, DX
++	JZ   sum2SSSE3done
++	LEAQ -16(R8)(DX*1), R8
++	PXOR X0, X0
++	PXOR X1, X1
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++sum2SSSE3_t:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X0
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X1
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  sum2SSSE3_t
++	LEAQ last16<>(SB), CX
++	MOVOU (CX)(DX*1), X13
++	PAND X13, X0
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	PAND X13, X1
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++sum2SSSE3done:
++	RET
++
++// func sum4SSSE3(dsts *[4]*byte, n int, srcs **byte, k int, coef *byte, tab *[256][32]byte)
++TEXT ·sum4SSSE3(SB), NOSPLIT, $0-48
++	MOVQ dsts+0(FP), BX
++	MOVQ 0(BX), DI
++	MOVQ 8(BX), R11
++	MOVQ 16(BX), R12
++	MOVQ 24(BX), R13
++	MOVQ n+8(FP), DX
++	MOVQ srcs+16(FP), SI
++	MOVQ k+24(FP), R10
++	MOVQ coef+32(FP), R9
++	MOVQ tab+40(FP), AX
++	XORL R8, R8
++	MOVQ $0x0f0f0f0f0f0f0f0f, CX
++	MOVQ CX, X15
++	PUNPCKLQDQ X15, X15
++sum4SSSE3_2:
++	CMPQ DX, $32
++	JB   sum4SSSE3_2end
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	PXOR X4, X4
++	PXOR X5, X5
++	PXOR X6, X6
++	PXOR X7, X7
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++sum4SSSE3_2s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 31(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVOU 16(CX), X10
++	MOVO X10, X11
++	PSRLQ $4, X11
++	PAND X15, X10
++	PAND X15, X11
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	MOVO X12, X14
++	PSHUFB X8, X14
++	PXOR X14, X0
++	PSHUFB X10, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	MOVO X13, X14
++	PSHUFB X9, X14
++	PXOR X14, X0
++	PSHUFB X11, X13
++	PXOR X13, X1
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	MOVO X12, X14
++	PSHUFB X8, X14
++	PXOR X14, X2
++	PSHUFB X10, X12
++	PXOR X12, X3
++	MOVOU 16(AX)(CX*1), X13
++	MOVO X13, X14
++	PSHUFB X9, X14
++	PXOR X14, X2
++	PSHUFB X11, X13
++	PXOR X13, X3
++	MOVBQZX 2(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	MOVO X12, X14
++	PSHUFB X8, X14
++	PXOR X14, X4
++	PSHUFB X10, X12
++	PXOR X12, X5
++	MOVOU 16(AX)(CX*1), X13
++	MOVO X13, X14
++	PSHUFB X9, X14
++	PXOR X14, X4
++	PSHUFB X11, X13
++	PXOR X13, X5
++	MOVBQZX 3(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	MOVO X12, X14
++	PSHUFB X8, X14
++	PXOR X14, X6
++	PSHUFB X10, X12
++	PXOR X12, X7
++	MOVOU 16(AX)(CX*1), X13
++	MOVO X13, X14
++	PSHUFB X9, X14
++	PXOR X14, X6
++	PSHUFB X11, X13
++	PXOR X13, X7
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  sum4SSSE3_2s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 16(DI)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 16(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 0(R11)(R8*1)
++	MOVOU 16(R11)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 16(R11)(R8*1)
++	MOVOU 0(R12)(R8*1), X14
++	PXOR X14, X4
++	MOVOU X4, 0(R12)(R8*1)
++	MOVOU 16(R12)(R8*1), X14
++	PXOR X14, X5
++	MOVOU X5, 16(R12)(R8*1)
++	MOVOU 0(R13)(R8*1), X14
++	PXOR X14, X6
++	MOVOU X6, 0(R13)(R8*1)
++	MOVOU 16(R13)(R8*1), X14
++	PXOR X14, X7
++	MOVOU X7, 16(R13)(R8*1)
++	ADDQ $32, R8
++	SUBQ $32, DX
++	JMP  sum4SSSE3_2
++sum4SSSE3_2end:
++sum4SSSE3_1:
++	CMPQ DX, $16
++	JB   sum4SSSE3_1end
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++sum4SSSE3_1s:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X0
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X1
++	MOVBQZX 2(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X2
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X2
++	MOVBQZX 3(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X3
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X3
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  sum4SSSE3_1s
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++	MOVOU 0(R12)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 0(R12)(R8*1)
++	MOVOU 0(R13)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 0(R13)(R8*1)
++	ADDQ $16, R8
++	SUBQ $16, DX
++	JMP  sum4SSSE3_1
++sum4SSSE3_1end:
++	TESTQ DX, DX
++	JZ   sum4SSSE3done
++	LEAQ -16(R8)(DX*1), R8
++	PXOR X0, X0
++	PXOR X1, X1
++	PXOR X2, X2
++	PXOR X3, X3
++	MOVQ SI, R14
++	MOVQ R9, R15
++	MOVQ R10, BX
++sum4SSSE3_t:
++	MOVQ 64(R14), CX
++	PREFETCHT0 15(CX)(R8*1)
++	MOVQ (R14), CX
++	ADDQ R8, CX
++	ADDQ $8, R14
++	MOVOU 0(CX), X8
++	MOVO X8, X9
++	PSRLQ $4, X9
++	PAND X15, X8
++	PAND X15, X9
++	MOVBQZX 0(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X0
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X0
++	MOVBQZX 1(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X1
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X1
++	MOVBQZX 2(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X2
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X2
++	MOVBQZX 3(R15), CX
++	SHLQ $5, CX
++	MOVOU (AX)(CX*1), X12
++	PSHUFB X8, X12
++	PXOR X12, X3
++	MOVOU 16(AX)(CX*1), X13
++	PSHUFB X9, X13
++	PXOR X13, X3
++	ADDQ $4, R15
++	DECQ BX
++	JNZ  sum4SSSE3_t
++	LEAQ last16<>(SB), CX
++	MOVOU (CX)(DX*1), X13
++	PAND X13, X0
++	MOVOU 0(DI)(R8*1), X14
++	PXOR X14, X0
++	MOVOU X0, 0(DI)(R8*1)
++	PAND X13, X1
++	MOVOU 0(R11)(R8*1), X14
++	PXOR X14, X1
++	MOVOU X1, 0(R11)(R8*1)
++	PAND X13, X2
++	MOVOU 0(R12)(R8*1), X14
++	PXOR X14, X2
++	MOVOU X2, 0(R12)(R8*1)
++	PAND X13, X3
++	MOVOU 0(R13)(R8*1), X14
++	PXOR X14, X3
++	MOVOU X3, 0(R13)(R8*1)
++sum4SSSE3done:
++	RET

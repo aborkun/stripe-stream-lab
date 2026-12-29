@@ -1,0 +1,155 @@
+diff --git a/internal/fec/along.go b/internal/fec/along.go
+index 1b27af0..2c60e7f 100644
+--- a/internal/fec/along.go
++++ b/internal/fec/along.go
+@@ -91,7 +91,7 @@ func addSymbol(dst, p []byte, c byte) {
+ // long as the longest. An empty one adds nothing.
+ func combine(dst []byte, src [][]byte, coeffs []byte) {
+ 	var lens []int
+-	if best != nil && best.group > 0 {
++	if best != nil && best.one {
+ 		var rest bool
+ 		lens, rest = lengths(src, len(dst))
+ 		for _, l := range lens {
+diff --git a/internal/fec/amx_arm64.go b/internal/fec/amx_arm64.go
+index 07fb93f..84a82c7 100644
+--- a/internal/fec/amx_arm64.go
++++ b/internal/fec/amx_arm64.go
+@@ -92,7 +92,7 @@ func amxKernels() []kernel {
+ 		mul: func(dst, src []byte, c byte) {
+ 			mulNEON(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+ 		},
+-		group: 3, many: sumAMX}}
++		group: 3, one: true, many: sumAMX}}
+ }
+ 
+ func init() {
+diff --git a/internal/fec/fec_test.go b/internal/fec/fec_test.go
+index e473f3e..d0e24c0 100644
+--- a/internal/fec/fec_test.go
++++ b/internal/fec/fec_test.go
+@@ -389,6 +389,80 @@ func TestRepairsAreTheFieldsSums(t *testing.T) {
+ 	})
+ }
+ 
++func TestCombineMatchesField(t *testing.T) {
++	rng := rand.New(rand.NewSource(37))
++	cases := []struct {
++		name string
++		k    int
++		lens []int
++	}{
++		{"uniform", 32, []int{1200}},
++		{"2len", 32, []int{1200, 64}},
++		{"5len", 32, []int{1200, 800, 400, 128, 64}},
++		{"empty", 8, []int{0}},
++		{"withEmpty", 16, []int{1200, 0, 64}},
++	}
++	for _, tc := range cases {
++		src := make([][]byte, tc.k)
++		for i := range src {
++			src[i] = make([]byte, tc.lens[i%len(tc.lens)])
++			rng.Read(src[i])
++		}
++		coeffs := genCoeffsMixed(23, tc.k)
++		e := symbolSize(src)
++		initDst := make([]byte, e)
++		rng.Read(initDst)
++		want := append([]byte(nil), initDst...)
++		for j, sym := range padded(src, e) {
++			for x, v := range sym {
++				want[x] ^= product(coeffs[j], v)
++			}
++		}
++		dst := wideBuf(e)
++		with(t, func(name string) {
++			copy(dst, initDst)
++			combine(dst, src, coeffs)
++			if !bytes.Equal(dst, want) {
++				t.Fatalf("%s/%s: combine differs from field sum", tc.name, name)
++			}
++			if best == nil || !best.one {
++				if allocs := testing.AllocsPerRun(50, func() { combine(dst, src, coeffs) }); allocs != 0 {
++					t.Fatalf("%s/%s: combine allocated %.1f times/op, want 0", tc.name, name, allocs)
++				}
++			}
++		})
++	}
++}
++
++func BenchmarkAlongCombineMixed(b *testing.B) {
++	cases := []struct {
++		name string
++		lens []int
++	}{
++		{"uniform", []int{1200}},
++		{"2len", []int{1200, 64}},
++		{"5len", []int{1200, 800, 400, 128, 64}},
++	}
++	for _, tc := range cases {
++		b.Run(tc.name, func(b *testing.B) {
++			rng := rand.New(rand.NewSource(37))
++			const k = 32
++			src := make([][]byte, k)
++			for i := range src {
++				src[i] = make([]byte, tc.lens[i%len(tc.lens)])
++				rng.Read(src[i])
++			}
++			coeffs := genCoeffsMixed(23, k)
++			dst := wideBuf(symbolSize(src))
++			rng.Read(dst)
++			b.ReportAllocs()
++			for b.Loop() {
++				combine(dst, src, coeffs)
++			}
++		})
++	}
++}
++
+ // coeffsFor returns the coefficient row of a repair under either scheme.
+ func coeffsFor(seed uint32, n int, mixed bool) []byte {
+ 	out := make([]byte, n)
+diff --git a/internal/fec/kernel.go b/internal/fec/kernel.go
+index 47e279c..9575423 100644
+--- a/internal/fec/kernel.go
++++ b/internal/fec/kernel.go
+@@ -21,9 +21,11 @@ type kernel struct {
+ 	why    string // when not usable: what the processor lacks
+ 	mulAdd func(dst, src []byte, c byte)
+ 	mul    func(dst, src []byte, c byte)
+-	// group, where not 0, says the kernel adds every source into one, two or
+-	// group destinations at once, over whole runs of 64 bytes (sumRuns).
++	// group, where not 0, says the kernel adds every source into two or group
++	// destinations at once, over whole runs of 64 bytes (sumRuns).
+ 	group int
++	// one says sumRuns pays for a single destination as well.
++	one bool
+ 	// lone says that pays for a single source as well.
+ 	lone bool
+ 	// coeffs says coeffsWide makes coefficients (fillCoeffsMixed).
+diff --git a/internal/fec/kernel_amd64.go b/internal/fec/kernel_amd64.go
+index 82619cf..c75df97 100644
+--- a/internal/fec/kernel_amd64.go
++++ b/internal/fec/kernel_amd64.go
+@@ -229,7 +229,7 @@ var kernels = func() []kernel {
+ 			mul: func(dst, src []byte, c byte) {
+ 				mulGFNI512(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+ 			},
+-			group: 4, lone: true, coeffs: true},
++			group: 4, one: true, lone: true, coeffs: true},
+ 		{name: "gfni", block: 32, tail: true, usable: cpu.X86.HasAVX2 && gfni, why: "no GFNI with AVX2",
+ 			mulAdd: func(dst, src []byte, c byte) {
+ 				mulAddGFNI(affine[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+diff --git a/internal/fec/kernel_arm64.go b/internal/fec/kernel_arm64.go
+index 3cc88b5..3a7fcb2 100644
+--- a/internal/fec/kernel_arm64.go
++++ b/internal/fec/kernel_arm64.go
+@@ -48,7 +48,7 @@ var kernels = append(amxKernels(), []kernel{
+ 		mul: func(dst, src []byte, c byte) {
+ 			mulNEON(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))
+ 		},
+-		group: 4},
++		group: 4, one: true},
+ 	{name: "neon", block: 16, tail: true, usable: true,
+ 		mulAdd: func(dst, src []byte, c byte) {
+ 			mulAddNEON(&nibbles[c], unsafe.SliceData(dst), unsafe.SliceData(src), len(dst))

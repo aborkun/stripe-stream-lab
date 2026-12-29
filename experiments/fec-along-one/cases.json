@@ -1,0 +1,14 @@
+[
+  {
+    "name": "datagram_fec_100m_20pct_bg",
+    "flags": "-workload datagram -fec -reorder -bg-dl -dgram-lead 300ms -dgram-count 150 -dgram-bytes 500 -dgram-interval 20ms -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 20 -up-loss-pct 20"
+  },
+  {
+    "name": "datagram_fec_100m_40pct",
+    "flags": "-workload datagram -fec -reorder -dgram-count 200 -dgram-bytes 1200 -dgram-interval 10ms -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 40 -up-loss-pct 40"
+  },
+  {
+    "name": "datagram_fec_short_64b_20pct",
+    "flags": "-workload datagram -fec -reorder -dgram-count 200 -dgram-bytes 64 -dgram-interval 10ms -up-rate-mbps 100 -down-rate-mbps 100 -up-delay-ms 30 -down-delay-ms 30 -down-loss-pct 20 -up-loss-pct 20"
+  }
+]
