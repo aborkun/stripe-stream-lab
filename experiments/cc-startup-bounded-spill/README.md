@@ -4,7 +4,7 @@
 
 Single-variable congestion-control experiment testing bounded-buffer Startup exit (`spilled()` in `internal/cc/rate.go`) isolated via a 408-run 2×2 factorial ablation on `cd4e0bd`.
 
-- **Status**: **Lab experiment / held from upstream PR**
+- **Status**: **RETIRED (non-Pareto on 16-seed native Linux AVX2 validation)** — retired per [Retirement Rule #2](../README.md#retirement-conditions) and this experiment's Retirement Rule (b); patch and cases remain archived for reproducibility only.
 - **Baseline SHA**: [`cd4e0bd67906ea1d8189d64017069c6f2850f776`](baseline.sha) (`AFK-in-RL/tsubasa` `v1.313.43` + PR #66)
 - **Patch**: [`patch.diff`](patch.diff) (`spill_only` arm only; SHA-256 `69eb4070e58d7c4131ab048ec0fc27a324e91dcb057daf773df0307f2b70f836`, `+22 / -1` = `+21` net LOC in `internal/cc/rate.go`)
 - **Cases**: [`cases.json`](cases.json) (11 scenarios: 9 primary 5–6 s cases + 2 15 s steady-state checks)
@@ -85,14 +85,46 @@ Direct trigger instrumentation (`TRIG_ORIG`, `TRIG_SPILL`, `TRIG_GATE`) on `cd4e
 
 ---
 
-## Honest Edges & Why This Experiment Is Held From Upstream PR
+## Retirement Audit & Why This Experiment Is Retired
 
-`spill_only` is **not** proposed as an upstream PR yet because three concrete edges remain open:
+The initial 408-run sweep held `spill_only` back from upstream submission due to four open edges:
 
-1. **6 s deep-queue fast-CPU transient (`q160_100m` `-1.10%`, 1/5 on Host B)**: Exiting Startup one round earlier enters `Drain` with a smaller flight and leaves a brief ~50 ms pipe underfill (`qdrop -54.3%`, `WireOH 1.125 -> 1.092`). The deficit reverses completely over 15 s (`+2.54%`, 3/3 on Host B) and does not occur on 6 s Host A (`+2.59%`, 5/5), but a short-lived deep-buffer regression on fast CPUs is real.
+1. **6 s deep-queue fast-CPU transient (`q160_100m` `-1.10%`, 1/5 on Host B)**: Exiting Startup one round earlier enters `Drain` with a smaller flight and leaves a brief pipe underfill (`qdrop -54.3%`, `WireOH 1.125 -> 1.092`). On the initial 3-seed Host B sample this appeared to reverse over 15 s (`+2.54%`, 3/3), requiring 16-seed native Linux verification.
 2. **Low-RTT deep-ratio outlier (`rtt40_100m` on Host A)**: With `RTT = 40 ms` and `q = 80 ms = 2×RTT`, `spill_only` was flat (`+0.06%` median, 3/5) with one low seed (`75.46 Mbps`) and median `qdrop` rising `308 -> 623` (`+102.3%`, even though Host B dropped `qdrop` `-68.3%`).
-3. **Schedule-phase sensitivity on `evening_jump_20pct` (Host B `-3.52%`, 1/5 vs Host A `+1.12%`, 3/5)**: The 408-run sweep ran on an earlier `relaybench` build before post-handshake `ResetScheduleClock()` existed, so `600ms:down-delay=220ms` drifted relative to `handshake_ms` (`115–132 ms`).
-4. **Unverified `v313` interactions & rounding detail**: Before reconsidering upstream submission, `spill_only` needs (a) 10–16 seed re-verification using `drivers/relaybench` v2.1 (`ResetScheduleClock()`), (b) co-existence testing under `bidi_bulk` and unpaced `datagram` (`beside.go`), and (c) evaluation of `bytes/mss` packet-count rounding in `spilled()` under mixed small + large packet workloads.
+3. **Schedule-phase sensitivity on `evening_jump_20pct` (Host B `-3.52%`, 1/5 vs Host A `+1.12%`, 3/5)**: The 408-run sweep ran before post-handshake `ResetScheduleClock()` existed, so `600ms:down-delay=220ms` drifted relative to `handshake_ms` (`115–132 ms`).
+4. **Unverified `v313` interactions & correlated-loss / rounding behavior**: Needed 16-seed `ResetScheduleClock()`-anchored re-runs, `beside.go` co-existence testing, and statistical verification of `spilled()` under burst loss and mixed packet sizes.
+
+### 16-Seed Final Verification & Retirement Decision (768/768 OK across 3 Linux hosts)
+
+Follow-up verification ran **768/768 isolated paired runs** (`16` seeds `42..57` × `8` scenarios × `2` arms `base` vs `spill_only` × `3` native Linux hosts) using `drivers/relaybench` v2.1 with `aborkun/netem-udp` `schedule_clock_anchor=post_handshake` (`GOAMD64=v1`, `CGO_ENABLED=0 -trimpath -buildvcs=false`, Go `1.27.5`):
+
+- **AMD EPYC 7K62 2 vCPU** (AVX2, Linux 6.1, `SO_RCVBUF = 425,984 B`, `GOMAXPROCS = 2 -> 2`, `256/256` OK)
+- **Intel Xeon E5-2697 v2 1 vCPU** (SSSE3/AVX1, Linux 6.1, `SO_RCVBUF = 16 MiB`, pinned 1 vCPU, `GOMAXPROCS = 1 -> 1`, `256/256` OK, `0` kernel UDP errors, `0` socket drops)
+- **Intel Core i3-9100T 1 vCPU** (AVX2, Alpine Linux LXC pinned 1 vCPU, `SO_RCVBUF = 425,984 B`, `GOMAXPROCS = 1 -> 2` identically on both arms via `readInTime`, `256/256` OK)
+
+| Scenario (16 seeds/host, `n=48` pooled) | Pooled Med Δ% (Wins, sign `p`) | AMD EPYC 7K62 2 vCPU | Intel Xeon E5-2697 v2 1 vCPU | Intel Core i3-9100T 1 vCPU | `qdrop_down` Δ% range |
+|---|---:|---:|---:|---:|---:|
+| `sym_100m_50_50` (6 s) | **+1.04%** (**47/48**, `<0.0001`) | `+0.57%` (**16/16**) | **`+6.14%`** (**15/16**) | `+0.95%` (**16/16**) | `-38.8%..-58.4%` |
+| `q40_100m` (6 s) | **+0.77%** (**47/48**, `<0.0001`) | `+0.58%` (**16/16**) | **`+6.79%`** (**15/16**) | `+0.72%` (**16/16**) | `-29.1%..-49.3%` |
+| `q160_100m` (6 s) | **-1.20%** (**16/48**, `0.0293`) | **`-1.25%` (1/16, `p=0.0005`)** | `+2.30%` (15/16) | **`-1.33%` (0/16, `p=0.00003`)** | `-61.2%..-80.5%` |
+| `q160_100m_15s` (15 s) | **-0.40%** (**17/48**, `0.0595`) | **`-0.48%` (1/16, `p=0.0005`)** | `+0.79%` (16/16) | **`-0.43%` (0/16, `p=0.00003`)** | `-59.9%..-78.1%` |
+| `rtt40_100m` (6 s) | `-0.03%` (24/48, `1.0000`) | `+0.03%` (10/16) | `+0.40%` (9/16) | `-0.07%` (5/16) | `-2.5%..+5.2%` |
+| `policer_100m_0pct` (6 s) | `-0.24%` (21/48, `0.4709`) | `+0.33%` (10/16) | `-1.88%` (5/16)* | `-0.24%` (6/16) | `-3.4%..+8.4%` |
+| `policer_100m_20pct` (6 s) | `-0.12%` (22/48, `0.6655`) | `-0.25%` (7/16) | `-0.92%` (5/16)* | `+0.05%` (10/16) | `-7.6%..+4.8%` |
+| `evening_jump_20pct` (6 s) | **-1.24%** (20/48, `0.3123`) | **`-1.46%` (6/16, min `-3.32%`)** | `+3.13%` (9/16)† | **`-1.41%` (5/16, min `-10.78%`)** | `-24.2%..-43.1%` |
+
+*\*Bimodal 1 vCPU policer-knee variance (`Mann-Whitney U p = 0.200` / `0.327`), not a `spilled()` trigger.*
+*†On 1 vCPU Intel Xeon E5-2697 v2, `200 Mbps` + `20%` loss saturates SSSE3 FEC around `~59 Mbps` (`qdrop = 0` on 14/16 `base` and 15/16 `spill_only` seeds).*
+
+**Confirmed shallow-queue gains**: `spill_only` cleanly wins `< 1×RTT` bounded buffers (`sym_100m_50_50` **47/48**, `q40_100m` **47/48**), lifting 1 vCPU SSSE3 Xeon E5-2697 v2 goodput **`+6.14%` to `+6.79%`**, cutting queue drops `-29%..-58%`, and slashing low-`rmem` kernel `UDP RcvbufErrors` `-85%..-93%`.
+
+**Three disqualifying non-Pareto failures triggering Retirement Rule #2**:
+
+1. **Constant unrecovered `q160` Drain deficit on both native AVX2 CPUs**: On both 6 s (`q160_100m`) and 15 s (`q160_100m_15s`) deep-buffer runs, AMD EPYC 7K62 loses **1/16** (`-1.25%` @ 6 s, `-0.48%` @ 15 s, `p = 0.0005`) and Intel Core i3-9100T loses **0/16** (`-1.33%` @ 6 s, `-0.43%` @ 15 s, `p = 0.00003`). Comparing delivered application bytes shows a constant one-time **`-0.74` to `-0.87 MB` (`~65 ms` @ 100 Mbps)** Startup→Drain pipe underfill (`AMD EPYC 7K62`: `-0.815 MB` @ 6 s and `-0.830 MB` @ 15 s; `Intel Core i3-9100T`: `-0.871 MB` @ 6 s and `-0.741 MB` @ 15 s) that persists unrecovered through 15 s because steady-state ProbeBW runs identically on both arms (overturning the earlier 3-seed Host B `+2.54%` impression). Only 1 vCPU SSSE3 Xeon E5-2697 v2 wins (`+2.30%` 15/16 @ 6 s, `+0.79%` 16/16 @ 15 s) because `-19.6%` SSSE3 FEC CPU relief outweighs the ~65 ms Drain cost.
+2. **Schedule-anchored `evening_jump_20pct` still regresses on both AVX2 CPUs**: With `ResetScheduleClock()` (`schedule_clock_anchor=post_handshake`) removing handshake-drift noise, both AVX2 hosts still regress (`AMD EPYC 7K62 -1.46%` [6/16, `min -3.32%`], `Intel Core i3-9100T -1.41%` [5/16, `min -10.78%` from premature Startup exit on seed 50]; pooled `-1.24%`, 20/48).
+3. **Correlated-loss false positives (`46×–329×` above `LossAlarm`) + `topOpen=false` recovery lock-out**: A 10,000-trial Monte Carlo audit of `spilled()` confirms that while stationary i.i.d. loss stays `<= LossAlarm` (`0.00%–0.04%`, and mixed `200 B / 1200 B` packets stay conservative at `0.01%`), correlated Gilbert-Elliott burst loss drives false-positive rates of **`2.29%`** (`corr = 0.50`, `(200, 400)` @ `10%`), **`7.36%`** (`corr = 0.70`, `(400, 800)` @ `20%`), and **`16.45%`** (`corr = 0.85`, `(400, 800)` @ `20%`) — **`46×–329×`** above `LossAlarm = 5e-4` (still `3.01%` / `60×` with mixed packet sizes at `corr = 0.70`). Because `spilled()` requires `qRound > aQueue()`, `internal/cc/rate.go:358` forces `b.topOpen = false`, permanently locking out `againOnLine()` Startup recovery whenever a correlated burst-loss spell coincides with cross-traffic queueing. (Under `v313` `beside.go` background-download co-existence, upstream also already exits Startup early, leaving no headroom for `spill_only`.)
+
+**Decision**: `cc-startup-bounded-spill` is **RETIRED** from upstream PR candidacy per [Retirement Rule #2](../README.md#retirement-conditions) and Rule (b) below; fixing both the `q160` Drain underfill and correlated-loss `topOpen` lock-out would require state-machine complexity disproportionate to a `+0.6%–0.9%` AVX2 gain on shallow queues.
 
 ---
 
@@ -123,6 +155,8 @@ cp -r drivers/relaybench/. "$STAGE/driver/"
 
 ---
 
-## Retirement Rule
+## Retirement Rule (Triggered)
 
 Retire this experiment directory if (a) upstream `AFK-in-RL/tsubasa` changes Startup exit semantics so bounded-buffer overshoot on `sym_100m_50_50` / `q40_100m` disappears, or (b) 10–16 seed `ResetScheduleClock()`-anchored re-runs confirm the `q160_100m` / `rtt40_100m` / `evening_jump_20pct` trade-offs cannot be resolved cleanly without complexity disproportionate to the gain.
+
+**Outcome**: Condition (b) — and repository [Retirement Rule #2](../README.md#retirement-conditions) — were triggered by the 768-run 16-seed audit above. This directory is archived as **RETIRED**.

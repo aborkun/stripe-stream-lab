@@ -37,10 +37,10 @@ stripe-stream-lab/
 │   └── v313_cc_matrix.json    # Dedicated v313 CC / bidi / beside / MTU / haste matrix
 ├── experiments/
 │   ├── README.md                              # Single-variable patch & retirement contract
-│   ├── fec-arm64-neon-pmull/                  # ARMv8.0-A pipelined 4-wide PMULL FEC kernel (cd4e0bd)
+│   ├── fec-arm64-neon-pmull/                  # ARMv8.0-A pipelined 4-wide PMULL FEC kernel (cd4e0bd, PR #68)
 │   ├── fec-amd64-ssse3/                       # Grouped pure-SSSE3 sum kernels for non-AVX2 amd64 (cd4e0bd)
 │   ├── fec-along-one/                         # Skip grouped 1-dst along.go:combine on sumRuns256 kernels (cd4e0bd)
-│   └── cc-startup-bounded-spill/              # 2x2 Startup ablation: spill_only held lab exp (cd4e0bd)
+│   └── cc-startup-bounded-spill/              # Retired 2x2 Startup ablation (non-Pareto on 16-seed AVX2 audit)
 └── probes/
     ├── README.md                              # Temporary same-package probe guide (v313.42+ test surface)
     ├── fec/
@@ -55,10 +55,10 @@ stripe-stream-lab/
 
 | Kind | Path | Pinned Upstream SHA | Status / Focus |
 |---|---|---|---|
-| Experiment | [`experiments/fec-arm64-neon-pmull/`](experiments/fec-arm64-neon-pmull/README.md) | `cd4e0bd` (`v1.313.43`) | **Verified (Cortex-A53)** — ARMv8.0-A pipelined 4-wide PMULL (`sum1NEON`/`sum2NEON`) + `sum2NEON` `PRFM` + chunk-outer `sumPMULL` (`BenchmarkBlockRepairs` 1.85x / 1.87x, `-44.5%` FEC pprof CPU, `+12.7%` 60M/40% stress, `+41.4%` 80M/40% stress) |
+| Experiment | [`experiments/fec-arm64-neon-pmull/`](experiments/fec-arm64-neon-pmull/README.md) | `cd4e0bd` (`v1.313.43`) | **Verified (Cortex-A53 + SM8250 A55/A77, PR `#68`)** — ARMv8.0-A pipelined 4-wide PMULL (`sum1NEON`/`sum2NEON`) + `sum2NEON` `PRFM` + chunk-outer `sumPMULL` (A53 `1.85x`/`1.87x`, `-44.5%` FEC CPU, `+41.4%` 80M/40%; SM8250 A55 `2.06x–2.49x` & OoO A77 `1.41x–1.66x`, 2 Hz battery power E2E `+35%..+102%` goodput & `-18.7%..-43.4%` total / `-17.8%..-24.8%` clean-window net `mWh/GiB`) |
 | Experiment | [`experiments/fec-amd64-ssse3/`](experiments/fec-amd64-ssse3/README.md) | `cd4e0bd` (`v1.313.43`) | **Verified (Xeon E5-2697 v2, PR `#75`)** — Grouped pure-SSSE3 `sum4SSSE3`/`sum2SSSE3` (`0` VEX/EVEX) + `n < best.block` (`BenchmarkBlockRepairs` 3.33x / 2.77x / 1.55x / 1.89x, 6-rung ablation, `-38.8%` `100M/40%` FEC pprof CPU, `+14.26%` `200M/40%` goodput) |
 | Experiment | [`experiments/fec-along-one/`](experiments/fec-along-one/README.md) | `cd4e0bd` (`v1.313.43`) | **Verified (EPYC 7K62 + Core i3-9100T, PR `#71`)** — Static `kernel.one` guard skipping grouped 1-dst `along.go:combine` on `sumRuns256` kernels (`2len` `-11.6%..-13.7%`, `5len` `-28.7%..-28.9%`, `10/10` wins, `0` allocs/op) |
-| Experiment | [`experiments/cc-startup-bounded-spill/`](experiments/cc-startup-bounded-spill/README.md) | `cd4e0bd` (`v1.313.43`) | **Lab experiment / held from upstream PR** — 408-run 2×2 Startup ablation: falsifies `cwnd_gate` (`-7.91%` policer / delay-jump collapse), retains `spill_only` (`+21` LOC: `+7.86%` 1 vCPU 100M/100ms, `+6.43%` q40, `+2.59%` q160; open 6 s fast-CPU q160 & 1 vCPU rtt40 edges) |
+| Experiment | [`experiments/cc-startup-bounded-spill/`](experiments/cc-startup-bounded-spill/README.md) | `cd4e0bd` (`v1.313.43`) | **Retired (non-Pareto after 768-run 16-seed audit)** — 408-run 2×2 Startup ablation falsified `cwnd_gate`; 768-run 16-seed audit across 3 Linux hosts retired `spill_only` (wins shallow `< 1×RTT` queues `47/48`, but incurs unrecovered `-0.74..-0.87 MB` `q160` Drain deficit on AVX2 `1/16` & `0/16` at 15 s, `-1.4%` schedule-anchored `evening_jump_20pct`, and `2.29%–16.45%` correlated-loss FP with `topOpen=false` lock-out) |
 | Probe (`internal/fec`) | [`probes/fec/along_combine_alloc_probe_test.go`](probes/fec/README.md) | `cd4e0bd` (`v1.313.43`) | Measures `along.go:combine()` & warmed `Block.Repairs` allocations/latency, isolating `lengths()` (`8 B/op`) and `arm64` indirect `best.many(...)` (`120 B/op`) escapes |
 | Probe (`internal/stream`) | [`probes/stream/haste_small_lead_probe_test.go`](probes/stream/README.md) | `cd4e0bd` (`v1.313.43`) | Verifies `v313.42+` (`d2890dc`) small-lead (`< MSS` in flight, including multiple small packets) `haste` burst trigger vs `>= MSS` suppression |
 
